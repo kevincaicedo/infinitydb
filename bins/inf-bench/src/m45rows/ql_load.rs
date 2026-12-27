@@ -16,12 +16,14 @@ use std::net::TcpStream;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::{Duration, Instant};
 
+use inf_foundation::rng::{Entropy, SplitMix64};
+
 use crate::blobset::generator_cpu_ticks;
 use crate::finehist::FineHistogram;
 use crate::gaterun::CLOCK_TICKS_PER_S;
 use crate::index_corpus::{INDEXED, WriteClass, WriteMix, WriteStream, Written};
+use crate::load::SentAt;
 use crate::load::split::{CellSplit, Placement, Split, connect_split};
-use crate::load::{SentAt, slots_elapsed, slots_in_window};
 use crate::resp::{reply_len, request_bounded};
 
 use super::ql_talk::{Ask, QueryTalk, Stored, Tally, Touched};
@@ -48,6 +50,12 @@ const SPIN: Duration = Duration::from_micros(80);
 /// it, to leave in one send with them: a wake a request costs the generator
 /// more than the request does, and past half its CPUs it voids the row.
 const HOLD: Duration = Duration::from_millis(1);
+/// The slots a turn's order is shuffled within. A page connection has one page
+/// in flight, so of two slots of its own side by side it would skip the second:
+/// within these, `n` connections have theirs `n - 15` slots apart or more.
+const ORDER_SLOTS: usize = 16;
+/// The stream of the turns' orders, apart from the statements' own draws.
+const ORDER_STREAM: u64 = 0x07DE_7000_0000_0000;
 
 /// The instants a completed op counts between.
 #[derive(Clone, Copy)]
@@ -190,6 +198,122 @@ pub(super) struct Placed {
     split: Split,
 }
 
+/// Whose slot is whose in the turns of a leg's schedule, a turn being one slot
+/// of every connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Turns {
+    /// The connections in their own order, each turn alike.
+    Alike,
+    /// An order drawn anew each turn. Which cell coordinates which slot is the
+    /// kernel's draw, made once a leg: an order kept puts the same neighbours
+    /// in one cell's queue for the whole leg, and two legs of one binary then
+    /// read two draws, however long each is.
+    Drawn,
+}
+
+/// What the orders of a leg's turns came to, on one connection or on all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TurnsRead {
+    /// What the orders were drawn from.
+    pub(super) seed: Option<u64>,
+    pub(super) turns: u64,
+    /// Turns whose order is not the one before's.
+    pub(super) drawn: u64,
+    /// The fewest slots between two of one connection.
+    pub(super) apart_least: usize,
+}
+
+impl TurnsRead {
+    /// Both connections' orders are the leg's one: what they differ in is how
+    /// close their own slots came, and how many turns they lived through.
+    fn merge(self, other: TurnsRead) -> TurnsRead {
+        TurnsRead {
+            seed: self.seed,
+            turns: self.turns.min(other.turns),
+            drawn: self.drawn.min(other.drawn),
+            apart_least: self.apart_least.min(other.apart_least),
+        }
+    }
+}
+
+/// One connection's place in each turn. Every connection draws the whole order
+/// from the leg's one seed, so in a turn each place is had once.
+struct Places {
+    at: usize,
+    /// The connection at each place of the turn.
+    order: Vec<usize>,
+    draws: Option<SplitMix64>,
+    /// The turn's place, once it is drawn.
+    place: Option<usize>,
+    read: TurnsRead,
+}
+
+impl Places {
+    fn of(at: usize, connections: usize, seed: Option<u64>) -> Places {
+        let read = TurnsRead { seed, turns: 0, drawn: 0, apart_least: connections };
+        let order = (0..connections).collect();
+        Places { at, order, draws: seed.map(SplitMix64::new), place: None, read }
+    }
+
+    /// The place of the next turn.
+    fn next(&mut self) -> usize {
+        let turn = self.read.turns;
+        let drawn = self.draws.as_mut().is_some_and(|draws| redraw(&mut self.order, turn, draws));
+        let place = self.order.iter().position(|&at| at == self.at).expect("a place of its own");
+        if let Some(before) = self.place.replace(place) {
+            self.read.apart_least = self.read.apart_least.min(self.order.len() + place - before);
+        }
+        self.read.turns += 1;
+        self.read.drawn += u64::from(drawn);
+        place
+    }
+}
+
+/// Shuffles `order` inside windows of [`ORDER_SLOTS`], which every other turn
+/// stand half a window earlier, so a place is not kept to one of them; none
+/// wraps. Whether anything moved.
+fn redraw(order: &mut [usize], turn: u64, draws: &mut SplitMix64) -> bool {
+    let first = if turn.is_multiple_of(2) { 0 } else { (ORDER_SLOTS / 2).min(order.len()) };
+    let (head, tail) = order.split_at_mut(first);
+    let mut moved = false;
+    for window in std::iter::once(head).chain(tail.chunks_mut(ORDER_SLOTS)) {
+        for last in (1..window.len()).rev() {
+            let with = draws.next_below(last as u64 + 1) as usize;
+            window.swap(last, with);
+            moved |= with != last;
+        }
+    }
+    moved
+}
+
+/// The slots of one connection, each at its own instant: the turn's start and
+/// its place in the turn.
+struct Schedule {
+    interval: Duration,
+    turn_began: Instant,
+    slot: Instant,
+    places: Places,
+}
+
+impl Schedule {
+    fn new(began: Instant, interval: Duration, places: Places) -> Schedule {
+        let mut schedule = Schedule { interval, turn_began: began, slot: began, places };
+        schedule.take_place();
+        schedule
+    }
+
+    fn take_place(&mut self) {
+        let of = self.places.order.len() as u32;
+        self.slot = self.turn_began + self.interval * self.places.next() as u32 / of;
+    }
+
+    /// Goes to the slot of the next turn.
+    fn advance(&mut self) {
+        self.turn_began += self.interval;
+        self.take_place();
+    }
+}
+
 /// A leg's share of the offered schedule on each connection.
 #[derive(Clone, Copy)]
 struct Offer {
@@ -210,6 +334,7 @@ struct Paced {
     /// How late a request left after its slot, in nanoseconds: the
     /// generator's own share of a latency.
     late: FineHistogram,
+    turns: TurnsRead,
 }
 
 /// `run` on every connection at once, and this process's CPU over the leg in
@@ -289,7 +414,8 @@ impl WriteLoad<'_> {
             None => closed_loop(stream, &mut talk)?,
             Some(rate) => {
                 let offer = Offer::of(rate, self.connections, PIPELINE, false);
-                open_loop(stream, (at, self.connections), offer, window, &mut talk)?;
+                let places = Places::of(at as usize, self.connections, None);
+                open_loop(stream, places, offer, window, &mut talk)?;
             }
         }
         Ok(talk.share)
@@ -353,8 +479,10 @@ pub(super) struct QueryLoad<'a> {
     pub(super) offered: Option<NonZeroU64>,
     /// Whether the leg's latencies are read: its slots are then met by a spin.
     pub(super) timed: bool,
+    pub(super) turns: Turns,
     pub(super) stored: Stored<'a>,
-    /// The leg's own stream of draws: no two legs ask the same.
+    /// The leg's own stream of draws: no two legs ask the same, nor in one
+    /// order.
     pub(super) stream: u64,
 }
 
@@ -368,6 +496,8 @@ pub(super) struct QueryReport {
     pub(super) sent: u64,
     pub(super) skipped: u64,
     pub(super) late: FineHistogram,
+    /// The orders of its turns, where a schedule was offered.
+    pub(super) turns: Option<TurnsRead>,
     pub(super) split: Split,
     pub(super) generator_cores: f64,
 }
@@ -386,6 +516,14 @@ impl QueryLoad<'_> {
         if self.timed { offer } else { offer.grouped() }
     }
 
+    fn places(&self, at: u64) -> Places {
+        let seed = match self.turns {
+            Turns::Alike => None,
+            Turns::Drawn => Some(ORDER_STREAM ^ self.stream),
+        };
+        Places::of(at as usize, self.connections, seed)
+    }
+
     pub(super) fn run_in(&self, placed: Placed, window: Window) -> Result<QueryReport, String> {
         let Placed { mut streams, split } = placed;
         let (shares, generator_cores) = on_each(&mut streams, |at, stream| {
@@ -394,11 +532,11 @@ impl QueryLoad<'_> {
             let paced = match self.offered {
                 None => {
                     closed_loop(stream, &mut UntilClosed(&mut talk, window))?;
-                    Paced::none()
+                    None
                 }
                 Some(rate) => {
-                    let place = (at, self.connections);
-                    open_loop(stream, place, self.offer(rate), window, &mut talk)?
+                    let offer = self.offer(rate);
+                    Some(open_loop(stream, self.places(at), offer, window, &mut talk)?)
                 }
             };
             Ok((talk.tally, paced))
@@ -411,14 +549,18 @@ impl QueryLoad<'_> {
             sent: 0,
             skipped: 0,
             late: FineHistogram::new(),
+            turns: None,
             split,
             generator_cores,
         };
         for (tally, paced) in shares {
             report.tally.merge(tally);
+            let Some(paced) = paced else { continue };
             report.sent += paced.sent;
             report.skipped += paced.skipped;
             report.late.merge(&paced.late);
+            let merged = report.turns.map_or(paced.turns, |read| read.merge(paced.turns));
+            report.turns = Some(merged);
         }
         Ok(report)
     }
@@ -634,43 +776,38 @@ impl Offer {
     }
 }
 
-impl Paced {
-    fn none() -> Paced {
-        Paced { sent: 0, skipped: 0, late: FineHistogram::new() }
-    }
-}
-
-/// Drives connection `at` of `connections` on its share of a schedule: a
-/// request at each slot, a slot that comes due under a full pipeline skipped,
-/// never sent late. The connections' slots are spread over one interval, and
-/// the last slot is the last before the window closes, so what a leg offers
-/// is its rate's alone.
+/// Drives one connection on its share of a schedule: a request at each slot of
+/// `places`, a slot that comes due under a full pipeline skipped, never sent
+/// late. The connections' slots are spread over one interval, a turn, and the
+/// last slot is the last before the window closes, so what a leg offers is its
+/// rate's alone.
 fn open_loop<T: Talk>(
     stream: &mut TcpStream,
-    (at, connections): (u64, usize),
+    places: Places,
     offer: Offer,
     window: Window,
     talk: &mut T,
 ) -> Result<Paced, String> {
     let Offer { interval, depth, spin, hold } = offer;
-    let mut slot = window.began + interval.mul_f64(at as f64 / connections as f64);
+    let mut schedule = Schedule::new(window.began, interval, places);
     let mut exchange = Exchange::new(depth);
-    let (mut paced, mut sending, mut full) = (Paced::none(), true, false);
+    let (mut sent, mut skipped, mut late) = (0, 0, FineHistogram::new());
+    let (mut sending, mut full) = (true, false);
     let mut timeout = HANG;
     loop {
-        let group = (slot + hold).min(window.to.max(slot));
+        let first = schedule.slot;
+        let group = (first + hold).min(window.to.max(first));
         while sending && exchange.in_flight.len() < depth {
             let now = Instant::now();
-            if std::mem::take(&mut full) && now >= slot {
-                let missed = slots_elapsed(slot, now, interval);
-                let last = window.to.saturating_duration_since(slot);
-                let missed = missed.min(slots(last, interval));
-                paced.skipped += slots_in_window(slot, interval, missed, window.from);
-                for _ in 0..missed {
-                    talk.skipped(slot, now);
-                    slot += interval;
-                }
+            // Each slot by its own instant: two of a connection's stand no
+            // fixed time apart where the order is drawn.
+            while full && schedule.slot <= now && schedule.slot < window.to {
+                skipped += u64::from(window.holds(schedule.slot));
+                talk.skipped(schedule.slot, now);
+                schedule.advance();
             }
+            full = false;
+            let slot = schedule.slot;
             if slot >= window.to {
                 sending = false;
             } else if now < slot || (exchange.tx.is_empty() && now < group) {
@@ -685,30 +822,25 @@ fn open_loop<T: Talk>(
                 };
                 exchange.in_flight.push_back((asked, SentAt { intended: slot, sent: now }));
                 if window.holds(slot) {
-                    paced.sent += 1;
-                    paced.late.record(now.duration_since(slot).as_nanos() as u64);
+                    sent += 1;
+                    late.record(now.duration_since(slot).as_nanos() as u64);
                 }
-                slot += interval;
+                schedule.advance();
             }
         }
         exchange.send(stream)?;
         if exchange.in_flight.is_empty() {
-            return Ok(paced);
+            return Ok(Paced { sent, skipped, late, turns: schedule.places.read });
         }
         full = sending && exchange.in_flight.len() >= depth;
         let timed = sending && !full;
-        let wait = if timed { read_timeout(slot + hold) } else { HANG };
+        let wait = if timed { read_timeout(schedule.slot + hold) } else { HANG };
         if wait != timeout {
             stream.set_read_timeout(Some(wait)).map_err(|e| format!("a read's timeout: {e}"))?;
             timeout = wait;
         }
         exchange.receive(stream, timed, talk)?;
     }
-}
-
-/// Slots `interval` apart that fit in `span`, the one at its start among them.
-fn slots(span: Duration, interval: Duration) -> u64 {
-    span.as_nanos().div_ceil(interval.as_nanos()) as u64
 }
 
 /// The kernel rounds a read's timeout up to its tick, a millisecond here, so
@@ -918,7 +1050,8 @@ mod tests {
         let window = Window::after(10 * interval, 40 * interval);
         let offer = Offer { interval, depth: 2, spin: true, hold: Duration::ZERO };
         let mut slots = Slots::asking(usize::MAX);
-        let paced = open_loop(&mut stream, (1, 2), offer, window, &mut slots).expect("a schedule");
+        let paced = open_loop(&mut stream, Places::of(1, 2, None), offer, window, &mut slots)
+            .expect("a schedule");
         drop(stream);
         server.join().expect("server");
         whole(&mut slots.met, &paced, interval, window);
@@ -938,7 +1071,8 @@ mod tests {
         let window = Window::after(10 * interval, 40 * interval);
         let offer = Offer { interval, depth: 16, spin: false, hold: 3 * interval };
         let mut slots = Slots::asking(usize::MAX);
-        let paced = open_loop(&mut stream, (0, 1), offer, window, &mut slots).expect("a schedule");
+        let paced = open_loop(&mut stream, Places::of(0, 1, None), offer, window, &mut slots)
+            .expect("a schedule");
         drop(stream);
         server.join().expect("server");
         whole(&mut slots.met, &paced, interval, window);
@@ -964,7 +1098,8 @@ mod tests {
         });
         let offer = Offer { interval, depth: 2, spin: false, hold: Duration::ZERO };
         let mut slots = Slots::asking(usize::MAX);
-        let paced = open_loop(&mut stream, (0, 1), offer, window, &mut slots).expect("a schedule");
+        let paced = open_loop(&mut stream, Places::of(0, 1, None), offer, window, &mut slots)
+            .expect("a schedule");
         drop(stream);
         server.join().expect("server");
         whole(&mut slots.met, &paced, interval, window);
@@ -983,7 +1118,8 @@ mod tests {
         let window = Window::after(10 * interval, 60 * HANG);
         let offer = Offer { interval, depth: ASKS + 1, spin: false, hold: Duration::ZERO };
         let mut slots = Slots::asking(ASKS);
-        let paced = open_loop(&mut stream, (0, 1), offer, window, &mut slots).expect("a schedule");
+        let paced = open_loop(&mut stream, Places::of(0, 1, None), offer, window, &mut slots)
+            .expect("a schedule");
         drop(stream);
         server.join().expect("server");
         assert_eq!((slots.met.len(), slots.in_flight_max), (ASKS, ASKS));
@@ -1046,8 +1182,6 @@ mod tests {
         assert_eq!(held(640_000, 16), Duration::from_micros(700), "eight slots, half of sixteen");
         assert_eq!(held(64_000, 16), HOLD);
         assert_eq!(held(640_000, 1), Duration::ZERO, "one in flight has nothing to wait for");
-        let of = |micros| slots(Duration::from_micros(micros), interval);
-        assert_eq!([of(0), of(1), of(2_500), of(2_501)], [0, 1, 1, 2]);
     }
 
     /// A leg whose latency is read meets each slot at its instant; one read for
@@ -1067,6 +1201,7 @@ mod tests {
                 ask,
                 offered: None,
                 timed,
+                turns: Turns::Alike,
             };
             let Offer { depth, spin, hold, .. } =
                 load.offer(NonZeroU64::new(640_000).expect("a rate"));
@@ -1076,6 +1211,192 @@ mod tests {
         assert_eq!(leg(key, true), (PIPELINE, true, Duration::ZERO));
         assert_eq!(leg(key, false), (PIPELINE, false, Duration::from_micros(700)));
         assert_eq!(leg(page, true), (1, true, Duration::ZERO));
+    }
+
+    /// In every turn of a drawn order each connection has one place, and two
+    /// of one connection's are never closer than a window lets them.
+    #[test]
+    fn each_turn_of_a_drawn_order_gives_every_connection_one_place() {
+        for connections in [1, 2, 8, 16, 17, 64, 65] {
+            for seed in 0..20 {
+                let mut all: Vec<Places> =
+                    (0..connections).map(|at| Places::of(at, connections, Some(seed))).collect();
+                for _ in 0..100 {
+                    let mut places: Vec<usize> = all.iter_mut().map(Places::next).collect();
+                    places.sort_unstable();
+                    assert!(places.iter().copied().eq(0..connections), "{places:?}");
+                }
+                let read = all.iter().map(|places| places.read).reduce(TurnsRead::merge);
+                let TurnsRead { turns, apart_least, .. } = read.expect("a connection");
+                assert_eq!(turns, 100);
+                assert!(apart_least + ORDER_SLOTS > connections, "{apart_least}");
+            }
+        }
+        let mut alone = Places::of(0, 1, Some(7));
+        assert_eq!([alone.next(), alone.next()], [0, 0]);
+        assert_eq!(alone.read.drawn, 0, "one connection has no order to draw");
+    }
+
+    /// A turn's draw is a whole one: of 64 connections four stay where they
+    /// were, one a window, as in any order drawn at random. A draw that moved
+    /// two a window would keep most of a cell's neighbours for many turns.
+    #[test]
+    fn a_turns_draw_leaves_few_where_they_were() {
+        let mut all: Vec<Places> = (0..64).map(|at| Places::of(at, 64, Some(5))).collect();
+        let mut turn = || all.iter_mut().map(Places::next).collect::<Vec<_>>();
+        let (mut before, mut stayed) = (turn(), 0);
+        for _ in 0..200 {
+            let now = turn();
+            stayed += now.iter().zip(&before).filter(|(now, before)| now == before).count();
+            before = now;
+        }
+        assert!((200 * 3..200 * 6).contains(&stayed), "{stayed} in 200 turns");
+    }
+
+    /// A leg is told by its least connection, whichever it is merged by.
+    #[test]
+    fn a_legs_turns_are_its_least_connections() {
+        let read =
+            |turns, drawn, apart_least| TurnsRead { seed: Some(1), turns, drawn, apart_least };
+        let (one, other) = (read(9, 2, 60), read(8, 3, 49));
+        assert_eq!(one.merge(other), read(8, 2, 49));
+        assert_eq!(other.merge(one), read(8, 2, 49));
+    }
+
+    /// The row's 64 connections: every turn is another order, a connection
+    /// leaves the window it began in, and its slots come as close as 49 apart,
+    /// 8.1 ms at the row's rate, which no page of it lasts.
+    #[test]
+    fn a_drawn_order_moves_each_turn_and_past_its_windows() {
+        let reach = |seed| {
+            let mut all: Vec<Places> = (0..64).map(|at| Places::of(at, 64, seed)).collect();
+            let mut ends = [[64, 0]; 64];
+            let mut first = Vec::new();
+            for turn in 0..500 {
+                for (places, [low, high]) in all.iter_mut().zip(&mut ends) {
+                    let place = places.next();
+                    (*low, *high) = (place.min(*low), place.max(*high));
+                    if turn == 0 {
+                        first.push(place);
+                    }
+                }
+            }
+            let read = all.iter().map(|places| places.read).reduce(TurnsRead::merge);
+            (read.expect("64 connections"), ends, first)
+        };
+        let (read, ends, first) = reach(Some(3));
+        assert_eq!(read, TurnsRead { seed: Some(3), turns: 500, drawn: 500, apart_least: 49 });
+        assert!(ends.iter().all(|[low, high]| high - low > ORDER_SLOTS), "{ends:?}");
+        assert_ne!(first, reach(Some(4)).2, "another seed, another order");
+        let (kept, ends, first) = reach(None);
+        assert_eq!(kept, TurnsRead { seed: None, turns: 500, drawn: 0, apart_least: 64 });
+        assert!(ends.iter().all(|[low, high]| low == high), "one place, turn after turn");
+        assert!(first.iter().copied().eq(0..64));
+    }
+
+    /// No two legs of a node draw their pages' turns alike, and a leg read in
+    /// its connections' own order draws none.
+    #[test]
+    fn a_legs_turns_are_drawn_from_its_own_stream() {
+        let corpus = Corpus::new(1);
+        let touched = Touched::none(1);
+        let seed = |turns, stream, at| {
+            let load = QueryLoad {
+                port: 0,
+                cells: NonZeroUsize::new(8).expect("cells"),
+                stored: Stored { corpus: &corpus, documents: 1, touched: &touched, order: None },
+                stream,
+                connections: 64,
+                placement: Placement::Balance,
+                ask: Ask::Only(QueryClass::Page),
+                offered: None,
+                timed: true,
+                turns,
+            };
+            load.places(at).read.seed
+        };
+        assert_eq!(seed(Turns::Alike, 1, 5), None);
+        assert!(seed(Turns::Drawn, 1, 5).is_some());
+        assert_ne!(seed(Turns::Drawn, 1, 5), seed(Turns::Drawn, 2, 5));
+        // An order a connection had alone would put two of them in one slot.
+        assert!((0..64).all(|at| seed(Turns::Drawn, 1, at) == seed(Turns::Drawn, 1, 5)));
+    }
+
+    /// A page of a drawn order: what each slot came to, and when the answer
+    /// before it was in.
+    #[derive(Default)]
+    struct Held {
+        met: Vec<(Instant, bool)>,
+        /// The slots skipped at each instant a reply freed the connection.
+        freed: Vec<(Instant, usize)>,
+        done: Vec<(Instant, Instant)>,
+    }
+
+    impl Talk for Held {
+        type Asked = ();
+
+        fn ask(&mut self, tx: &mut Vec<u8>) -> Option<()> {
+            tx.extend_from_slice(b"+PING\r\n");
+            Some(())
+        }
+
+        fn answered(&mut self, (): (), at: SentAt, done: Instant, _: &[u8]) {
+            self.met.push((at.intended, true));
+            self.done.push((at.intended, done));
+        }
+
+        fn skipped(&mut self, intended: Instant, freed: Instant) {
+            self.met.push((intended, false));
+            match self.freed.last_mut() {
+                Some((at, slots)) if *at == freed => *slots += 1,
+                Some(_) | None => self.freed.push((freed, 1)),
+            }
+        }
+    }
+
+    /// One page of five held for three turns, one in flight. The slots of a
+    /// drawn order stand no fixed time apart, so those a held page cost are
+    /// the ones whose own instants came, each once and none beside them.
+    #[test]
+    fn a_page_held_for_three_turns_skips_the_slots_that_came_due() {
+        const CONNECTIONS: usize = 64;
+        let turn = Duration::from_millis(8);
+        let (mut stream, server) = holding(move |_, answered| {
+            if answered % 5 == 4 {
+                held_for(3 * turn);
+            }
+            true
+        });
+        let window = Window::after(4 * turn, 60 * turn);
+        let offer = Offer { interval: turn, depth: 1, spin: true, hold: Duration::ZERO };
+        let places = || Places::of(9, CONNECTIONS, Some(11));
+        let mut held = Held::default();
+        let paced = open_loop(&mut stream, places(), offer, window, &mut held).expect("a schedule");
+        drop(stream);
+        server.join().expect("server");
+        let mut own = places();
+        let slots: Vec<Instant> = (0..64)
+            .map(|at| window.began + at * turn + turn * own.next() as u32 / CONNECTIONS as u32)
+            .collect();
+        held.met.sort_unstable();
+        assert!(held.met.iter().map(|slot| slot.0).eq(slots.iter().copied()), "each turn's own");
+        // What came due while a page was out was skipped, and nothing else.
+        let due = |from: Instant, to: Instant| {
+            slots.iter().filter(|slot| **slot > from && **slot <= to).count()
+        };
+        let mut skipped = 0;
+        for (freed, count) in &held.freed {
+            let (sent, _) = held.done.iter().rfind(|page| page.1 <= *freed).expect("the page out");
+            assert_eq!(due(*sent, *freed), *count);
+            skipped += count;
+        }
+        assert_eq!(skipped, held.met.iter().filter(|slot| !slot.1).count());
+        assert!(held.freed.iter().any(|(_, count)| *count >= 2), "three turns hold two at least");
+        let inside = |sent| {
+            held.met.iter().filter(|slot| slot.1 == sent && window.holds(slot.0)).count() as u64
+        };
+        assert_eq!((paced.sent, paced.skipped), (inside(true), inside(false)));
+        assert_eq!((paced.turns.drawn, paced.turns.turns), (65, 65), "and the one past the end");
     }
 
     /// A read's timeout is whole milliseconds, the kernel's tick, and never

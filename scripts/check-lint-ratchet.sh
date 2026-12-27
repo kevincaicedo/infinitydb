@@ -15,6 +15,12 @@
 #     total above any copy's is red, and a row may rise or appear only on a
 #     file git shows as added or renamed against that copy (a split carries
 #     its counts; a fix does not buy a violation). Moved rows are printed;
+#   * the gates whose limit only comes down (ADR-0270 D3.3) are judged here
+#     too: a FALLING id's threshold is at most the least one that any commit
+#     reachable from HEAD or the base branch tip held, in whichever
+#     *-gates.toml under docs/milestones held the id. A row that is gone, one
+#     that is no ceiling, a limit that is no number and a clone without its
+#     whole history are red: a CI checkout needs fetch-depth: 0;
 #   * one clippy JSON pass per feature set, counted once per span (cargo
 #     re-emits a crate's diagnostics per feature set — ADR-0125 A1);
 #   * both passes keep their own target directory, `lint-ratchet-<key>` under
@@ -79,14 +85,17 @@ INF_HOST="${INF_LINT_RATCHET_HOST:-$(uname -s)}" \
 INF_SCRIPT_DIR="$SCRIPT_DIR" \
 python3 -B - "$work/clippy.json" <<'PY' || verdict=$?
 import json
+import math
 import os
 import re
 import subprocess
 import sys
+import tomllib
 from collections import Counter
 
 sys.path.insert(0, os.environ["INF_SCRIPT_DIR"])
 import lint_scope_table as scope_table
+import source_files
 
 BASELINE, SCOPES = os.environ["INF_BASELINE"], os.environ["INF_SCOPES"]
 BASE_REF, HOST = os.environ["INF_BASE_REF"], os.environ["INF_HOST"]
@@ -99,6 +108,14 @@ FAMILY = {
     "clippy::arithmetic_side_effects": "arith",
 }
 PATH = re.compile(r"^(crates|bins|tests)/[^\t ]+\.rs$")
+GATES = "docs/milestones"
+# The gates whose limit only comes down (ADR-0270 D3.3). One way leads up: a superseding ADR,
+# its number put beside the id here ("ADR-0000"). From then on the commits whose own copy of
+# this script names that ADR beside the id judge it, and the older ones no more.
+FALLING = {
+    "idx_pair_ns_1": None,
+    "idx_pair_ns_4": None,
+}
 errors, notes = [], []
 
 
@@ -256,13 +273,85 @@ for label, ref in copies:
             else:
                 errors.append(f"{fam} row of {f} rose {was} → {n} against the {label} on a file that is neither added nor renamed — a fix does not buy a violation")
 
+# ---- the limits that only come down vs every commit that held one
+def limits(text, label):
+    """(id, threshold) of each FALLING row in one gates file's text. A text that names an id and
+    does not parse, or gives it no finite number, is an error: its limit is unknown, not absent."""
+    if not any(name in text for name in FALLING):
+        return []
+    try:
+        rows = tomllib.loads(text).get("gate", [])
+    except tomllib.TOMLDecodeError as err:
+        errors.append(f"{label} names a falling limit and does not parse: {err}")
+        return []
+    if '"""' in text or "'''" in text:  # inf-bench reads it a line at a time, a string's lines too
+        errors.append(f"{label} names a falling limit and holds a string of several lines, whose lines the harness reads as fields")
+    found = []
+    for row in rows:
+        name, value = row.get("id"), row.get("threshold")
+        if name not in FALLING:
+            continue
+        if row.get("comparator") not in ("<=", "<"):
+            errors.append(f"{label}: {name} is compared by {row.get('comparator')!r}, and a limit that only comes down is a ceiling")
+        if type(value) in (int, float) and math.isfinite(value):
+            found.append((name, value))
+        else:
+            errors.append(f"{label}: the threshold of {name} is {value!r}, not a number")
+    return found
+
+
+def judges(commit, name):
+    """Whether this commit's copy holds the id down: all do, until an ADR stands beside it."""
+    adr = FALLING[name]
+    return adr is None or f'"{name}": "{adr}"' in git("show", f"{commit}:{SELF}").stdout
+
+
+if git("rev-parse", "--is-shallow-repository").stdout.strip() != "false":
+    errors.append("SCOPE: a shallow clone holds a part of the history and reads as all of it (git fetch --unshallow; CI needs fetch-depth: 0)")
+tree = {}
+for path in source_files.tree_listing(GATES, "*-gates.toml") if os.path.isdir(GATES) else []:
+    for name, value in limits(path.read_text(encoding="utf-8"), str(path)):
+        if name in tree:
+            errors.append(f"{path}: {name} has a second row — which one binds is unknown")
+        tree[name] = max(value, tree.get(name, value))
+tips = [ref for ref in ("HEAD", BASE_REF) if git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").returncode == 0]
+# Without --full-history git leaves out the side of a merge whose file the merge did not take.
+walked = git("log", "--full-history", "--format=%H", *tips, "--", GATES)
+if walked.returncode != 0:
+    scope_error(f"the history of {GATES} cannot be read: {walked.stderr.strip()}")
+commits = list(dict.fromkeys(tips + walked.stdout.split()))
+copies_read, least = {}, {}  # blob -> its limits; id -> (its least limit, the commit that held it)
+for commit in commits:
+    listed = git("ls-tree", "-r", commit, f"{GATES}/")
+    if listed.returncode != 0:
+        scope_error(f"{commit}:{GATES} cannot be read: {listed.stderr.strip()}")
+    for line in listed.stdout.splitlines():
+        blob, path = line.split()[2], line.split("\t")[1]
+        if not path.endswith("-gates.toml"):
+            continue
+        if blob not in copies_read:
+            shown = git("cat-file", "blob", blob)
+            if shown.returncode != 0:
+                scope_error(f"{commit}:{path} cannot be read: {shown.stderr.strip()}")
+            copies_read[blob] = limits(shown.stdout, f"{commit[:12]}:{path}")
+        for name, value in copies_read[blob]:
+            if judges(commit, name) and value < least.get(name, (math.inf,))[0]:
+                least[name] = (value, commit[:12])
+for name in FALLING:
+    if name not in least:
+        notes.append(f"{name}: " + (f"a first row, {tree[name]:g}" if name in tree else "no row, and no commit held one"))
+    elif name not in tree:
+        errors.append(f"{name} has no row in {GATES}, and {least[name][1]} held one at {least[name][0]:g} — a limit is not dropped")
+    elif tree[name] > least[name][0]:
+        errors.append(f"{name}'s limit is {tree[name]:g}, and {least[name][1]} held {least[name][0]:g} — it only comes down; the way up is a superseding ADR's number beside the id in {SELF}")
+
 if errors:
     for e in errors:
         print(f"LINT-RATCHET violation: {e}")
     print(f"lint-ratchet FAILED: {len(errors)} violation(s)")
     sys.exit(1)
 scope = ", ".join(f"{fam} {totals[fam]} in {sum(1 for k in table if k[0] == fam)} file(s)" for fam in sorted(totals))
-print(f"lint-ratchet OK: {scope or 'no backlog'} (the baseline backlog); {len(scopes_tbl.families('ratchet'))} (scope, family) ratcheted, {len(scopes_tbl.families('deny'))} denied")
+print(f"lint-ratchet OK: {scope or 'no backlog'} (the baseline backlog); {len(scopes_tbl.families('ratchet'))} (scope, family) ratcheted, {len(scopes_tbl.families('deny'))} denied; {len([n for n in FALLING if n in tree])} of {len(FALLING)} falling limits held, over {len(copies_read)} copies in {len(commits)} commits")
 for m in sorted(moved):
     print(f"    moved: {m}")
 for n in notes:

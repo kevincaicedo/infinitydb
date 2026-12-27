@@ -223,6 +223,7 @@ impl<'r> Image<'r> {
             connections: 16,
             placement: Placement::Balance,
             timed: false,
+            turns: crate::m45rows::ql_load::Turns::Alike,
             writes: None,
             duration: Duration::from_secs(1),
         };
