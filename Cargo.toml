@@ -565,6 +565,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_numsub_walks_slots)',
     'cfg(inf_canary_one_cell_unpinned)',
     'cfg(inf_canary_open_file_unasked)',
+    'cfg(inf_canary_open_limit_unraised)',
     'cfg(inf_canary_open_scan_begun_only)',
     'cfg(inf_canary_open_takes_newest_image)',
     'cfg(inf_canary_ordinals_every_slot)',

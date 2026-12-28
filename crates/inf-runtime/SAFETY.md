@@ -122,6 +122,13 @@ boot-scoped read-ahead worker). The kernel copies the mask; no caller
 memory is retained. tid 0 = the calling thread; a full mask is intersected
 with the online set by the kernel, so no error path depends on topology.
 
+## 1c-files. The open-file limit (`open_files.rs`)
+
+One `getrlimit` and at most one `setrlimit` of `RLIMIT_NOFILE`, each over a
+`rlimit` on the caller's stack: the kernel fills or copies it before the call
+returns and keeps no pointer. The hard half written back is the one just
+read. Called once, on the main thread, before any cell's thread exists.
+
 ## 1d. Termination signals (`signal.rs`, ADR-0124 D1)
 
 One `sigaction` per signal (`SIGTERM`, `SIGINT`) from a zeroed struct with
