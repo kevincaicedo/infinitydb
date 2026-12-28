@@ -10,9 +10,10 @@
 //! The `MANIFEST` guards against a mistake, not against a forger: who writes
 //! both files can write what he likes.
 
-use std::io::Read as _;
+use std::fs::File;
+use std::io::{Read as _, Seek as _};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::cli::{Flags, default_infinityd_bin};
 use crate::envcheck::{Probe, ProbeResult};
@@ -24,9 +25,15 @@ const RECIPE: &str = include_str!("../../../Dockerfile");
 /// What a report says of a file that `scripts/release-build.sh` did not write.
 const NATIVE: &str = "native build, not the release's";
 
-/// glibc's loaders on the architectures that ship: `where` of
-/// `scripts/release-build.sh` holds the programs to them.
-const LOADERS: [&str; 2] = ["/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-aarch64.so.1"];
+/// glibc's loader for `arch`, one of the two that ship: `where` of
+/// `scripts/release-build.sh` holds the programs to them. A box with an
+/// emulator starts the other architecture's file too, and its rate is no node's.
+fn loader_of(arch: &str) -> &'static str {
+    match arch {
+        "aarch64" => "/lib/ld-linux-aarch64.so.1",
+        _ => "/lib64/ld-linux-x86-64.so.2",
+    }
+}
 
 /// A `MANIFEST` is one line a file and under 10 KB; a longer file beside a node
 /// is something else, and is refused unread.
@@ -38,17 +45,20 @@ pub(crate) struct RunNodes {
     pub reference_box: bool,
     pub candidate: NodeFile,
     pub baseline: Option<NodeFile>,
+    /// What this process's environment moves in each node it starts.
+    environment: Option<String>,
 }
 
 impl RunNodes {
     /// The verb's `--infinityd-bin` and `--baseline-bin`, judged and printed.
     pub(crate) fn of(flags: &Flags) -> Result<RunNodes, String> {
-        RunNodes::of_env(flags, in_this_process)
+        RunNodes::of_env(flags, &variables())
     }
 
-    fn of_env(flags: &Flags, is_set: impl Fn(&str) -> bool) -> Result<RunNodes, String> {
-        if flags.bool("reference-box") {
-            untouched(is_set).map_err(|why| format!("--reference-box: {why}"))?;
+    fn of_env(flags: &Flags, variables: &[String]) -> Result<RunNodes, String> {
+        let environment = outside(variables);
+        if let Some(why) = environment.as_ref().filter(|_| flags.bool("reference-box")) {
+            return Err(format!("--reference-box: {why} (ADR-0254 D5)"));
         }
         let candidate = match flags.get("attach-port") {
             Some(port) => NodeFile::attached(flags, port)?,
@@ -61,23 +71,29 @@ impl RunNodes {
                 .get("baseline-bin")
                 .map(|path| NodeFile::of(flags, path))
                 .transpose()?,
+            environment,
         };
         println!("{}", nodes.lines());
         Ok(nodes)
     }
 
-    /// The report head's line for each file.
+    /// The report head's line for each file, and for an environment that moves
+    /// them.
     pub(crate) fn lines(&self) -> String {
-        let candidate = format!("node: {}", self.candidate.label());
-        match &self.baseline {
-            Some(baseline) => format!("{candidate}\nbaseline node: {}", baseline.label()),
-            None => candidate,
+        let mut lines = format!("node: {}", self.candidate.label());
+        if let Some(baseline) = &self.baseline {
+            lines.push_str(&format!("\nbaseline node: {}", baseline.label()));
         }
+        if let Some(moved) = &self.environment {
+            lines.push_str(&format!("\nnode environment: {moved}"));
+        }
+        lines
     }
 
     #[cfg(test)]
     pub(crate) fn for_test(reference_box: bool) -> RunNodes {
-        RunNodes { reference_box, candidate: NodeFile::for_test("infinityd"), baseline: None }
+        let candidate = NodeFile::for_test("infinityd");
+        RunNodes { reference_box, candidate, baseline: None, environment: None }
     }
 }
 
@@ -89,6 +105,11 @@ pub(crate) enum NodeFile {
     Native {
         path: String,
         why: String,
+    },
+    /// A node that something else started: which file it runs is not known, so
+    /// it is called neither the release's nor another.
+    Attached {
+        node: String,
     },
 }
 
@@ -107,7 +128,6 @@ impl NodeFile {
         }
     }
 
-    /// A node that something else started: which file it runs is not known.
     fn attached(flags: &Flags, port: &str) -> Result<NodeFile, String> {
         if flags.bool("reference-box") {
             return Err(format!(
@@ -115,8 +135,7 @@ impl NodeFile {
                  no file is judged (ADR-0254 D5)"
             ));
         }
-        let why = "this run did not start it, so its file is not judged".to_owned();
-        Ok(NodeFile::Native { path: format!("the node attached at port {port}"), why })
+        Ok(NodeFile::Attached { node: format!("the node attached at port {port}") })
     }
 
     #[cfg(test)]
@@ -128,6 +147,19 @@ impl NodeFile {
         match self {
             NodeFile::Release(release) => &release.path,
             NodeFile::Native { path, .. } => path,
+            NodeFile::Attached { node } => node,
+        }
+    }
+
+    /// The path that a start takes, read again before each one: a campaign
+    /// starts its node many times, and a build into the same directory
+    /// meanwhile would put another file under the report's label. The sum is
+    /// read a moment before the kernel opens the file, not by its handle.
+    pub(crate) fn to_start(&self) -> Result<&str, String> {
+        match self {
+            NodeFile::Release(release) => release.unchanged(),
+            NodeFile::Native { path, .. } => Ok(path),
+            NodeFile::Attached { node } => Err(format!("{node} has no file to start")),
         }
     }
 
@@ -136,6 +168,9 @@ impl NodeFile {
         match self {
             NodeFile::Release(release) => release.label(),
             NodeFile::Native { why, .. } => format!("{NATIVE} ({why})"),
+            NodeFile::Attached { node } => {
+                format!("{node}, which this run did not start: its file is not judged")
+            }
         }
     }
 
@@ -173,19 +208,29 @@ impl ReleaseBinary {
         let manifest = manifest_text(&manifest_path)?;
         let manifest = Manifest::parse(&manifest).map_err(|why| format!("{shown}: {why}"))?;
         let path = real.to_str().ok_or_else(|| format!("{path}: its path is not UTF-8"))?;
-        let sha256 = sha256(path)?;
-        if real.file_name().is_none_or(|name| name != "infinityd") || sha256 != manifest.sha256 {
+        if real.file_name().is_none_or(|name| name != "infinityd") {
+            return Err(format!(
+                "{path}: a release's node is named `infinityd`, beside its MANIFEST: give the one \
+                 in the script's directory, or copy both under those names"
+            ));
+        }
+        let mut file = File::open(&real).map_err(|e| format!("{path}: {e}"))?;
+        let sha256 = sha256_of(&file, path)?;
+        if sha256 != manifest.sha256 {
             return Err(format!(
                 "{shown} says `{}  infinityd`; {path} wants `{sha256}  infinityd`",
                 manifest.sha256
             ));
         }
-        let bytes = std::fs::read(&real).map_err(|e| format!("{path}: {e}"))?;
-        let loader = interpreter(&bytes).unwrap_or("none");
-        if !LOADERS.contains(&loader) {
+        let mut bytes = Vec::new();
+        file.rewind()
+            .and_then(|()| file.read_to_end(&mut bytes))
+            .map_err(|e| format!("{path}: {e}"))?;
+        let (loader, wanted) =
+            (interpreter(&bytes).unwrap_or("none"), loader_of(std::env::consts::ARCH));
+        if loader != wanted {
             return Err(format!(
-                "{path} asks for the loader `{loader}`, not {}",
-                LOADERS.join(" or ")
+                "{path} asks for the loader `{loader}`; a release's for this box asks for `{wanted}`"
             ));
         }
         Ok(ReleaseBinary {
@@ -194,6 +239,18 @@ impl ReleaseBinary {
             sha256,
             libc: manifest.libc.to_owned(),
         })
+    }
+
+    fn unchanged(&self) -> Result<&str, String> {
+        let now = sha256(&self.path)?;
+        if now == self.sha256 {
+            return Ok(&self.path);
+        }
+        Err(format!(
+            "{} changed since this run judged it: its sha256 was {}, and is {now}; start the run \
+             again on a directory that no build writes to",
+            self.path, self.sha256
+        ))
     }
 
     /// The host's glibc is the one the file runs on, and sets its rate.
@@ -210,26 +267,28 @@ impl ReleaseBinary {
     }
 }
 
-/// What moves a node's numbers from outside its file: glibc's own settings, and
-/// a library put before those it was linked with.
-const OUTSIDE: [&str; 3] = ["GLIBC_TUNABLES", "LD_PRELOAD", "LD_LIBRARY_PATH"];
-
-/// Whether a published number may be read on a node of this environment, where
-/// `is_set` says which variables are.
-fn untouched(is_set: impl Fn(&str) -> bool) -> Result<(), String> {
-    let set: Vec<&str> = OUTSIDE.into_iter().filter(|name| is_set(name)).collect();
-    if set.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "{} set: it moves a number from outside the node's file; unset it, and \
-         start this program itself (`cargo run` sets LD_LIBRARY_PATH)",
-        set.join(", ")
-    ))
+/// What the environment changes in a node that starts under it, by the names
+/// that glibc and the server read there: the loader's, the allocator's, glibc's
+/// settings, and the server's own choice of its ring. By their beginnings, so
+/// that a name more needs no entry here.
+fn outside(variables: &[String]) -> Option<String> {
+    let moves = |name: &&String| {
+        ["LD_", "MALLOC_", "GLIBC_TUNABLES", "INF_URING_"].iter().any(|of| name.starts_with(of))
+    };
+    let mut set: Vec<&str> = variables.iter().filter(moves).map(String::as_str).collect();
+    set.sort_unstable();
+    (!set.is_empty()).then(|| {
+        format!(
+            "{} set: it moves a number from outside the node's file; unset it, and start this \
+             program itself (`cargo run` sets LD_LIBRARY_PATH)",
+            set.join(", ")
+        )
+    })
 }
 
-fn in_this_process(name: &str) -> bool {
-    std::env::var_os(name).is_some()
+/// The names that this process's environment holds.
+fn variables() -> Vec<String> {
+    std::env::vars_os().map(|(name, _)| name.to_string_lossy().into_owned()).collect()
 }
 
 /// `env-check --node <file>`: the judge of a script that starts its node
@@ -238,12 +297,17 @@ pub(crate) struct ReleaseNode(Result<String, String>);
 
 impl ReleaseNode {
     pub(crate) fn of(path: &str) -> ReleaseNode {
-        ReleaseNode::of_env(path, in_this_process)
+        ReleaseNode::of_env(path, &variables())
     }
 
-    fn of_env(path: &str, is_set: impl Fn(&str) -> bool) -> ReleaseNode {
-        let read = untouched(is_set).and_then(|()| ReleaseBinary::open(path));
-        ReleaseNode(read.map(|release| release.label()))
+    /// The file first: a refusal of the environment alone says that the file is
+    /// the release's.
+    fn of_env(path: &str, variables: &[String]) -> ReleaseNode {
+        let label = ReleaseBinary::open(path).map(|release| release.label());
+        ReleaseNode(label.and_then(|label| match outside(variables) {
+            Some(moved) => Err(format!("{label}; but {moved}")),
+            None => Ok(label),
+        }))
     }
 }
 
@@ -263,7 +327,7 @@ impl Probe for ReleaseNode {
 
 fn manifest_text(path: &Path) -> Result<String, String> {
     let shown = path.display();
-    let file = std::fs::File::open(path)
+    let file = File::open(path)
         .map_err(|e| format!("{shown}: {e}; scripts/release-build.sh <out> writes one"))?;
     let mut text = String::new();
     let read = file.take(MANIFEST_BYTES_MAX + 1).read_to_string(&mut text);
@@ -357,17 +421,25 @@ fn interpreter(elf: &[u8]) -> Option<&str> {
     })
 }
 
-/// The sha256 of a file's bytes, by `sha256sum`.
+/// The sha256 of a file's bytes.
 pub(crate) fn sha256(path: &str) -> Result<String, String> {
+    let file = File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    sha256_of(&file, path)
+}
+
+/// The same of an open file, which is read to its end, by `sha256sum` from its
+/// standard input: given a name with a backslash it prints another form.
+fn sha256_of(file: &File, shown: &str) -> Result<String, String> {
+    let input = file.try_clone().map_err(|e| format!("{shown}: {e}"))?;
     let out = Command::new("sha256sum")
-        .arg(path)
+        .stdin(Stdio::from(input))
         .output()
-        .map_err(|e| format!("sha256sum {path}: {e}"))?;
+        .map_err(|e| format!("sha256sum of {shown}: {e}"))?;
     if !out.status.success() {
-        return Err(format!("sha256sum {path}: {}", out.status));
+        return Err(format!("sha256sum of {shown}: {}", out.status));
     }
     sha256_digest(&String::from_utf8_lossy(&out.stdout))
-        .ok_or_else(|| format!("sha256sum {path} printed no digest"))
+        .ok_or_else(|| format!("sha256sum of {shown} printed no digest"))
 }
 
 /// The digest `sha256sum` prints first: 64 hex digits.

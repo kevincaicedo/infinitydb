@@ -13,7 +13,7 @@ impl Release {
         let root = std::env::temp_dir().join(format!("inf-node-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&root).expect("a directory");
         let release = Release(root);
-        release.write("infinityd", &elf(LOADERS[0]));
+        release.write("infinityd", &elf(here()));
         release.seal();
         release
     }
@@ -60,6 +60,11 @@ impl Drop for Release {
     }
 }
 
+/// The loader that a release's file asks for on this box.
+fn here() -> &'static str {
+    loader_of(std::env::consts::ARCH)
+}
+
 const COMMIT: &str = "49028edeb0000000000000000000000000000001";
 const RECIPE_COMMIT: &str = "49028edeb0000000000000000000000000000002";
 
@@ -104,7 +109,7 @@ fn a_build_with_no_manifest_is_refused() {
 fn a_file_changed_by_one_byte_is_refused_by_both_sums() {
     let release = Release::new("byte");
     let listed = sha256(&release.path()).expect("a digest");
-    let mut bytes = elf(LOADERS[0]);
+    let mut bytes = elf(here());
     bytes.push(b'x');
     release.write("infinityd", &bytes);
     let why = release.refusal();
@@ -166,8 +171,10 @@ fn the_recipe_has_two_images_and_a_date() {
 #[test]
 fn a_loader_that_is_not_glibcs_is_refused() {
     let release = Release::new("musl");
+    let other = if here() == loader_of("aarch64") { "x86_64" } else { "aarch64" };
     for (file, said) in [
         (elf("/lib/ld-musl-x86_64.so.1"), "`/lib/ld-musl-x86_64.so.1`"),
+        (elf(loader_of(other)), &format!("`{}`", loader_of(other))),
         (b"#!/bin/sh\n".to_vec(), "`none`"),
     ] {
         release.write("infinityd", &file);
@@ -175,15 +182,62 @@ fn a_loader_that_is_not_glibcs_is_refused() {
         let why = release.refusal();
         assert!(why.contains(&format!("the loader {said}")), "{why}");
     }
-    release.write("infinityd", &elf(LOADERS[1]));
+}
+
+#[test]
+fn each_architecture_that_ships_has_its_loader() {
+    assert_eq!(loader_of("x86_64"), "/lib64/ld-linux-x86-64.so.2");
+    assert_eq!(loader_of("aarch64"), "/lib/ld-linux-aarch64.so.1");
+}
+
+/// A build into the campaign's directory, while it runs: the next start is
+/// refused by both sums, whether the file was written over or replaced, and
+/// with a manifest of its own or not.
+#[test]
+fn a_file_changed_after_it_was_judged_is_not_started() {
+    let release = Release::new("later");
+    let run = run(&["--infinityd-bin", &release.path()]).expect("a dev run");
+    let judged = sha256(&release.path()).expect("a digest");
+    assert_eq!(run.candidate.to_start().expect("as judged"), run.candidate.path());
+    let mut other = elf(here());
+    other.push(b'x');
+    release.write("next", &other);
+    std::fs::rename(release.0.join("next"), release.path()).expect("replaced");
     release.seal();
-    ReleaseBinary::open(&release.path()).expect("arm64's file");
+    let now = sha256(&release.path()).expect("a digest");
+    let why = run.candidate.to_start().expect_err("another file");
+    assert!(why.contains(&format!("was {judged}, and is {now}")), "{why}");
+    let spawned = crate::gaterun::launch_infinityd(&run.candidate, 1, &[]).err();
+    assert_eq!(spawned, Some(why));
+}
+
+/// The commit's directory may be named by a link, and a name may hold a space
+/// or a backslash, which `sha256sum <name>` escapes.
+#[test]
+fn a_release_is_read_under_any_name_of_its_directory() {
+    let release = Release::new("a b\\c");
+    let link = release.0.with_extension("link");
+    std::os::unix::fs::symlink(&release.0, &link).expect("a link");
+    let named = ReleaseBinary::open(link.join("infinityd").to_str().expect("UTF-8"));
+    std::fs::remove_file(&link).expect("removed");
+    assert_eq!(named.expect("the release's file").path, release.path());
+}
+
+/// A copy under a campaign's own name has the manifest's sum, so the refusal
+/// speaks of the name.
+#[test]
+fn a_release_under_another_name_is_refused_by_its_name() {
+    let release = Release::new("renamed");
+    let path = release.0.join("tip.infinityd");
+    std::fs::rename(release.path(), &path).expect("renamed");
+    let why = ReleaseBinary::open(path.to_str().expect("UTF-8")).expect_err("refused");
+    assert!(why.contains("a release's node is named `infinityd`, beside its MANIFEST"), "{why}");
 }
 
 #[test]
 fn the_loader_is_read_from_a_whole_file_alone() {
-    let whole = elf(LOADERS[0]);
-    assert_eq!(interpreter(&whole), Some(LOADERS[0]));
+    let whole = elf(here());
+    assert_eq!(interpreter(&whole), Some(here()));
     assert!((0..whole.len()).all(|cut| interpreter(&whole[..cut]).is_none()));
     for (at, width) in [(32, 8), (54, 2), (56, 2), (128, 8), (152, 8)] {
         let mut wild = whole.clone();
@@ -216,19 +270,65 @@ fn a_manifest_that_says_a_thing_twice_or_not_is_refused() {
 #[test]
 fn another_program_of_the_release_is_no_node() {
     let release = Release::new("inf");
-    release.write("inf", &elf(LOADERS[0]));
+    release.write("inf", &elf(here()));
     let path = release.0.join("inf");
     let why = ReleaseBinary::open(path.to_str().expect("UTF-8")).expect_err("refused");
-    assert!(why.contains("inf wants `"), "{why}");
+    assert!(why.contains("a release's node is named `infinityd`"), "{why}");
 }
 
+fn names(set: &[&str]) -> Vec<String> {
+    set.iter().map(|&name| name.to_owned()).collect()
+}
+
+/// glibc's names in its loader, and the server's three: each changes what the
+/// file does, and none of them is in the file.
 #[test]
 fn what_moves_a_number_from_outside_the_file_is_named() {
-    assert_eq!(untouched(|_| false), Ok(()));
-    for name in ["GLIBC_TUNABLES", "LD_PRELOAD", "LD_LIBRARY_PATH"] {
-        let why = untouched(|asked| asked == name).expect_err("refused");
+    let harmless = ["PATH", "INF_GATERUN_STDERR_DIR", "OLD_LD_PRELOAD", "CARGO_HOME"];
+    assert_eq!(outside(&names(&harmless)), None);
+    for name in [
+        "GLIBC_TUNABLES",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "LD_BIND_NOW",
+        "MALLOC_ARENA_MAX",
+        "MALLOC_TOP_PAD_",
+        "INF_URING_FORCE_DEGRADED",
+        "INF_URING_NO_DEFER_TASKRUN",
+        "INF_URING_SUBMIT_PER_OP",
+    ] {
+        let why = outside(&names(&["PATH", name])).expect("named");
         assert!(why.starts_with(&format!("{name} set")), "{why}");
     }
+    let both = outside(&names(&["MALLOC_PERTURB_", "LD_PRELOAD"])).expect("named");
+    assert!(both.starts_with("LD_PRELOAD, MALLOC_PERTURB_ set"), "{both}");
+}
+
+/// A run that does not bind takes such an environment, and its report's head
+/// says so under the file's own line.
+#[test]
+fn a_report_names_an_environment_that_moves_its_node() {
+    let release = Release::new("moved");
+    let args = flags(&["--infinityd-bin", &release.path()]);
+    let head = |set: &[&str]| RunNodes::of_env(&args, &names(set)).expect("a dev run").lines();
+    assert!(!head(&["PATH"]).contains("environment"), "{}", head(&["PATH"]));
+    let moved = head(&["INF_URING_FORCE_DEGRADED"]);
+    let lines: Vec<&str> = moved.lines().collect();
+    assert_eq!(lines.len(), 2, "{moved}");
+    assert!(lines[0].starts_with("node: the release's file, commit "), "{moved}");
+    assert!(lines[1].starts_with("node environment: INF_URING_FORCE_DEGRADED set"), "{moved}");
+}
+
+/// Which file an attached node runs is not known: it is not called a native
+/// build, since a soak's is the release's.
+#[test]
+fn an_attached_node_is_called_neither_the_releases_nor_another() {
+    let nodes = run(&["--attach-port", "7000"]).expect("a dev run");
+    let said = nodes.lines();
+    assert!(said.contains("port 7000, which this run did not start"), "{said}");
+    assert!(!said.contains(NATIVE) && !said.contains("the release's file"), "{said}");
+    assert!(nodes.candidate.to_start().is_err());
 }
 
 /// A script's check says the release's label, or the constructor's refusal.
@@ -236,10 +336,14 @@ fn what_moves_a_number_from_outside_the_file_is_named() {
 fn a_scripts_check_is_the_constructors_word() {
     let release = Release::new("script");
     let probe =
-        |path: &str| crate::envcheck::ProbeOutcome::of(&ReleaseNode::of_env(path, |_| false));
+        |path: &str| crate::envcheck::ProbeOutcome::of(&ReleaseNode::of_env(path, &names(&[])));
     let passed = probe(&release.path());
     assert_eq!(passed.result, ProbeResult::Pass);
     assert!(passed.detail().contains(COMMIT), "{}", passed.detail());
+    let moved = ReleaseNode::of_env(&release.path(), &names(&["LD_AUDIT"]));
+    let moved = crate::envcheck::ProbeOutcome::of(&moved);
+    assert!(matches!(moved.result, ProbeResult::Fail(_)), "{}", moved.detail());
+    assert!(moved.detail().contains("; but LD_AUDIT set"), "{}", moved.detail());
     release.plant(COMMIT, "main");
     assert!(probe(&release.path()).detail().contains("`# commit main`"));
 }
@@ -251,7 +355,7 @@ fn flags(args: &[&str]) -> Flags {
 }
 
 fn run(args: &[&str]) -> Result<RunNodes, String> {
-    RunNodes::of_env(&flags(args), |_| false)
+    RunNodes::of_env(&flags(args), &names(&[]))
 }
 
 /// The candidate and the baseline both: a binding run starts no other file,
@@ -278,8 +382,6 @@ fn a_binding_run_takes_the_releases_file_alone() {
 
 #[test]
 fn a_binding_run_attaches_to_no_node() {
-    let named = run(&["--attach-port", "7000"]).expect("a dev run").lines();
-    assert!(named.contains("this run did not start it"), "{named}");
     let why = run(&["--reference-box", "--attach-port", "7000"]).err().expect("refused");
     assert!(why.starts_with("--attach-port 7000 with --reference-box"), "{why}");
 }
@@ -288,7 +390,7 @@ fn a_binding_run_attaches_to_no_node() {
 fn a_binding_run_refuses_an_environment_that_moves_the_file() {
     let release = Release::new("environment");
     let args = ["--infinityd-bin", &release.path(), "--reference-box"];
-    let of = |args: &[&str]| RunNodes::of_env(&flags(args), |name| name == "LD_PRELOAD");
+    let of = |args: &[&str]| RunNodes::of_env(&flags(args), &names(&["LD_PRELOAD"]));
     of(&args[..2]).expect("a dev run");
     let why = of(&args).err().expect("refused");
     assert!(why.starts_with("--reference-box: LD_PRELOAD set"), "{why}");

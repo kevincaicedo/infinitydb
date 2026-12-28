@@ -1,32 +1,81 @@
-//! Every process that the two bench tools start, by file (ADR-0254 D5): a node
-//! has one way, `launch_infinityd` from a judged [`super::NodeFile`] here and
-//! `inf-compare`'s own from a file that this harness judged for it. A start that
-//! is not in this table is a red, so a verb that starts a node another way
-//! says so here or does not merge.
+//! Every process that the two bench tools start, by file and program (ADR-0254
+//! D5): a node has one way, `launch_infinityd` from a judged
+//! [`super::NodeFile`] here and `inf-compare`'s own from a file that this
+//! harness judged for it. A start that is not in this table is a red, so a verb
+//! that starts a node another way says so here or does not merge.
+//!
+//! A type holds the launcher's side. This side is a table, since no type keeps
+//! `std::process::Command` out of a module, and clippy reads one list of
+//! refused methods for the whole workspace, whose tests start processes
+//! everywhere. The reader sees `Command::new` whatever stands before it, and
+//! refuses the spellings under which it would not.
 
 use std::path::Path;
 
-/// File, its `Command::new` calls, and what they start.
-const STARTS: [(&str, usize, &str); 14] = [
-    ("inf-bench/src/blobset.rs", 1, "test: a shell"),
-    ("inf-bench/src/envcheck.rs", 1, "the host's git and pmset"),
+/// File, the program of each `Command::new` in it as written, and what that is.
+const STARTS: [(&str, &[&str], &str); 15] = [
+    ("inf-bench/src/blobset.rs", &["\"sh\""], "a test's"),
+    ("inf-bench/src/envcheck.rs", &["cmd"], "the host's git and pmset"),
     (
         "inf-bench/src/gaterun.rs",
-        7,
-        "ServerCommand, private: NODE by launch_infinityd, and the comparators redis and \
-         dragonfly; its setpriv; a kill; dragonfly's version; tests: true, this binary",
+        &[
+            "&bin",
+            "\"setpriv\"",
+            "\"setpriv\"",
+            "\"kill\"",
+            "Server: path",
+            "Server: bin",
+            "bin",
+            "Server: bin",
+            "\"true\"",
+            "Server: \"sh\"",
+            "Server: \"sleep\"",
+            "std::env::current_exe().expect(\"this binary\")",
+        ],
+        "the server as named (macOS) and under setpriv; a stop; NODE, by launch_infinityd; \
+         dragonfly, its version, redis; tests'",
     ),
-    ("inf-bench/src/gaterun/proc/tests.rs", 1, "test: sleep"),
-    ("inf-bench/src/m45rows/index_rows.rs", 1, "taskset over this harness's own threads"),
-    ("inf-bench/src/m45rows/index_rows/boot.rs", 1, "a kill"),
-    ("inf-bench/src/m45rows/s39d.rs", 1, "inf cache-evict"),
-    ("inf-bench/src/m45rows/scan_storm.rs", 1, "test: a shell"),
-    ("inf-bench/src/node.rs", 3, "the file's --version, sha256sum, getconf"),
-    ("inf-compare/src/affinity.rs", 1, "the generators and a wrapped server"),
-    ("inf-compare/src/engine.rs", 9, "NODE and the comparators, by spawn; docker; versions"),
-    ("inf-compare/src/env.rs", 3, "inf-bench env-check, versions, the host's tools"),
-    ("inf-compare/src/main.rs", 1, "docker info"),
-    ("inf-compare/src/node.rs", 1, "inf-bench env-check --node: the judge of its NODE"),
+    ("inf-bench/src/gaterun/proc/tests.rs", &["\"sleep\""], "a test's"),
+    ("inf-bench/src/m45rows/index_rows.rs", &["\"taskset\""], "over this harness's own threads"),
+    ("inf-bench/src/m45rows/index_rows/boot.rs", &["\"kill\""], "a stop"),
+    ("inf-bench/src/m45rows/s39d.rs", &["&inf"], "inf cache-evict"),
+    ("inf-bench/src/m45rows/scan_storm.rs", &["\"sh\""], "a test's"),
+    (
+        "inf-bench/src/node.rs",
+        &["self.path()", "\"getconf\"", "\"sha256sum\""],
+        "the file's --version; the host's libc; a sum",
+    ),
+    ("inf-compare/src/affinity.rs", &["program"], "the generators, and a server's taskset"),
+    (
+        "inf-compare/src/engine.rs",
+        &[
+            "\"docker\"",
+            "\"docker\"",
+            "\"docker\"",
+            "\"docker\"",
+            "program",
+            "\"ps\"",
+            "\"docker\"",
+            "program",
+            "program",
+        ],
+        "containers; a version; NODE and the comparators, by spawn; whether one is on PATH",
+    ),
+    ("inf-compare/src/env.rs", &["path", "program", "program"], "env-check; the host's tools"),
+    ("inf-compare/src/env/tests.rs", &["\"cp\""], "a test's"),
+    ("inf-compare/src/main.rs", &["\"docker\""], "docker info"),
+    ("inf-compare/src/node.rs", &["\"sha256sum\"", "judge"], "a sum; the judge of its NODE"),
+];
+
+/// Spellings that start a process, or name the starter, past [`programs`].
+const UNSEEN: [&str; 7] = [
+    "Command as ",
+    "= Command;",
+    "pub use std::process",
+    "process::*",
+    "CommandExt",
+    "posix_spawn",
+    "libc::exec",
 ];
 
 fn sources(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
@@ -34,36 +83,84 @@ fn sources(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
         let path = entry.expect("an entry").path();
         if path.is_dir() {
             sources(&path, found);
-        } else if path.extension().is_some_and(|kind| kind == "rs") {
+        } else if path.extension().is_some_and(|kind| kind == "rs") && !path.ends_with(OWN) {
             found.push(path);
         }
     }
 }
 
-#[test]
-fn every_process_a_bench_tool_starts_is_listed() {
+/// This file, whose table holds the words that it looks for.
+const OWN: &str = "node/starts.rs";
+
+/// The program of each `Command::new` in `text`, in order: what stands between
+/// its parentheses, or a line that says it is passed on as a function.
+fn programs(text: &str) -> Vec<String> {
+    const CALL: &str = "Command::new";
+    let program = |(at, _): (usize, &str)| {
+        let server = if text[..at].ends_with("Server") { "Server: " } else { "" };
+        let after = text[at + CALL.len()..].trim_start();
+        let Some(inside) = after.strip_prefix('(') else {
+            return format!("{server}passed on");
+        };
+        let mut depth = 1_usize;
+        let end = inside.find(|c| {
+            depth = match c {
+                '(' => depth + 1,
+                ')' => depth - 1,
+                _ => depth,
+            };
+            depth == 0
+        });
+        let inside = &inside[..end.unwrap_or(inside.len())];
+        format!("{server}{}", inside.trim().trim_end_matches(','))
+    };
+    text.match_indices(CALL).map(program).collect()
+}
+
+fn read() -> Vec<(String, String)> {
     let bins = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("bins/");
     let mut files = Vec::new();
     for tool in ["inf-bench/src", "inf-compare/src"] {
         sources(&bins.join(tool), &mut files);
     }
-    let call = concat!("Command", "::new(");
-    let own = concat!("Server", "Command", "::new(");
-    let mut read: Vec<(String, usize)> = files
+    let name = |path: &Path| {
+        path.strip_prefix(bins).expect("under bins/").to_string_lossy().replace('\\', "/")
+    };
+    files
         .iter()
-        .map(|path| {
-            let text = std::fs::read_to_string(path).expect("a source file");
-            let name = path.strip_prefix(bins).expect("under bins/").to_string_lossy();
-            (name.replace('\\', "/"), text.matches(call).count() - text.matches(own).count())
+        .map(|path| (name(path), std::fs::read_to_string(path).expect("a source file")))
+        .collect()
+}
+
+#[test]
+fn every_process_a_bench_tool_starts_is_listed() {
+    let mut found: Vec<(String, Vec<String>)> = read()
+        .into_iter()
+        .map(|(file, text)| (file, programs(&text)))
+        .filter(|(_, programs)| !programs.is_empty())
+        .collect();
+    found.sort();
+    let listed: Vec<(String, Vec<String>)> = STARTS
+        .iter()
+        .map(|(file, programs, _)| {
+            ((*file).to_owned(), programs.iter().map(|&program| program.to_owned()).collect())
         })
-        .filter(|(_, calls)| *calls > 0)
         .collect();
-    read.sort();
-    let mut listed: Vec<(String, usize)> = STARTS
-        .iter()
-        .filter(|(_, calls, _)| *calls > 0)
-        .map(|&(name, calls, _)| (name.to_owned(), calls))
-        .collect();
-    listed.sort();
-    assert_eq!(read, listed, "a node is started by launch_infinityd alone (ADR-0254 D5)");
+    assert_eq!(found, listed, "a node is started by launch_infinityd alone (ADR-0254 D5)");
+}
+
+#[test]
+fn no_start_is_spelled_past_the_table() {
+    for (file, text) in read() {
+        for word in UNSEEN {
+            assert!(!text.contains(word), "{file}: `{word}` hides a start from the table");
+        }
+    }
+}
+
+#[test]
+fn a_start_is_read_in_every_spelling() {
+    let spelled = "std::process::Command::new(bin); Command::new (\n    a.b(c),\n);\n\
+                   ServerCommand::new(x)?; names.map(Command::new)";
+    assert_eq!(programs(spelled), ["bin", "a.b(c)", "Server: x", "passed on"]);
 }

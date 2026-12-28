@@ -7,7 +7,7 @@
 # falls back to one — it simply does not run until the box is registered.
 #
 # The node is the release's own build (ADR-0254 D5): scripts/release-build.sh
-# writes it, and a binding run refuses any other file. So the runner needs
+# writes it, and no number read on another file is published. So the runner needs
 # Docker, rootless and of its own user. This repository is public, and a fork's
 # pull request can name the runner's label: before it is registered, the
 # setting *Require approval for all external contributors* is on, and the runner

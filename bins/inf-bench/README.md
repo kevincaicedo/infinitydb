@@ -401,22 +401,31 @@ but stamps it non-citation-grade. macOS runs validate plumbing only.
 
 ### The node of a binding run
 
-A published number is read on the file a user downloads. Under
-`--reference-box`, `gate-run`, `ycsb`, `zipfian`, `mixed-audit` and `blob-set`
-start `--infinityd-bin` and `--baseline-bin` only from a directory that
-`scripts/release-build.sh` wrote, or from an unpacked release. The harness reads
-the `MANIFEST` beside the file and refuses, by the line it read:
+A published number is read on the file a user downloads: the `infinityd` of a
+directory that `scripts/release-build.sh` wrote, or of an unpacked release. The
+harness judges `--infinityd-bin` and `--baseline-bin` by the `MANIFEST` beside
+each, and the report's head says what it read: the release's commit, sum and
+C library, or `node: native build, not the release's`, with the reason. A node
+that `--attach-port` names is `not judged`, and a variable that moves a node from
+outside its file has a line of its own.
 
-- a file whose SHA-256 is not the manifest's, or one with no manifest;
+Under `--reference-box`, `gate-run`, `ycsb`, `zipfian`, `mixed-audit` and
+`blob-set` start the release's file alone, and refuse, by the line they read:
+
+- a file whose SHA-256 is not the manifest's, one with no manifest, or one under
+  another name than `infinityd`;
 - a `-dirty` commit or recipe, and pins other than the `Dockerfile`'s that this
   harness was built with;
-- a loader that is not glibc's;
-- `GLIBC_TUNABLES`, `LD_PRELOAD` or `LD_LIBRARY_PATH` set. `cargo run` sets the
-  last: start `target/release/inf-bench` itself.
+- a loader that is not glibc's for this box's architecture;
+- `GLIBC_TUNABLES`, or any `LD_*`, `MALLOC_*` or `INF_URING_*` set. `cargo run`
+  sets `LD_LIBRARY_PATH`: start `target/release/inf-bench` itself;
+- `--attach-port`, since this run did not start that node.
+
+The release's file is read again before each start, in every run: one that a
+build has replaced since the head was written ends the run.
 
 `--unsafe-env` excuses the box, not the file. `--source <checkout>` of the script
-builds an older commit's baseline. Every other run starts what it is given, and
-its report says `node: native build, not the release's`, with the reason.
+builds an older commit's baseline.
 `boot-storm`, `fork-cost`, `idle-resident` and `scan-storm` know no
 `--reference-box`, so they never bind. A script that starts its node itself asks
 `inf-bench env-check --node <file>`, whose row `release-node` is the same judge.

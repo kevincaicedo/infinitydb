@@ -296,8 +296,9 @@ pub(crate) fn launch_infinityd(
     cells: u16,
     extra: &[&str],
 ) -> Result<(ServerGuard, Instant), String> {
+    let path = bin.to_start()?;
     let port = free_port();
-    let mut cmd = ServerCommand::new(bin.path())?;
+    let mut cmd = ServerCommand::new(path)?;
     let args = node_args(port, cells, extra);
     cmd.args(&args.iter().map(String::as_str).collect::<Vec<_>>()).stdout(Stdio::null());
     // S22 watch item ("server closed connection under load", stderr was

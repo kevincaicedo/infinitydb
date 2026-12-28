@@ -990,7 +990,7 @@ fn point_table(points: &[Point]) -> String {
 }
 
 fn env_header(run: &BlobSetArgs, command: &str) -> String {
-    let (env, filesystem, node) = (&run.env, &run.filesystem, run.nodes.lines());
+    let (env, filesystem) = (&run.env, &run.filesystem);
     let stamp =
         SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let probes: Vec<String> = envcheck::run_system_probes(env.node())
@@ -1004,17 +1004,20 @@ fn env_header(run: &BlobSetArgs, command: &str) -> String {
             format!("{}: {result}", o.name)
         })
         .collect();
-    let tier = if run.nodes.reference_box {
-        "reference-box"
-    } else {
-        "dev (not a claim; never published)"
-    };
     format!(
-        "date: {stamp} (unix)\ntier: {tier}\n{node}\nenv-check: {}\n\
+        "date: {stamp} (unix)\n{}\nenv-check: {}\n\
          data-root filesystem: {filesystem}\nprobes: {}\ncommand: {command}\n",
+        tier_and_node(&run.nodes),
         if env.ok() { "OK" } else { "FAILED (overridden — not citation-grade)" },
         probes.join("; ")
     )
+}
+
+/// Whether the report may be published, and on which file it was read.
+fn tier_and_node(nodes: &RunNodes) -> String {
+    let tier =
+        if nodes.reference_box { "reference-box" } else { "dev (not a claim; never published)" };
+    format!("tier: {tier}\n{}", nodes.lines())
 }
 
 fn write_report(root: &str, report: &str) -> Result<String, String> {
@@ -1252,6 +1255,13 @@ mod tests {
 
     /// A generator over its CPU bar is not server capacity; a red reply
     /// and an unconfirmed count are judged before it.
+    #[test]
+    fn a_report_is_publishable_by_its_flag_alone_and_names_its_node() {
+        let of = |reference_box| tier_and_node(&RunNodes::for_test(reference_box));
+        assert!(of(true).starts_with("tier: reference-box\nnode: native build"), "{}", of(true));
+        assert!(of(false).starts_with("tier: dev (not a claim; never published)\nnode: "));
+    }
+
     #[test]
     fn a_saturated_generator_is_not_server_capacity() {
         let mut busy = leg(100, 0, Some(0), Some(100));
