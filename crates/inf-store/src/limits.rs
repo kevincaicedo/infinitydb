@@ -616,3 +616,29 @@ pub(crate) const fn reply_hold_caps(
 /// `DISK-BUDGET` are used or no byte more fits (ADR-0063 D3); meanwhile a write
 /// that needs bytes is answered `DISKFULL`, and one in place is let in.
 pub(crate) const REFUSED_COPY_PAYS_RATIO: u64 = 8;
+
+/// Where a rewrite stops at a `DISK-BUDGET` (ADR-0266 D2): 99 % of it. The
+/// hundredth above is what the frames of the bytes still to be filed take, and a
+/// turn's drift. Unit: bytes. Owner: `TieredTable`'s disk admission. Crossing:
+/// `DISKFULL` with the budget's text.
+#[must_use]
+pub(crate) const fn disk_rewrites_line_bytes(budget: u64) -> u64 {
+    budget - budget / 100
+}
+
+/// Where a write that adds live bytes stops (ADR-0266 D2): 95 % of the budget, so
+/// that whatever stands above it is dead or a copy, and can come back. Unit,
+/// owner and crossing: [`disk_rewrites_line_bytes`]'s.
+#[must_use]
+pub(crate) const fn disk_adds_line_bytes(budget: u64) -> u64 {
+    budget - budget / 20
+}
+
+/// The rewrite room (ADR-0266 D2): how far above the adds' line rewrites go while
+/// a refused add waits, and the least that the disk may hold above its budget.
+/// The mutable region's size, at most an eighth of the budget. Unit: bytes.
+/// Owner: [`disk_rewrites_line_bytes`]'s. Crossing: none, it moves the lines.
+#[must_use]
+pub(crate) const fn disk_rewrite_room_bytes(budget: u64, mutable_target: u64) -> u64 {
+    if mutable_target < budget / 8 { mutable_target } else { budget / 8 }
+}

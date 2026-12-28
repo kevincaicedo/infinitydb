@@ -69,7 +69,7 @@ impl TieredTable {
     /// a table that is all live, whatever it refuses. O(1).
     #[must_use]
     pub fn landing_owed(&self) -> Option<LandingOwed> {
-        let refused = self.disk_admit.refused > 0;
+        let refused = self.disk_admit.refused();
         // The planted canary begins one for the refusal alone, so a table that
         // is all live images its whole cell for as long as writes come.
         if cfg!(inf_canary_refusal_begins) && refused {

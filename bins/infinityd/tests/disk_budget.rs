@@ -34,6 +34,9 @@ use tier_budget::{MIB, VALUE, create, info, taken, tier_file_lens, tier_files};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use inf_log::RecoveredUnit;
+use inf_log::fs::StdSegmentFs;
+
 /// A node with one namespace `t` of `mem` MiB of memory and `disk` of tier.
 struct Budget {
     node: Server,
@@ -47,6 +50,10 @@ struct Budget {
 
 impl Budget {
     fn of(tag: &str, mem: u64, disk: u64) -> Budget {
+        Budget::with(tag, mem, disk, &[])
+    }
+
+    fn with(tag: &str, mem: u64, disk: u64, more: &[&str]) -> Budget {
         let dir = data_root(tag);
         let node = Server::boot(&dir, &["--ckpt-interval-bytes", "0"]).expect("boots");
         let mut c = Client::connect(node.port);
@@ -54,7 +61,7 @@ impl Budget {
         let budget = bytes.to_string();
         let keys = ["FSYNC", "everysec", "MEM-BUDGET", &mem, "DISK-BUDGET", &budget];
         let stall = ["TAIL-STALL-TIMEOUT", &hang::STALL_MS.to_string()];
-        create(&mut c, "t", &[&keys[..], &stall].concat());
+        create(&mut c, "t", &[&keys[..], &stall, more].concat());
         Budget { node, c, dir, bytes, value: vec![b'v'; VALUE], refusals: 0 }
     }
 
@@ -71,11 +78,9 @@ impl Budget {
         }
     }
 
-    /// New keys until one stands refused, with no flush out that could still make
-    /// room for it; that one.
+    /// New keys until one stands refused, with every sealed byte in a file; that
+    /// one.
     fn fill(&mut self) -> usize {
-        // Of a flush that is through, a last record may wait for its frame.
-        const LAST: u64 = 2 * VALUE as u64;
         let settles = hang::Deadline::hang("a refusal that stands");
         let (mut key, mut looks) = (0, 0);
         while looks < 3 {
@@ -83,9 +88,10 @@ impl Budget {
                 (key, looks) = (key + 1, 0);
                 assert!(key <= self.bytes as usize / VALUE, "VACUOUS: the budget refuses nothing");
             } else {
-                let to_flush = self.info("ro_boundary") - self.info("flushed");
-                looks += u32::from(to_flush < LAST);
-                settles.check(|| format!("k:{key}, {to_flush} bytes to flush"));
+                // Nothing is dead yet, so that the files hold what was sealed.
+                let sealed = self.info("ro_boundary");
+                looks += u32::from(self.info("disk_used_bytes") >= sealed);
+                settles.check(|| format!("k:{key}, {sealed} bytes sealed"));
             }
         }
         key
@@ -93,6 +99,33 @@ impl Budget {
 
     fn info(&mut self, name: &str) -> u64 {
         info(&mut self.c, name)
+    }
+
+    /// Deletes `keys`, each held.
+    fn delete(&mut self, keys: std::ops::Range<usize>) {
+        let held = keys.len();
+        let keys: Vec<String> = keys.map(|key| format!("k:{key}")).collect();
+        let mut del: Vec<&[u8]> = vec![b"DEL"];
+        del.extend(keys.iter().map(|key| key.as_bytes()));
+        assert_eq!(self.c.call(&del), format!(":{held}\r\n").as_bytes());
+    }
+
+    /// Each of `keys` is let in with nobody's help.
+    fn let_in(&mut self, keys: std::ops::Range<usize>) {
+        for key in keys {
+            let stands = hang::Deadline::hang("a deleted key's bytes");
+            while !self.taken(key) {
+                stands.check(|| format!("FULL FOR GOOD: k:{key}"));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// Kills the node; whether no checkpoint had landed in its life.
+    fn cut(self) -> (PathBuf, bool) {
+        self.node.end(End::Cut);
+        let unit = RecoveredUnit::read(&StdSegmentFs, &self.dir.join("shard-0"));
+        (self.dir, unit.expect("the shard's root").is_none())
     }
 
     /// Ends the node by a graceful stop, which exits 0, whatever stands refused.
@@ -103,14 +136,14 @@ impl Budget {
 }
 
 /// Reads the namespace's usage twice, by `INFO` and by the files' own lengths,
-/// and holds both to the bound: the budget, or the limit where writes stop with
-/// one file's live bytes, and one part in a hundred of frames and headers.
+/// and holds both to the bound (ADR-0266 D3): the budget with the larger of the
+/// rewrite room and one file's live bytes, and one part in a hundred of frames and
+/// headers.
 fn within_the_bound(t: &mut Budget, longest: &mut u64) {
     let lens = tier_file_lens(&t.dir);
     *longest = lens.iter().copied().fold(*longest, u64::max);
     let used = t.info("disk_used_bytes").max(lens.iter().sum());
-    let limit = t.bytes - t.bytes / 20;
-    let bound = t.bytes.max(limit + (*longest).min(limit)) * 101 / 100;
+    let bound = (t.bytes + t.info("disk_rewrite_room").max(*longest)) * 101 / 100;
     assert!(used <= bound, "OVER THE BUDGET: {used} on disk of {}, at most {bound}", t.bytes);
 }
 
@@ -187,10 +220,10 @@ fn a_refused_write_is_let_in_by_itself_wherever_the_dead_bytes_lie() {
     }
 }
 
-/// A client that deletes most of its keys, is refused once more and sends
-/// nothing after it, finds the budget free: the landing that seals the open file
-/// and the one that gives it back, two seconds apart, are the node's own. The
-/// client watches the data directory.
+/// A client that deletes most of its keys, is refused a value longer than what is
+/// left below the disk's own line and sends nothing after it, finds the budget
+/// free: the landing that seals the open file and the one that gives it back, two
+/// seconds apart, are the node's own. The client watches the data directory.
 #[test]
 fn a_silent_clients_dead_bytes_are_given_back() {
     let mut t = Budget::of("disk-budget-silent", 32, 16);
@@ -203,6 +236,9 @@ fn a_silent_clients_dead_bytes_are_given_back() {
     let mut del: Vec<&[u8]> = vec![b"DEL"];
     del.extend(dead.iter().map(|key| key.as_bytes()));
     t.c.send(&del);
+    // What died in the region stands against no new byte below 99 % of the budget
+    // (ADR-0266 D2), which a value of a sixteenth of it passes.
+    t.value = vec![b'v'; MIB as usize];
     let key = format!("k:{refused}");
     t.c.send(&[b"SET", key.as_bytes(), &t.value]);
     assert_eq!(t.c.take(), format!(":{}\r\n", dead.len()).as_bytes());
@@ -247,5 +283,110 @@ fn a_namespace_all_live_begins_no_checkpoint_for_what_it_refuses() {
         control.check(|| "one dead record, and no attempt".to_owned());
         std::thread::sleep(Duration::from_millis(5));
     }
+    t.stop();
+}
+
+/// A batch import fails at the budget and takes its own keys back, all of them in
+/// the mutable region: the next write is let in, and the batch again, by the node
+/// itself. With a budget below the region no file exists as the table is full; with
+/// one above it no file holds a dead byte (ADR-0266 D2, D6).
+#[test]
+fn what_a_client_deletes_from_the_region_is_let_in_again_with_no_command() {
+    for (mem, disk) in [(32, 4), (8, 16)] {
+        let mut t = Budget::of("disk-budget-region", mem, disk);
+        let refused = t.fill();
+        let region = t.info("tail") - t.info("ro_boundary");
+        let below = t.bytes < mem * MIB / 4;
+        assert_eq!(tier_files(&t.dir) == 0, below, "VACUOUS: whether the region was flushed");
+        let newest = (region as usize / (VALUE + 64)).min(refused) - 1;
+        assert!(newest > 64, "VACUOUS: {newest} keys in the region");
+        t.delete(refused - newest..refused);
+        let before = t.refusals;
+        // Less one file's header, footer and last frame, and the seal's stride.
+        t.let_in(refused - newest..refused - 8);
+        let (tries, dead) = (t.refusals - before, t.info("disk_region_dead"));
+        println!("{mem}/{disk} MiB: {newest} deleted, let in with {tries} refusals, {dead} dead");
+        t.stop();
+    }
+}
+
+/// At a table that is full and all live a key that left the memory is written over
+/// at its length, by a shadow write or behind its read, and a new key is not: the
+/// rewrites have a room that nothing else takes (ADR-0266 D1, D2).
+#[test]
+fn a_cold_key_is_written_over_where_a_new_key_is_refused() {
+    for shadow in ["yes", "no"] {
+        let mut t = Budget::of("disk-budget-rewrite", 8, 64);
+        t.c.ok(&[b"CONFIG", b"SET", b"tiered-shadow-overwrite", shadow.as_bytes()]);
+        let refused = t.fill();
+        assert_eq!(t.info("disk_adds_limit"), t.bytes - t.bytes / 20, "where new bytes stop");
+        // The room is an eighth of the budget or the region, less a sixteenth.
+        let hot = t.info("disk_rewrite_room") as usize * 15 / 16 / (VALUE + 64);
+        assert!(hot > 64, "VACUOUS: a room of {hot} records");
+        let taken = (0..hot).filter(|key| t.taken(*key)).count();
+        println!("shadow {shadow}: {taken} of {hot} cold keys written over");
+        assert_eq!(taken, hot, "REFUSED beside the rewrites' room, shadow {shadow}");
+        assert!(!t.taken(refused), "a new key takes the rewrites' room");
+        t.stop();
+    }
+}
+
+/// A value out of line is written over beside a full budget as an inline one is, by
+/// the bytes of the extent that it displaces, and a new key's is refused (ADR-0266
+/// D1).
+#[test]
+fn a_value_out_of_line_is_written_over_where_a_new_key_is_refused() {
+    let more = ["BLOB-THRESHOLD", "262144"];
+    let mut t = Budget::with("disk-budget-extent", 8, 64, &more);
+    let value = vec![b'x'; 512 << 10];
+    assert!(taken(&mut t.c, "blob", &value), "an empty table");
+    assert_eq!(t.info("blob_extents_live"), 1, "VACUOUS: the value lies in the log");
+    t.fill();
+    assert!(!taken(&mut t.c, "another", &value), "a new key takes the rewrites' room");
+    assert!(taken(&mut t.c, "blob", &value), "REFUSED: an extent in the place of one as long");
+    t.stop();
+}
+
+/// A node killed once the region was cut out to its file, and before a checkpoint
+/// lands, boots with the deletes in its log alone: none of the deleted keys is
+/// back, each held one is there, and the batch is let in again. A life whose
+/// checkpoint landed ahead of the kill is no such state, and is lived again.
+#[test]
+fn a_node_killed_between_the_regions_cut_and_its_landing_gives_the_bytes_back() {
+    const KEPT: usize = 40;
+    let lives = hang::Deadline::hang("a kill ahead of the landing");
+    let (dir, refused, bytes) = loop {
+        let mut t = Budget::of("disk-budget-region-cut", 32, 4);
+        let refused = t.fill();
+        t.delete(KEPT..refused);
+        // New keys till one is refused again, which has the region cut.
+        let more = (refused..).find(|key| !t.taken(*key)).expect("the budget is 4 MiB");
+        t.delete(refused..more);
+        let cut = hang::Deadline::hang("the region's cut");
+        while tier_files(&t.dir) == 0 {
+            t.taken(more);
+            cut.check(|| "FULL FOR GOOD: the region stays in memory".to_owned());
+        }
+        let (bytes, (dir, ahead)) = (t.bytes, t.cut());
+        if ahead {
+            break (dir, more, bytes);
+        }
+        lives.check(|| "each checkpoint landed ahead of the kill".to_owned());
+        let _ = std::fs::remove_dir_all(&dir);
+    };
+    let node = Server::boot(&dir, &["--ckpt-interval-bytes", "0"]).expect("boots");
+    let mut c = Client::connect(node.port);
+    c.ok(&[b"INF.NS", b"USE", b"t"]);
+    let mut t = Budget { node, c, dir, bytes, value: vec![b'v'; VALUE], refusals: 0 };
+    let held = [format!("${VALUE}\r\n").into_bytes(), t.value.clone(), b"\r\n".to_vec()].concat();
+    for key in 0..refused {
+        let reply = t.c.call(&[b"GET", format!("k:{key}").as_bytes()]);
+        match key < KEPT {
+            true => assert!(reply == held, "LOST: k:{key}"),
+            false => assert_eq!(reply, b"$-1\r\n", "BACK: k:{key}"),
+        }
+    }
+    let full = bytes as usize / (VALUE + 64) * 9 / 10;
+    t.let_in(KEPT..full);
     t.stop();
 }

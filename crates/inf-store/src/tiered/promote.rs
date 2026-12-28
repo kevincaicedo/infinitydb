@@ -23,6 +23,7 @@
 use inf_foundation::LogicalAddr;
 
 use super::compact::Deferral;
+use super::rooms::DiskLine;
 use super::{Relocated, TieredTable};
 
 /// Admission-filter slots (ADR-0085 D2): 2¹⁴ × 4 B = 64 KiB per table —
@@ -224,9 +225,11 @@ impl TieredTable {
         // Disk admission (ADR-0063 D2, `append`'s refuse-before/
         // debit-after discipline): unlike compaction, a promotion
         // reclaims nothing at placement time, so it pays admission
-        // like a foreground append. Refusal is a skip, never typed.
+        // like a foreground append, by the adds' line though it adds no
+        // live byte: the room above it is the rewrites' (ADR-0266 D1).
+        // Refusal is a skip, never typed.
         let len = image.len() as u64;
-        if self.disk_admit_check(len).is_err() {
+        if self.disk_admit_check(len, DiskLine::ADDS).is_err() {
             self.promote_stats.skip_disk += 1;
             return false;
         }

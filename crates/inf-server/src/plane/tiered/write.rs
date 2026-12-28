@@ -149,7 +149,8 @@ fn attempt_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     unblocked(shared, tiered_admission(cell, worst), proto)?;
     // What is let by takes no byte, or its placement refuses it below, ahead of
     // the markers and the record (ADR-0063 D1).
-    if let Some(cause) = table.full_for(key, value.len(), may_wait.is_some()) {
+    let displaced = old.map(|(addr, len, _)| (addr, len));
+    if let Some(cause) = table.full_for(key, value.len(), may_wait.is_some(), displaced) {
         return Err(WriteBlock::Reply(diskfull_bytes(shared, proto, cause)));
     }
     let class = class.expect("tiered namespaces always carry a durability class");
@@ -281,6 +282,13 @@ fn try_shadow_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, 
     if let Some(cold) = cold
         && table.shadow_admit(hash, cold, record_len).is_err()
     {
+        return ShadowAttempt::Ineligible;
+    }
+    // Its key may be held, so the budget is asked as for a new one; refused, the
+    // read tells which it is, and that write asks again, counted and remembered
+    // as what it is (ADR-0266 D1). The planted canary answers here, and a cold
+    // key is refused beside the room that the rewrites have.
+    if table.budget_refuses_add(record_len) && !cfg!(inf_canary_shadow_refused_unread) {
         return ShadowAttempt::Ineligible;
     }
     let encoded_len = MutationEffect::StringSet { ns, key, value }.encoded_len();
@@ -478,7 +486,8 @@ fn write_blob<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     // step that places it, before the extent is made: refused after, each try
     // over the disk budget and each look of a writer that waits for the tail
     // would leave a whole extent to the orphan sweep.
-    if let Err(err) = table.ask_extent(write.key, write.value.len() as u64) {
+    let displaced = write.old.map(|(addr, len, _)| (addr, len));
+    if let Err(err) = table.ask_extent(write.key, write.value.len() as u64, displaced) {
         return Err(write_block_of(shared, table, write.key, StallProbe::Extent, err, write.proto));
     }
     let t = tier.ns(write.ns).expect("tiered namespace has plane state");

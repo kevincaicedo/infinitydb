@@ -13,16 +13,19 @@ const HOT: usize = 64;
 const FEW: u64 = 1 << 10;
 const SECOND: u64 = 1_000_000_000;
 
-/// The table of a namespace of 3 MiB of memory and 20 of disk, filled until
-/// twenty writes stood refused; its client, and how many keys it holds. One
-/// small record is written over as it goes, each time below the region: nothing
-/// else in the files is dead as the first write is refused.
+/// The table of a namespace of 3 MiB of memory and 6 of disk, filled until
+/// twenty writes stood refused; its client, and how many keys it holds. New bytes
+/// stop at 95 % of the budget, those of the region with them, so a table of five
+/// times its memory or more ends above 7/8 on the disk, where any dead byte has its
+/// file copied (ADR-0266 D2). One small record is written over as it goes, each time
+/// below the region: nothing else in the files is dead as the first write is refused.
 fn filled() -> (Rig, usize, usize) {
-    let (mut rig, user) = room(Some(64 << 20), &[b"DISK-BUDGET", b"20mb"]);
-    let (mut keys, mut refused, mut few) = (0, 0, 0);
+    let (mut rig, user) = room(Some(64 << 20), &[b"DISK-BUDGET", b"6mb"]);
+    let (mut keys, mut refused, mut few, mut marked) = (0, 0, 0, false);
     while refused < 20 {
-        if refused == 0 {
+        if refused == 0 && keys > 0 {
             few = dead(&rig);
+            marked = table(&rig, |table| table.disk_pressure(table.disk_admission_used()));
         }
         let answer = rig.call(user, &[b"SET", &key(keys), &VALUE]);
         if answer == OK {
@@ -37,6 +40,7 @@ fn filled() -> (Rig, usize, usize) {
         assert!(keys < 32 << 10, "VACUOUS: the disk takes every write");
     }
     assert!(0 < few && few < FEW, "VACUOUS: {few} dead bytes");
+    assert!(!marked, "VACUOUS: above 7/8 of the budget on the disk");
     (rig, user, keys)
 }
 
@@ -135,9 +139,10 @@ fn a_crash_hides_no_eighth_from_a_refused_key() {
         let user = rig.connect(OWNER);
         assert_eq!(rig.call(user, &[b"INF.NS", b"USE", b"room"]), OK);
         assert!(most_dead(&rig) < 125, "VACUOUS: the boot counted the bytes");
-        let first = rig.call(user, &[b"SET", &key(keys), &VALUE]);
-        assert!(first.starts_with(b"-DISKFULL"), "VACUOUS: no write is refused");
-        let given = let_in(&mut rig, user, keys, 30);
+        // The boot files its tail anew, and there may be room for some keys again.
+        let mut refused = |n: &usize| rig.call(user, &[b"SET", &key(*n), &VALUE]) != OK;
+        let new = (keys..keys + 1024).find(&mut refused).expect("VACUOUS: no write is refused");
+        let given = let_in(&mut rig, user, new, 30);
         assert_eq!(given, pays, "FULL FOR GOOD, or a thin file copied: {permille} permille");
         let low = table(&rig, |table| table.live_set().low_files().0);
         assert_eq!(low, 0, "a file is not counted yet");

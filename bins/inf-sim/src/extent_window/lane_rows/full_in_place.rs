@@ -1,7 +1,9 @@
 //! What a tiered table that has no byte left still lets in (ADR-0063 D1). At a
 //! full budget that is a write that keeps the length of a record of the mutable
-//! region, which takes none, whichever command asks it; one that needs bytes is
-//! refused by its placement. A full device refuses both, for the boot behind it.
+//! region, which takes none, whichever command asks it, and a rewrite that is not
+//! longer than what it displaces, by the rewrites' own line (ADR-0266 D1); one that
+//! adds bytes is refused by its placement. A full device refuses each of them, for
+//! the boot behind it.
 //! Each refusal is typed and counted once.
 
 use super::walk_room::{VALUE, key, room, table};
@@ -33,6 +35,16 @@ fn fill(rig: &mut Rig, user: usize) -> (usize, Vec<u8>) {
         assert!(last < 32 << 10, "VACUOUS: the disk takes every write");
     }
     (last, newest)
+}
+
+/// Gives one key what still fits, to the byte: a table that refuses a 1 KiB value
+/// may have room for a shorter one.
+fn close(rig: &mut Rig, user: usize) {
+    let fits = |bytes: &usize| table(rig, |table| !table.budget_refuses_add(*bytes));
+    let Some(left) = (1..4 * VALUE.len()).take_while(fits).last() else { return };
+    let value = left.checked_sub(inf_store::TieredTable::RECORD_HEADER_LEN + b"pad".len());
+    let value = vec![b'p'; value.expect("VACUOUS: less is left than a record takes")];
+    assert_eq!(rig.call(user, &[b"SET", b"pad", &value]), OK);
 }
 
 /// The table's refusals for the disk, and whether no byte at all fits.
@@ -70,9 +82,11 @@ fn answer_of(rig: &mut Rig, user: usize, argv: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// Every write in place of the newest keys is let in, and each that needs bytes
-/// is refused, typed and counted once. `last` keys stand in the full table, and
-/// `counter` beside the newest.
+/// is refused, typed and counted once, but a rewrite: one that is not longer has
+/// room above the line of new bytes (ADR-0266 D1). `last` keys stand in the full
+/// table, and `counter` beside the newest.
 fn lets_in_what_takes_no_byte(rig: &mut Rig, user: usize, last: usize, counter: &[u8]) {
+    close(rig, user);
     let (before, full) = refusals(rig);
     assert!(full, "VACUOUS: some byte fits");
     for n in last - HOT..last {
@@ -86,10 +100,9 @@ fn lets_in_what_takes_no_byte(rig: &mut Rig, user: usize, last: usize, counter: 
 
     let hot = key(last - 1);
     let longer = [b'l'; VALUE.len() + 1];
-    let needs_bytes: [&[&[u8]]; 7] = [
+    let needs_bytes: [&[&[u8]]; 6] = [
         &[b"INCRBY", counter, b"89"],
         &[b"SET", &hot, &longer],
-        &[b"SET", &hot, b"short"],
         &[b"APPEND", &hot, b"more"],
         &[b"SETRANGE", &hot, b"1024", b"past"],
         &[b"SET", &key(last), &VALUE],
@@ -102,6 +115,9 @@ fn lets_in_what_takes_no_byte(rig: &mut Rig, user: usize, last: usize, counter: 
         assert_eq!(refusals(rig).0, refused, "each refusal is counted once");
     }
     assert_eq!(rig.call(user, &[b"GET", &hot]), bulk(&VALUE), "a refused write changes nothing");
+    let refused = refusals(rig).0;
+    assert_eq!(rig.call(user, &[b"SET", &hot, b"short"]), OK, "REFUSED beside the rewrites' room");
+    assert_eq!(refusals(rig).0, refused, "and is no refusal");
 }
 
 /// A budget that the region and the files fill together, with no checkpoint and
@@ -171,19 +187,66 @@ fn a_boot_over_a_full_device_takes_no_byte_for_a_write_in_place() {
     }
 }
 
-/// A key below the region is written by the shadow path, which always inserts:
-/// that insert's refusal is the write's answer, and nothing resolves the key to
-/// ask a second time.
+/// A key below the region is tried by the shadow path, which always inserts. Where
+/// the budget has no room for a new key the try is nobody's refusal: the write goes
+/// on to its read and is let in as a rewrite, until those have no room either. That
+/// refusal is its answer, and is counted once (ADR-0266 D1).
 #[test]
 fn a_cold_key_refused_on_the_shadow_path_is_counted_once() {
     let (mut rig, user) = room(None, &[b"DISK-BUDGET", b"8mb"]);
-    fill(&mut rig, user);
+    let (last, _) = fill(&mut rig, user);
     let on: [&[u8]; 4] = [b"CONFIG", b"SET", b"tiered-shadow-overwrite", b"yes"];
     assert_eq!(rig.call(user, &on), OK);
     let before = refusals(&rig).0;
-    let answer = rig.call(user, &[b"SET", &key(0), &VALUE]);
+    let mut write = |n| rig.call(user, &[b"SET", &key(n), &VALUE]);
+    let (n, answer) = (0..last).map(|n| (n, write(n))).find(|(_, said)| said != OK).expect("full");
     assert!(answer.starts_with(b"-DISKFULL"), "{}", String::from_utf8_lossy(&answer));
-    assert_eq!(refusals(&rig).0, before + 1, "the refusal is counted once");
+    assert!(n > 0, "REFUSED beside the rewrites' room");
+    assert_eq!(refusals(&rig).0, before + 1, "the refusal is counted once, beside {n} let in");
+}
+
+/// Two clients write more cold keys over at once than the rewrites' room holds. A
+/// shadow write takes its place at once, and the others wait for their reads side by
+/// side: each asks for its bytes as it is placed, so those that come too late are
+/// refused, and every key holds the value it was answered for (ADR-0266 D1).
+#[test]
+fn cold_rewrites_that_wait_side_by_side_take_the_room_once() {
+    const EACH: usize = 400;
+    for shadow in [b"yes".as_slice(), b"no"] {
+        let (mut rig, user) = room(None, &[b"DISK-BUDGET", b"8mb"]);
+        let (last, _) = fill(&mut rig, user);
+        assert!(last > 4 * EACH, "VACUOUS: {last} keys, and the region's among them");
+        assert_eq!(rig.call(user, &[b"CONFIG", b"SET", b"tiered-shadow-overwrite", shadow]), OK);
+        let other = rig.connect(OWNER);
+        assert_eq!(rig.call(other, &[b"INF.NS", b"USE", b"room"]), OK);
+        let clients = [user, other];
+        for n in 0..EACH {
+            for (at, client) in clients.into_iter().enumerate() {
+                rig.send(client, &[b"SET", &key(2 * n + at), &NEWER]);
+            }
+        }
+        rig.drain();
+        let answers = clients.map(|client| rig.replies(client));
+        let taken = answers.iter().flatten().filter(|said| *said == OK).count();
+        assert!(0 < taken && taken < 2 * EACH, "VACUOUS: {taken} let in");
+        // The disk's own bound: the budget, with the room or a file copied past it.
+        let top = table(&rig, |t| {
+            let longest = t.live_set().files().iter().map(|file| file.data_len).max();
+            t.disk_budget() + t.disk_rewrite_room().max(longest.unwrap_or(0))
+        });
+        let gross = table(&rig, |t| {
+            t.disk_admission_used() + t.space().tail().to_raw() - t.live_set().filed_end()
+        });
+        assert!(gross <= top, "PAST THE TOP: {gross} of {top} beside {taken} let in");
+        for (at, answers) in answers.iter().enumerate() {
+            assert_eq!(answers.len(), EACH);
+            for (n, said) in answers.iter().enumerate() {
+                assert!(said == OK || said.starts_with(b"-DISKFULL"), "{said:?}");
+                let held = bulk(if said == OK { &NEWER } else { &VALUE });
+                assert_eq!(rig.call(user, &[b"GET", &key(2 * n + at)]), held, "key {n} of {at}");
+            }
+        }
+    }
 }
 
 /// A value that takes an extent is refused where no byte fits before it waits

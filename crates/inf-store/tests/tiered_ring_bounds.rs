@@ -116,7 +116,7 @@ fn blob_stall_probe_never_sizes_from_the_value() {
     // The extent arm probes the reference record's length — it never
     // sees the value, so it is total over every legal blob size.
     assert_eq!(table.extent_stall_target(b"big"), None, "the space has room: fits now");
-    assert!(matches!(table.ask_extent(b"big", 5 << 20), Ok(())), "and is not refused");
+    assert!(matches!(table.ask_extent(b"big", 5 << 20, None), Ok(())), "and is not refused");
     // Drive the window to refusal (no MAINTAIN drains it here), then the
     // extent arm names a real wait key — the F-L06-05 "wrong target"
     // half: the reference record's target, not a 5 MiB value's.
@@ -157,7 +157,7 @@ fn blob_stall_probe_never_sizes_from_the_value() {
     assert!(target.to_raw() > 0, "the target names watermark progress");
     assert_eq!(table.space().counters().tail_alloc_stalls, stalls_before + 1, "the stall counted");
     // Asked ahead of its extent, the reference is refused as its placement is.
-    assert!(matches!(table.ask_extent(b"big", 5 << 20), Err(OpError::OutOfMemory)));
+    assert!(matches!(table.ask_extent(b"big", 5 << 20, None), Err(OpError::OutOfMemory)));
 }
 
 /// H0: `INF.NS CREATE … MEM-BUDGET 1mb` reached `AddressSpace::new`'s
