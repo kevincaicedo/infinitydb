@@ -2315,8 +2315,19 @@ mod tests {
     }
 
     fn run(argv: &[&[u8]], store: &mut StoreMut<'_>, cx: &ConnCx, now: Nanos) -> Vec<u8> {
+        run_over(Vec::new(), argv, store, cx, now)
+    }
+
+    /// [`run`] whose reply is written over `buf`.
+    fn run_over(
+        buf: Vec<u8>,
+        argv: &[&[u8]],
+        store: &mut StoreMut<'_>,
+        cx: &ConnCx,
+        now: Nanos,
+    ) -> Vec<u8> {
         let meta = inf_wire::lookup(argv[0]).expect("a registered JSON command");
-        let mut out = inf_wire::ReplyStream::new(Vec::new());
+        let mut out = inf_wire::ReplyStream::new(buf);
         {
             let mut writer = RespWriter::new(out.open(), Protocol::Resp2);
             execute_json(meta.id, argv, store, cx, now, &mut writer);
@@ -2654,11 +2665,9 @@ mod tests {
         let store_read = counter.thread_allocations() - before;
         let mut added = |argv: &[&[u8]], want: &str| {
             assert_eq!(String::from_utf8_lossy(&run(argv, &mut store, &cx, now)), want);
-            let meta = inf_wire::lookup(argv[0]).expect("a registered JSON command");
-            let mut out = inf_wire::ReplyStream::new(Vec::with_capacity(256));
+            let buf = Vec::with_capacity(256);
             let before = counter.thread_allocations();
-            let mut writer = RespWriter::new(out.open(), Protocol::Resp2);
-            execute_json(meta.id, argv, &mut store, &cx, now, &mut writer);
+            run_over(buf, argv, &mut store, &cx, now);
             counter.thread_allocations() - before - store_read
         };
         for (path, reply) in [

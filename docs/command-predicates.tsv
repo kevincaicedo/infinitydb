@@ -177,7 +177,7 @@ S6	1	crates/inf-server/src/admin.rs	command_getkeys
 S6	1	crates/inf-server/src/admin.rs	command_introspection
 S6	1	crates/inf-server/src/exec.rs	execute
 S6	1	crates/inf-server/src/exec.rs	tests::an_error_reply_never_leaves_a_mutation_for_any_write_command
-S6	1	crates/inf-server/src/json.rs	tests::run
+S6	1	crates/inf-server/src/json.rs	tests::run_over
 S6	1	crates/inf-server/src/plane.rs	ServerPlane::needs_fabric
 S6	1	crates/inf-server/src/plane/cell_loop.rs	ServerPlane::run_parsed
 S6	1	crates/inf-server/src/plane/dispatch.rs	is_conn_state
