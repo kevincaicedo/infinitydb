@@ -157,6 +157,9 @@ fn start_node(
                 std::thread::sleep(Duration::from_millis(1));
             },
         );
+        // A hard end leaves reads and writes over the plane's memory, and a closed ring ends
+        // none: freed, it takes their bytes (ADR-0222 D4).
+        cell_loop.release(plane);
     });
     // Serve only once recovery finished (fresh dirs finish immediately).
     let deadline = hang::Deadline::hang("the node's recovery");

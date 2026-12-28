@@ -1182,7 +1182,11 @@ impl Node {
                         std::thread::sleep(Duration::from_millis(1));
                     },
                 );
-                dir_marks::CellEnd::read(i as u16, plane.durable_stats(), at_default)
+                let end = dir_marks::CellEnd::read(i as u16, plane.durable_stats(), at_default);
+                // A hard end leaves reads and writes over the plane's memory, and a closed
+                // ring ends none: freed, it takes their bytes (ADR-0222 D4).
+                cell_loop.release(plane);
+                end
             }));
         }
         let control = boot.map(|(_, _, control)| control);
