@@ -150,7 +150,7 @@ or SMT isolation; the reference environment must document those separately.
 |---|---|
 | `--out DIR` | Artifacts root (default `.artifacts/compare`). |
 | `--reference-box` | Requires both CPU ranges on Linux host launches and a clean box (`inf-bench env-check` must pass). |
-| `--infinityd-bin FILE` | The InfinityDB node to start; default: the build beside this program. `--reference-box` takes the `infinityd` of a `scripts/release-build.sh` directory alone, and no InfinityDB of `--docker` or `--attach`. |
+| `--infinityd-bin FILE` | The InfinityDB node to start; default: the build beside this program. A published number is read on the `infinityd` of a `scripts/release-build.sh` directory. |
 | `--unsafe-env` | Proceed on a non-clean box; stamps the run non-citable. |
 
 ## Workloads
@@ -233,8 +233,8 @@ cargo run --release -p inf-compare -- run --docker --engines redis,infinitydb
 cargo run --release -p inf-compare -- run \
   --engines redis,infinitydb --attach redis=127.0.0.1:6379
 
-# Reference-box, citation-grade (refuses unless the box is clean and the node is
-# the release's; not by `cargo run`, which sets LD_LIBRARY_PATH).
+# Reference-box, citation-grade (refuses unless the box is clean), on the release's
+# node; not by `cargo run`, which sets LD_LIBRARY_PATH.
 ./scripts/release-build.sh target/release-files/compare
 ./target/release/inf-compare run --reference-box --duration 60 --pipeline 1,16 \
   --infinityd-bin target/release-files/compare/infinityd \
@@ -260,7 +260,7 @@ beside `cargo run --release -p inf-compare`. This authoritative check also
 covers thermal state and the git tree: run from the workspace root, whose
 tree both checks read.
 The same `inf-bench` judges the InfinityDB node, by `env-check --node`; the report's
-`InfinityDB node` line says what it is, and `--unsafe-env` does not excuse it.
+`InfinityDB node` line says what it is.
 The release's file is read again before each launch, and a launch wants a free port:
 a server that an earlier run left there would answer in the new one's place.
 A `--reference-box` run on

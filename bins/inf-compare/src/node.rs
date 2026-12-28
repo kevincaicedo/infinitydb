@@ -22,8 +22,8 @@ pub struct Node {
 }
 
 impl Node {
-    /// The node that this run starts from `path`. A binding run takes the
-    /// release's file alone; `--unsafe-env` excuses the box, not the file.
+    /// The node that this run starts from `path`, a binding run as any other
+    /// until it refuses a file (ADR-0254 D5): the report says what it is.
     pub fn started(path: PathBuf, judges: &[PathBuf], reference_box: bool) -> Result<Node, String> {
         let judged = judge(&path, judges);
         Node::of(path, judged, reference_box)
@@ -32,7 +32,7 @@ impl Node {
     fn of(
         path: PathBuf,
         judged: Result<String, String>,
-        reference_box: bool,
+        _reference_box: bool,
     ) -> Result<Node, String> {
         let judged = judged.and_then(|label| {
             let sum = sha256(&path)?;
@@ -44,10 +44,6 @@ impl Node {
         });
         match judged {
             Ok((label, sum)) => Ok(Node { path, label, sha256: Some(sum) }),
-            Err(why) if reference_box => Err(format!(
-                "--reference-box starts the release's infinityd alone (ADR-0254 D5): {why}; name \
-                 one by --infinityd-bin <out>/infinityd, of scripts/release-build.sh <out>"
-            )),
             Err(why) => Ok(Node::other(path, &why)),
         }
     }
@@ -144,12 +140,11 @@ mod tests {
     }
 
     #[test]
-    fn a_binding_run_refuses_what_a_dev_run_names() {
-        let absent = || Node::started("infinityd".into(), &[], false).expect("named").label;
-        assert!(absent().starts_with("native build, not the release's (no `inf-bench`"));
-        let why = Node::started("infinityd".into(), &[], true).expect_err("refused");
-        assert!(why.contains("the release's infinityd alone"), "{why}");
-        assert!(why.contains("--infinityd-bin <out>/infinityd"), "{why}");
+    fn a_run_names_a_file_that_nothing_judged() {
+        for reference_box in [false, true] {
+            let node = Node::started("infinityd".into(), &[], reference_box).expect("named");
+            assert!(node.label.starts_with("native build, not the release's (no `inf-bench`"));
+        }
     }
 
     #[test]
@@ -176,8 +171,8 @@ mod tests {
         let own = sha256(&path).expect("a digest");
         let taken = Node::of(path.clone(), label(&own), true).expect("the file it read");
         assert_eq!(taken.sha256, Some(own));
-        let why = Node::of(path, label(&"4".repeat(64)), true).expect_err("another");
-        assert!(why.contains("changed while it was judged"), "{why}");
+        let other = Node::of(path, label(&"4".repeat(64)), true).expect("named").label;
+        assert!(other.starts_with("native build") && other.contains("changed while it was judged"));
     }
 
     #[test]

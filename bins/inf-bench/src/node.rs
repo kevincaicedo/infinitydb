@@ -57,9 +57,6 @@ impl RunNodes {
 
     fn of_env(flags: &Flags, variables: &[String]) -> Result<RunNodes, String> {
         let environment = outside(variables);
-        if let Some(why) = environment.as_ref().filter(|_| flags.bool("reference-box")) {
-            return Err(format!("--reference-box: {why} (ADR-0254 D5)"));
-        }
         let candidate = match flags.get("attach-port") {
             Some(port) => NodeFile::attached(flags, port)?,
             None => NodeFile::of(flags, &flags.str_or("infinityd-bin", &default_infinityd_bin()))?,
@@ -121,27 +118,16 @@ pub(crate) enum NodeFile {
 }
 
 impl NodeFile {
-    /// The file at `path` for the run that `flags` describe. A verb that knows
-    /// no `--reference-box` never binds, and its nodes are named all the same.
-    pub(crate) fn of(flags: &Flags, path: &str) -> Result<NodeFile, String> {
+    /// The file at `path` for the run that `flags` describe, which decide nothing
+    /// until a binding run refuses a file (ADR-0254 D5): every run names its own.
+    pub(crate) fn of(_flags: &Flags, path: &str) -> Result<NodeFile, String> {
         match ReleaseBinary::open(path) {
             Ok(release) => Ok(NodeFile::Release(release)),
-            Err(why) if flags.bool("reference-box") => Err(format!(
-                "--reference-box starts the release's infinityd alone (ADR-0254 D5): {why}; name \
-                 one by --infinityd-bin or --baseline-bin <out>/infinityd, of \
-                 scripts/release-build.sh [--source <checkout>] <out>"
-            )),
             Err(why) => Ok(NodeFile::Native { path: path.to_owned(), why }),
         }
     }
 
-    fn attached(flags: &Flags, port: &str) -> Result<NodeFile, String> {
-        if flags.bool("reference-box") {
-            return Err(format!(
-                "--attach-port {port} with --reference-box: this run did not start that node, so \
-                 no file is judged (ADR-0254 D5)"
-            ));
-        }
+    fn attached(_flags: &Flags, port: &str) -> Result<NodeFile, String> {
         Ok(NodeFile::Attached { node: format!("the node attached at port {port}") })
     }
 

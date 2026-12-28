@@ -42,8 +42,8 @@ headline). Deterministic from `--seed` (op-stream checksums +
 `--verify-seed` assert + a DBSIZE-integrity loader). Tiered rows need the
 tiered command wiring; a build without it drops to harness-validation mode
 with the tiered split named-absent. `--attach-port`/`--ns`/`--skip-fill`
-drive an already-running node (long-running soak legs); `--reference-box`
-refuses `--attach-port`, since this run did not start that node.
+drive an already-running node (long-running soak legs), whose file the report
+calls `not judged`, since this run did not start it.
 
 ### `env-check`
 
@@ -409,23 +409,23 @@ C library, or `node: native build, not the release's`, with the reason. A node
 that `--attach-port` names is `not judged`, and a variable that moves a node from
 outside its file has a line of its own.
 
-Under `--reference-box`, `gate-run`, `ycsb`, `zipfian`, `mixed-audit` and
-`blob-set` start the release's file alone, and refuse, by the line they read:
+No number is published that was read on another file than the release's. What
+makes a file another one:
 
-- a file whose SHA-256 is not the manifest's, one with no manifest, or one under
-  another name than `infinityd`;
+- a SHA-256 that is not the manifest's, no manifest, or another name than
+  `infinityd`;
 - a `-dirty` commit or recipe, and pins other than the `Dockerfile`'s that this
   harness was built with;
-- a loader that is not glibc's for this box's architecture;
-- `GLIBC_TUNABLES`, or any `LD_*`, `MALLOC_*` or `INF_URING_*` set. `cargo run`
-  sets `LD_LIBRARY_PATH`: start `target/release/inf-bench` itself;
-- `--attach-port`, since this run did not start that node.
+- a loader that is not glibc's for this box's architecture.
+
+`GLIBC_TUNABLES`, and any `LD_*`, `MALLOC_*` or `INF_URING_*`, move a node from
+outside its file. `cargo run` sets `LD_LIBRARY_PATH`: start
+`target/release/inf-bench` itself.
 
 The release's file is read again before each start, in every run: one that a
 build has replaced since the head was written ends the run.
 
-`--unsafe-env` excuses the box, not the file. `--source <checkout>` of the script
-builds an older commit's baseline.
+`--source <checkout>` of the script builds an older commit's baseline.
 `boot-storm`, `fork-cost`, `idle-resident` and `scan-storm` know no
 `--reference-box`, so they never bind. A script that starts its node itself asks
 `inf-bench env-check --node <file>`, whose row `release-node` is the same judge.
