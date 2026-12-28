@@ -240,11 +240,12 @@ use crate::recover::{DocReplayStats, RecoverPhase, Recovery, RecoveryProgress};
 
 /// Whether a batch's passes ask for a staged command's place in the expiry
 /// schedule too, by its argument count. A name and a key alone are most often
-/// a read, which never looks there; a write that names a value or a deadline
+/// a read, and with one word more a `SET` without a deadline: neither looks
+/// there but where the key had one. A write that names a value and a deadline
 /// has more. A wrong guess costs a hint, never an answer.
 #[inline]
 pub(super) fn asks_for_expiry(argc: usize) -> bool {
-    argc > 2
+    argc > 3
 }
 
 /// A batch's first pass over a staged command's key: the lines its probe reads.

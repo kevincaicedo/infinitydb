@@ -26,6 +26,10 @@ const NODE_MASK: u32 = NIL;
 
 const _: () = assert!(WHEEL_MEMBER_SHARDS == 256, "the shard is the hash's top byte");
 const _: () = assert!(EMPTY & NODE_MASK == NIL);
+/// How many entries a batch's second pass reads for a hash. At a shard's
+/// fullest over nine in ten of those scheduled stand within them; a hash that
+/// has no entry, as a write without a deadline brings, runs three times as far.
+const ASK_PROBE_MAX: usize = 8;
 
 /// A shard growth the allocator refused: the placement that needed it is
 /// `Refused` and the record is swept (ADR-0008 A1 rule 3).
@@ -129,11 +133,12 @@ impl Membership {
     }
 
     /// Asks for the node of the first entry with `hash`'s fingerprint, which no
-    /// read confirms: another hash's (1 probed entry in 256) costs a line.
+    /// read confirms: another hash's (1 probed entry in 256) costs a line. It
+    /// gives up after [`ASK_PROBE_MAX`] entries.
     #[inline]
     pub(super) fn prefetch_node(&self, hash: u64, pool: &[Node]) {
         let Some(shard) = self.shards.get(shard_of(hash)) else { return };
-        if let Some(at) = shard.probe(hash, |e| e >> 24 == fingerprint(hash)) {
+        if let Some(at) = shard.probe_in(hash, ASK_PROBE_MAX, |e| e >> 24 == fingerprint(hash)) {
             ask((&raw const pool[node_of(shard.slots[at]) as usize]).cast());
         }
     }
@@ -252,12 +257,18 @@ impl Shard {
     /// `slots.len()` steps.
     #[inline]
     fn probe(&self, hash: u64, is: impl Fn(u32) -> bool) -> Option<usize> {
+        self.probe_in(hash, self.slots.len(), is)
+    }
+
+    /// [`probe`](Self::probe) over the sequence's first `steps` slots.
+    #[inline]
+    fn probe_in(&self, hash: u64, steps: usize, is: impl Fn(u32) -> bool) -> Option<usize> {
         if self.slots.is_empty() {
             return None;
         }
         let mask = self.slots.len() - 1;
         let mut at = home(hash, mask);
-        for _ in 0..self.slots.len() {
+        for _ in 0..steps {
             let e = self.slots[at];
             if e == EMPTY {
                 return None;
@@ -352,6 +363,23 @@ mod tests {
         assert!(others <= 2, "{others} nodes of another hash");
         members.prefetch_node(hashes[0], &pool);
         assert!(ASKED.take().is_empty(), "a hash with no entry has no node");
+    }
+
+    /// The second pass gives a hash up where its entry stands past the
+    /// [`ASK_PROBE_MAX`]th of its probe sequence.
+    #[test]
+    fn the_second_pass_reads_no_further_than_its_bound() {
+        let hashes: Vec<u64> = (0..12u64).map(|i| i << 48).collect();
+        let (pool, mut members) = (pool_of(&hashes), Membership::new());
+        for (node, hash) in hashes.iter().enumerate() {
+            members.insert(*hash, node as u32, &pool).expect("growth");
+        }
+        for (node, hash) in hashes.iter().enumerate() {
+            members.prefetch_node(*hash, &pool);
+            let near: Vec<*const u8> =
+                (node < ASK_PROBE_MAX).then(|| pool[node..].as_ptr().cast()).into_iter().collect();
+            assert_eq!(ASKED.take(), near, "the entry at step {node}");
+        }
     }
 
     fn pool_of(hashes: &[u64]) -> Vec<Node> {
