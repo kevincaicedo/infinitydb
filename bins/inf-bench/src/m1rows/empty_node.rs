@@ -22,6 +22,7 @@ use crate::gaterun::{
     ProcSample, SourceValue, launch_infinityd, read_proc, serve,
 };
 use crate::gates::Gate;
+use crate::resident_delta::{Host, NoVerdictReason, preflight};
 
 #[cfg(test)]
 mod tests;
@@ -43,7 +44,7 @@ const EMPTY_NODE_IDLE_WINDOW_S: u64 = 10;
 /// infinityd's receive pool per cell: `--buffers` (default) buffers of
 /// `--buf-size` (default) bytes, one page each.
 pub(crate) const RECEIVE_BUFFERS_DEFAULT: u64 = 4096;
-const RECEIVE_BUFFER_BYTES: u64 = 4096;
+pub(crate) const RECEIVE_BUFFER_BYTES: u64 = 4096;
 
 /// Pages one registered buffer of at most a page can span; io_uring
 /// accounts every page an iovec touches, so N − 1 registered pools pin at
@@ -235,7 +236,8 @@ pub(crate) struct PinnedRss {
 }
 
 /// VmPin at or under the floor: registration degraded on some cell
-/// (`RLIMIT_MEMLOCK`, an old kernel) and its pool was never touched.
+/// (`RLIMIT_MEMLOCK`, an old kernel), and the bill is written for a node that
+/// registered its pools, the shipped configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PinUnproven {
     pinned_bytes: u64,
@@ -706,6 +708,9 @@ impl Plants {
 
 #[derive(Debug)]
 struct Outcome {
+    /// The host whose resident memory is the node's own, which only
+    /// [`preflight`] gives, or why it is not.
+    host: Result<Host, NoVerdictReason>,
     a: LegSet,
     a_prime: LegSet,
     durable: Durable,
@@ -751,7 +756,7 @@ fn measure(
     let rss = rss_plant(ctx, set_rss_median(&a), &mut log);
     let cpu = cpu_plant(ctx, median_of(&set_values(&a, |leg| leg.cpu_pct)), &mut log);
     m.raw_section("empty-node legs", &log);
-    Ok(Outcome { a, a_prime, durable, plants: Plants { rss, cpu, boot, dir } })
+    Ok(Outcome { host: preflight(), a, a_prime, durable, plants: Plants { rss, cpu, boot, dir } })
 }
 
 /// D's first boot probes the device; D′ is seeded with D's
@@ -1001,9 +1006,10 @@ enum DurableRow {
     DataDir,
 }
 
-fn row_input(row: Row, a: &LegSet, a_prime: &LegSet, durable: &Durable) -> RowInput {
+fn row_input(row: Row, outcome: &Outcome) -> RowInput {
+    let Outcome { host, a, a_prime, durable, plants: _ } = outcome;
     match row {
-        Row::IdleRss => rss_input(a, a_prime),
+        Row::IdleRss => rss_input(host, a, a_prime),
         Row::IdleCpu => RowInput::Measured {
             a: set_values(a, |leg| leg.cpu_pct),
             a_prime: set_values(a_prime, |leg| leg.cpu_pct),
@@ -1023,7 +1029,13 @@ fn durable_input(row: DurableRow, a: &LegSet, a_prime: &LegSet, durable: &Durabl
     }
 }
 
-fn rss_input(a: &LegSet, a_prime: &LegSet) -> RowInput {
+/// The idle RSS row binds, so it reads nothing on a host that would be red for
+/// itself: huge pages `[always]` map memory no byte of the node asked for, and
+/// a pool that did not register is not the node the bill is for (ADR-0271 D1).
+fn rss_input(host: &Result<Host, NoVerdictReason>, a: &LegSet, a_prime: &LegSet) -> RowInput {
+    if let Err(why) = host {
+        return RowInput::Withheld(Withholding::PreconditionUnproven(why.to_string()));
+    }
     let unproven = a.memory.iter().chain(&a_prime.memory).find_map(|ControlLeg(leg)| leg.rss.err());
     if let Some(unproven) = unproven {
         return RowInput::Withheld(Withholding::PreconditionUnproven(unproven.to_string()));
@@ -1074,7 +1086,7 @@ impl ControlChecked {
     /// The row's proof, from the outcome's own input and plant for that
     /// row: no caller can pair a row with another row's plant or values.
     fn check(row: Row, outcome: &Outcome) -> Result<ControlChecked, Refusal> {
-        let input = row_input(row, &outcome.a, &outcome.a_prime, &outcome.durable);
+        let input = row_input(row, outcome);
         let (value, detail) = control(row, input, outcome.plants.of(row))?;
         Ok(ControlChecked { row, value, detail })
     }

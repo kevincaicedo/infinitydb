@@ -3,13 +3,19 @@
 //! sub-gate. An M3-tip `infinityd` (`--baseline-bin`) vs the M4 build over
 //! the same memory-only gate mixes the C15/M2-S09 zero-cost A/B used,
 //! crossover replicates (S24 instrument fix — see [`degenerate_row`]),
-//! Δ ≤ 1% on every metric (throughput,
-//! p99.9, RSS) — plus two report-enforced tripwires on the M4 leg:
+//! Δ ≤ 1% on throughput and p99.9 — plus two report-enforced tripwires on
+//! the M4 leg:
 //! `log_records_appended == 0` (the M2 posture, carried) and **the `tiering_*`
 //! counters this module lists identically zero** (a nonzero listed counter
 //! aborts the run). Counters outside the list, such as
 //! `tiering_cold_read_errors`, `tiering_promotions` and the `tiering_shadow_*`
 //! family, are not read.
+//!
+//! Memory is read by legs of its own beside the same baseline, never off the
+//! timed rows, whose key count moves with their speed: what a load adds, the
+//! same with an expiry on every key and at milestone 0's ten million keys, and
+//! at rest what no decision names ([`memory`], ADR-0271 D2). The timed rows
+//! still print their nodes' memory.
 //!
 //! Tier honesty (L10): dev runs report measured values with non-binding
 //! verdicts on reference-box gates; the two zero tripwires are
@@ -33,6 +39,8 @@ use crate::load::{LoadSpec, render, run as run_load};
 use crate::m2rows::{delta_pct, rel_spread_pct};
 use crate::writeamp;
 
+mod memory;
+
 /// Measurement keys for one degenerate A/B row.
 struct RowKeys {
     ops_delta: &'static str,
@@ -45,14 +53,6 @@ struct LegSamples {
     ops: Vec<f64>,
     p999: Vec<f64>,
     rss: Vec<f64>,
-}
-
-/// What one A/B row hands back to the campaign loop: the per-leg RSS
-/// medians (None without a baseline) and the last replicate's M4-leg
-/// scrape, which the write-amplification disposition reads.
-struct RowResult {
-    rss_medians: Option<(f64, f64)>,
-    m4_scrape: Vec<BTreeMap<String, String>>,
 }
 
 /// Runs one leg against `server` and records its report into `samples`.
@@ -84,7 +84,9 @@ fn run_leg(
 /// run in spawn order, so the slot and load-order nuisances move together
 /// and alternate sign against the binary — both cancel in the leg medians
 /// over an even replicate count. Both legs stay equally fresh within a
-/// replicate (the fresh-server wire effect hits them symmetrically).
+/// replicate (the fresh-server wire effect hits them symmetrically). Returns
+/// the last replicate's M4-leg scrape, which the write-amplification
+/// disposition reads.
 #[allow(clippy::too_many_arguments)] // orchestration row: linear, not branchy
 fn degenerate_row(
     m: &mut Measurements,
@@ -96,7 +98,7 @@ fn degenerate_row(
     cells: u16,
     server_extra: &[&str],
     spec_for: impl Fn(u16) -> LoadSpec,
-) -> Result<RowResult, String> {
+) -> Result<Vec<BTreeMap<String, String>>, String> {
     println!("\n== row: {name} (crossover A/B × {replicates}) ==");
     let mut base = LegSamples::default();
     let mut m4 = LegSamples::default();
@@ -140,7 +142,7 @@ fn degenerate_row(
         }
     }
     if baseline_bin.is_none() {
-        return Ok(RowResult { rss_medians: None, m4_scrape });
+        return Ok(m4_scrape);
     }
     let (a_ops, b_ops) = (median(&mut base.ops), median(&mut m4.ops));
     let (a_p999, b_p999) = (median(&mut base.p999), median(&mut m4.p999));
@@ -155,12 +157,12 @@ fn degenerate_row(
     m.note(format!(
         "{name}: m3 {a_ops:.0} ops/s (spread {:.2}%) vs m4 {b_ops:.0} ops/s (spread {:.2}%) — \
          signed ops delta {ops_signed:+.2}% · p999 {a_p999:.0} → {b_p999:.0} µs \
-         ({p999_signed:+.2}%) · peak-RSS {a_rss:.0} → {b_rss:.0} B ({:+.2}%)",
+         ({p999_signed:+.2}%) · RSS after the row {a_rss:.0} → {b_rss:.0} B ({:+.2}%)",
         rel_spread_pct(&mut base.ops),
         rel_spread_pct(&mut m4.ops),
         delta_pct(a_rss, b_rss),
     ));
-    Ok(RowResult { rss_medians: Some((a_rss, b_rss)), m4_scrape })
+    Ok(m4_scrape)
 }
 
 /// The report-enforced tiering tripwire: the tiering counters this function
@@ -438,7 +440,6 @@ pub fn cmd_gate_run_m4(flags: &Flags) -> Result<(), String> {
         ),
     ];
 
-    let mut worst_rss_delta: f64 = 0.0;
     let mut tiering_tables_seen = 0u64;
     let mut tiering_counter_total = 0u64;
     let mut worst_write_amp: f64 = 0.0;
@@ -448,7 +449,7 @@ pub fn cmd_gate_run_m4(flags: &Flags) -> Result<(), String> {
         // server lifetime owns its own zero — M2 posture + the M4 §3.3
         // contract); the row returns the last M4-leg scrape for the
         // write-amplification disposition.
-        let result = degenerate_row(
+        let m4_scrape = degenerate_row(
             &mut m,
             name,
             keys,
@@ -459,10 +460,7 @@ pub fn cmd_gate_run_m4(flags: &Flags) -> Result<(), String> {
             &server_extra,
             |port| spec(port, duration),
         )?;
-        if let Some((m3_rss, m4_rss)) = result.rss_medians {
-            worst_rss_delta = worst_rss_delta.max(delta_pct(m3_rss, m4_rss));
-        }
-        let (tables, total) = assert_zero_tiering(&result.m4_scrape, name)?;
+        let (tables, total) = assert_zero_tiering(&m4_scrape, name)?;
         tiering_tables_seen = tiering_tables_seen.max(tables);
         tiering_counter_total += total;
         // M4-S16: the row's write-amplification disposition, derived from
@@ -471,7 +469,7 @@ pub fn cmd_gate_run_m4(flags: &Flags) -> Result<(), String> {
         // tiered namespace" — and `disposition` proves that structurally
         // (no namespace line *and* no tiered table) instead of assuming it
         // because the row is called memory-mode.
-        let disposition = writeamp::disposition(&result.m4_scrape)?;
+        let disposition = writeamp::disposition(&m4_scrape)?;
         if let Some(value) = disposition.gate_value() {
             worst_write_amp = worst_write_amp.max(value); // worst row binds
         }
@@ -479,15 +477,16 @@ pub fn cmd_gate_run_m4(flags: &Flags) -> Result<(), String> {
         // leg, never inside it — same scrape, same pair assertions. The
         // record gate above is untouched; a blended figure would let a
         // quiet blob leg dilute a runaway record leg (or vice versa).
-        let blob = writeamp::blob_disposition(&result.m4_scrape)?;
+        let blob = writeamp::blob_disposition(&m4_scrape)?;
         m.row_write_amp(&format!("{} · blob: {}", disposition.render(), blob.render()));
     }
     if worst_write_amp > 0.0 {
         m.set("wa:write_amp_max", worst_write_amp);
     }
     carriers.bind(&mut m);
-    if baseline_bin.is_some() {
-        m.set("ab:degenerate_rss_delta_pct", worst_rss_delta.max(0.0));
+    if let Some(base) = &baseline_bin {
+        let builds = memory::Builds { base, tip: &infinityd, cells, server_extra: &server_extra };
+        memory::run(&mut m, &gates_list, &builds, reference_box);
     }
     m.set("tripwire:mem_only_log_records_appended", 0.0);
     m.set("tripwire:tiering_tables", tiering_tables_seen as f64);

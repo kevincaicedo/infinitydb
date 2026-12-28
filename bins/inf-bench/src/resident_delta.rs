@@ -270,6 +270,15 @@ pub(crate) struct Host {
     memlock: String,
 }
 
+impl Host {
+    /// A host no preflight read: test fixtures only.
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Host {
+        let read = || "fixture".to_string();
+        Host { release: read(), cpus_online: read(), thp: read(), memlock: read() }
+    }
+}
+
 impl fmt::Display for Host {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(

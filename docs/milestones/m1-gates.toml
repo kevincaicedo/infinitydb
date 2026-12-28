@@ -179,12 +179,12 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 # The idle node's own cost at the default topology (4 cells, no named
 # namespace, one idle connection), measured first in gate-run m1, before
 # any fill. Each threshold is the design's bill, derived from the code's
-# constants before any run. The rows are a measured baseline
-# (informational): never a published target. gate-run m1 runs a
-# same-binary control set (A′, interleaved with A; row value = median(A))
-# and a planted red per row in every run. A row whose plant reads green or
-# never engaged, or whose A/A′ spread exceeds its budget, stays unset and
-# fails the run. A value over its bill is the finding the row exists to
+# constants before any run. The idle RSS row binds (ADR-0271 D1); the other
+# three are a measured baseline (informational), never a published target.
+# gate-run m1 runs a same-binary control set (A′, interleaved with A; row
+# value = median(A)) and a planted red per row in every run. A row whose
+# plant reads green or never engaged, or whose A/A′ spread exceeds its
+# budget, stays unset and fails the run. A value over its bill is the finding the row exists to
 # make: the threshold is never raised to fit.
 
 # Idle RSS bill, N = 4 cells: receive pools pinned by fixed-buffer
@@ -232,8 +232,10 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 # The task headers stay in the per-cell remainder. Each stride is the class slot's size as the build reads it;
 # a term is recomputed when a stride moves, never raised to a reading.
 # Scope: memory-only node; every cell's registration proven by VmPin over
-# 2(N−1) × 4096 × 4 KiB (else the row is withheld). Plant: --buffers 8192
-# must rise ≥ 0.9 × 64 MiB and read over the bill.
+# 2(N−1) × 4096 × 4 KiB (else the row is withheld), on a host whose huge pages
+# are not [always] (else the same). Plant: --buffers 8192 must rise ≥ 0.9 ×
+# 64 MiB and read over the bill. The threshold may not pass 167.131 without an
+# ADR (ADR-0271 D4).
 [[gate]]
 id = "empty_idle_rss"
 name = "Empty node: idle RSS"
@@ -242,7 +244,6 @@ comparator = "<="
 unit = "MiB (VmRSS, node)"
 tier = "linux-reference-box"
 source = "loadgen:empty_idle_rss_mib"
-informational = true
 measured_by = "gate-run m1: 4-cell memory node, 5 s settle, VmRSS at the end of a 10 s idle window"
 
 # Empty data directory bill, in allocated 4 KiB blocks, N = 4: the root
