@@ -2,8 +2,8 @@
 //! published is read on the file a user downloads.
 //!
 //! [`RunNodes::of`] reads a verb's flags once: whether the run binds, and
-//! which files it measures. [`NodeBinary`] has no other constructor than
-//! [`NodeBinary::of`], and [`crate::gaterun::launch_infinityd`] takes nothing
+//! which files it measures. [`NodeFile`] has no other constructor than
+//! [`NodeFile::of`], and [`crate::gaterun::launch_infinityd`] takes nothing
 //! else, so no verb starts a node whose file was not judged, or is not named
 //! in the report as another build than the release's.
 //!
@@ -36,8 +36,8 @@ const MANIFEST_BYTES_MAX: u64 = 1 << 20;
 /// here, so a binding one names files that were judged.
 pub(crate) struct RunNodes {
     pub reference_box: bool,
-    pub candidate: NodeBinary,
-    pub baseline: Option<NodeBinary>,
+    pub candidate: NodeFile,
+    pub baseline: Option<NodeFile>,
 }
 
 impl RunNodes {
@@ -51,17 +51,15 @@ impl RunNodes {
             untouched(is_set).map_err(|why| format!("--reference-box: {why}"))?;
         }
         let candidate = match flags.get("attach-port") {
-            Some(port) => NodeBinary::attached(flags, port)?,
-            None => {
-                NodeBinary::of(flags, &flags.str_or("infinityd-bin", &default_infinityd_bin()))?
-            }
+            Some(port) => NodeFile::attached(flags, port)?,
+            None => NodeFile::of(flags, &flags.str_or("infinityd-bin", &default_infinityd_bin()))?,
         };
         let nodes = RunNodes {
             reference_box: flags.bool("reference-box"),
             candidate,
             baseline: flags
                 .get("baseline-bin")
-                .map(|path| NodeBinary::of(flags, path))
+                .map(|path| NodeFile::of(flags, path))
                 .transpose()?,
         };
         println!("{}", nodes.lines());
@@ -79,13 +77,13 @@ impl RunNodes {
 
     #[cfg(test)]
     pub(crate) fn for_test(reference_box: bool) -> RunNodes {
-        RunNodes { reference_box, candidate: NodeBinary::for_test("infinityd"), baseline: None }
+        RunNodes { reference_box, candidate: NodeFile::for_test("infinityd"), baseline: None }
     }
 }
 
 /// The one thing a node is started from. It prints as its path.
 #[derive(Debug)]
-pub(crate) enum NodeBinary {
+pub(crate) enum NodeFile {
     Release(ReleaseBinary),
     /// Any other build: its numbers are published nowhere.
     Native {
@@ -94,23 +92,23 @@ pub(crate) enum NodeBinary {
     },
 }
 
-impl NodeBinary {
+impl NodeFile {
     /// The file at `path` for the run that `flags` describe. A verb that knows
     /// no `--reference-box` never binds, and its nodes are named all the same.
-    pub(crate) fn of(flags: &Flags, path: &str) -> Result<NodeBinary, String> {
+    pub(crate) fn of(flags: &Flags, path: &str) -> Result<NodeFile, String> {
         match ReleaseBinary::open(path) {
-            Ok(release) => Ok(NodeBinary::Release(release)),
+            Ok(release) => Ok(NodeFile::Release(release)),
             Err(why) if flags.bool("reference-box") => Err(format!(
                 "--reference-box starts the release's infinityd alone (ADR-0254 D5): {why}; name \
                  one by --infinityd-bin or --baseline-bin <out>/infinityd, of \
                  scripts/release-build.sh [--source <checkout>] <out>"
             )),
-            Err(why) => Ok(NodeBinary::Native { path: path.to_owned(), why }),
+            Err(why) => Ok(NodeFile::Native { path: path.to_owned(), why }),
         }
     }
 
     /// A node that something else started: which file it runs is not known.
-    fn attached(flags: &Flags, port: &str) -> Result<NodeBinary, String> {
+    fn attached(flags: &Flags, port: &str) -> Result<NodeFile, String> {
         if flags.bool("reference-box") {
             return Err(format!(
                 "--attach-port {port} with --reference-box: this run did not start that node, so \
@@ -118,26 +116,26 @@ impl NodeBinary {
             ));
         }
         let why = "this run did not start it, so its file is not judged".to_owned();
-        Ok(NodeBinary::Native { path: format!("the node attached at port {port}"), why })
+        Ok(NodeFile::Native { path: format!("the node attached at port {port}"), why })
     }
 
     #[cfg(test)]
-    pub(crate) fn for_test(path: &str) -> NodeBinary {
-        NodeBinary::Native { path: path.into(), why: "a test".into() }
+    pub(crate) fn for_test(path: &str) -> NodeFile {
+        NodeFile::Native { path: path.into(), why: "a test".into() }
     }
 
     pub(crate) fn path(&self) -> &str {
         match self {
-            NodeBinary::Release(release) => &release.path,
-            NodeBinary::Native { path, .. } => path,
+            NodeFile::Release(release) => &release.path,
+            NodeFile::Native { path, .. } => path,
         }
     }
 
     /// What a report says of the file, on one line.
     pub(crate) fn label(&self) -> String {
         match self {
-            NodeBinary::Release(release) => release.label(),
-            NodeBinary::Native { why, .. } => format!("{NATIVE} ({why})"),
+            NodeFile::Release(release) => release.label(),
+            NodeFile::Native { why, .. } => format!("{NATIVE} ({why})"),
         }
     }
 
@@ -149,7 +147,7 @@ impl NodeBinary {
     }
 }
 
-impl std::fmt::Display for NodeBinary {
+impl std::fmt::Display for NodeFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.path())
     }

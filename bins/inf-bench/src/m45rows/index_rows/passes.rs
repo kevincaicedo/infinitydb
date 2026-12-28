@@ -31,7 +31,7 @@ use std::io::{Read as _, Write as _};
 use super::{Bar, PRICES, Row, Session, Verdict};
 use crate::cli::Flags;
 use crate::gates::Gate;
-use crate::node::NodeBinary;
+use crate::node::NodeFile;
 use crate::node::sha256;
 
 /// The passes an exit asks of each row.
@@ -234,7 +234,7 @@ pub(super) struct Book {
 }
 
 impl Book {
-    pub(super) fn open(flags: &Flags, infinityd: &NodeBinary) -> Result<Book, String> {
+    pub(super) fn open(flags: &Flags, infinityd: &NodeFile) -> Result<Book, String> {
         let path = flags.get("price-log").ok_or(
             "--only-s17's writes need --price-log FILE: what the earlier passes read, an empty \
              file before the first",

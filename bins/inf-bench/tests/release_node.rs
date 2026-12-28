@@ -22,7 +22,7 @@ fn refusal(output: &Output) -> String {
 fn every_verb_that_binds_refuses_a_native_build() {
     let root = std::env::temp_dir().join(format!("inf-release-node-{}", std::process::id()));
     std::fs::create_dir_all(&root).expect("a directory");
-    let node = root.join("infinityd");
+    let node = root.join("native");
     std::fs::write(&node, "#!/bin/sh\ntouch \"$0.started\"\n").expect("a file");
     let data = root.to_str().expect("UTF-8");
     let verbs: [&[&str]; 9] = [
@@ -44,7 +44,7 @@ fn every_verb_that_binds_refuses_a_native_build() {
         assert!(said.contains("starts the release's infinityd alone"), "{verb:?}: {said}");
         assert!(said.contains("MANIFEST: No such file"), "{verb:?}: {said}");
     }
-    assert!(!root.join("infinityd.started").exists(), "a refused file was started");
+    assert!(!root.join("native.started").exists(), "a refused file was started");
     std::fs::remove_dir_all(&root).expect("removed");
 }
 

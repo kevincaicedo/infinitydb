@@ -25,7 +25,7 @@ use crate::gaterun::{
     load_gates, max_field, median, scrape_cells, spawn_infinityd, sum_field,
 };
 use crate::load::{LoadSpec, render, run_checked as run_load};
-use crate::node::{NodeBinary, RunNodes};
+use crate::node::{NodeFile, RunNodes};
 use crate::resp::{connect, request};
 
 /// Measurement keys for one A/B row (`Measurements` keys are `'static`).
@@ -73,8 +73,8 @@ fn ab_row(
     name: &str,
     keys: &RowKeys,
     replicates: usize,
-    infinityd_bin: &NodeBinary,
-    baseline_bin: Option<&NodeBinary>,
+    infinityd_bin: &NodeFile,
+    baseline_bin: Option<&NodeFile>,
     cells: u16,
     server_extra: &[&str],
     spec_for: impl Fn(u16) -> LoadSpec,
@@ -86,7 +86,7 @@ fn ab_row(
     let mut m2_p999: Vec<f64> = Vec::new();
     for rep in 0..replicates {
         // Slot order this replicate: (binary, is_m2) in spawn order.
-        let order: Vec<(&NodeBinary, bool)> = match baseline_bin {
+        let order: Vec<(&NodeFile, bool)> = match baseline_bin {
             Some(base_bin) if rep.is_multiple_of(2) => {
                 vec![(infinityd_bin, true), (base_bin, false)]
             }
@@ -203,7 +203,7 @@ fn wait_loaded(port: u16, cells: u16) -> Result<(), String> {
 /// and a second wedge on the same spawn fails the run.
 fn spawn_durable_loaded(
     m: &mut Measurements,
-    infinityd: &NodeBinary,
+    infinityd: &NodeFile,
     cells: u16,
     extra: &[&str],
     label: &str,
@@ -302,7 +302,7 @@ fn sweep_stale_row_dirs(data_root: &std::path::Path) {
 #[allow(clippy::too_many_lines, clippy::too_many_arguments, reason = "shape: orchestration script")]
 fn pressure_leg(
     m: &mut Measurements,
-    infinityd: &NodeBinary,
+    infinityd: &NodeFile,
     cells: u16,
     server_extra: &[&str],
     duration: u64,
@@ -424,7 +424,7 @@ fn pressure_leg(
 #[allow(clippy::too_many_arguments)] // orchestration script
 fn always_row(
     m: &mut Measurements,
-    infinityd: &NodeBinary,
+    infinityd: &NodeFile,
     cells: u16,
     server_extra: &[&str],
     duration: u64,
@@ -561,7 +561,7 @@ fn always_row(
 #[allow(clippy::too_many_arguments)]
 fn everysec_row(
     m: &mut Measurements,
-    infinityd: &NodeBinary,
+    infinityd: &NodeFile,
     cells: u16,
     server_extra: &[&str],
     duration: u64,
@@ -704,7 +704,7 @@ fn everysec_row(
 /// buffer — must sit within 10% of VmRSS (L5: no unattributed memory).
 fn attribution_row(
     m: &mut Measurements,
-    infinityd: &NodeBinary,
+    infinityd: &NodeFile,
     cells: u16,
     server_extra: &[&str],
     keys: u64,
@@ -760,7 +760,7 @@ fn attribution_row(
 /// `ckpt_rss_overhead` (anti-2×: peak-RSS delta vs the control).
 fn pressure_rows(
     m: &mut Measurements,
-    infinityd: &NodeBinary,
+    infinityd: &NodeFile,
     cells: u16,
     server_extra: &[&str],
     duration: u64,

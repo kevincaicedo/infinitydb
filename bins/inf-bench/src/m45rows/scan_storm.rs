@@ -62,7 +62,7 @@ use crate::gaterun::{CLOCK_TICKS_PER_S, Measurements, ServerGuard, read_proc, sp
 use crate::load::split::{CellSplit, Placement};
 use crate::load::{LoadReport, LoadSpec, run_checked};
 use crate::loop_histogram::{Snapshot, TRIPWIRE_US, WindowReading, window_reading};
-use crate::node::NodeBinary;
+use crate::node::NodeFile;
 use crate::resp::{connect, encode_command, reply_len, request_bounded};
 
 /// The node's cells.
@@ -919,7 +919,7 @@ fn hold_mirrors(port: u16) -> Result<(), String> {
 /// A fresh node of `CELLS` cells under `root`, serving before its first
 /// write, its foreground namespace filled, with its cells' scrape
 /// connections: every node the row and the canary arms start.
-fn node_up(bin: &NodeBinary, root: &str, tag: &str) -> Result<(ServerGuard, LoopScraper), String> {
+fn node_up(bin: &NodeFile, root: &str, tag: &str) -> Result<(ServerGuard, LoopScraper), String> {
     let dir = format!("{root}/scan-storm-{}-{tag}", std::process::id());
     std::fs::create_dir_all(&dir).map_err(|e| format!("{dir}: {e}"))?;
     let guard = spawn_serving(bin, CELLS, &["--data-dir", &dir])?;
@@ -1336,8 +1336,8 @@ fn canary(args: &[String], lines: &mut Lines) -> Result<u8, String> {
         return Err(format!("--drains is 1 to {DRAINS_MAX}"));
     }
     let root = flags.str_or("data-root", &std::env::temp_dir().to_string_lossy());
-    let base = NodeBinary::of(&flags, flags.require("base")?)?;
-    let candidate = NodeBinary::of(&flags, flags.require("candidate")?)?;
+    let base = NodeFile::of(&flags, flags.require("base")?)?;
+    let candidate = NodeFile::of(&flags, flags.require("candidate")?)?;
     lines.note(format!("base node: {}", base.label()));
     lines.note(format!("node: {}", candidate.label()));
     let run = |side| {
@@ -1387,13 +1387,7 @@ impl Side {
 
 /// One node, one leg at its canary size, at the canary rate; the base's
 /// mirrors held.
-fn arm(
-    bin: &NodeBinary,
-    root: &str,
-    side: Side,
-    leg: Leg,
-    drains: usize,
-) -> Result<LegRead, String> {
+fn arm(bin: &NodeFile, root: &str, side: Side, leg: Leg, drains: usize) -> Result<LegRead, String> {
     let (guard, mut scraper) = node_up(bin, root, side.name())?;
     if side == Side::Base {
         hold_mirrors(guard.port)?;
@@ -1532,7 +1526,7 @@ impl Lines<'_> {
 /// verdict's number, `s14_scan_storm_p999_us_max`, the most any cell read in
 /// a gated leg, is printed at each session's end and the row's.
 pub(super) fn scan_storm_row(
-    infinityd: &NodeBinary,
+    infinityd: &NodeFile,
     data_root: &str,
     m: &mut Measurements,
     tier: Tier,
@@ -1563,7 +1557,7 @@ pub(super) fn scan_storm_row(
 /// env-check's drift probes read again at its end.
 fn run_session(
     session: usize,
-    (infinityd, data_root): (&NodeBinary, &str),
+    (infinityd, data_root): (&NodeFile, &str),
     tier: Tier,
     lines: &mut Lines,
     worst: &mut u64,

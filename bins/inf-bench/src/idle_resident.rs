@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 
 use crate::cli::Flags;
 use crate::m1rows::{EMPTY_NODE_CELLS, MemoryLeg, PinUnproven, PinnedRss, idle_leg};
-use crate::node::NodeBinary;
+use crate::node::NodeFile;
 use crate::resident_delta::{
     Control, ControlSpreads, Ended, Mode, NoVerdictReason, PlantThreshold, Reading,
     ResidentVerdict, judge, preflight,
@@ -71,8 +71,8 @@ const FLAGS: [&str; 9] = [
 /// The parsed arguments; every one was checked before any boot.
 #[derive(Debug)]
 struct Options {
-    base: NodeBinary,
-    candidate: NodeBinary,
+    base: NodeFile,
+    candidate: NodeFile,
     mode: Mode,
     control: Control,
     /// Census rows every candidate cell must carry (`cap_row_<name>`).
@@ -168,7 +168,7 @@ fn parse(args: &[String]) -> Result<Options, NoVerdictReason> {
 }
 
 /// A path that is a file with an execute bit.
-fn executable(flags: &Flags, name: &str) -> Result<NodeBinary, NoVerdictReason> {
+fn executable(flags: &Flags, name: &str) -> Result<NodeFile, NoVerdictReason> {
     use std::os::unix::fs::PermissionsExt as _;
     let path =
         flags.get(name).ok_or_else(|| NoVerdictReason::Usage(format!("--{name} is required")))?;
@@ -177,7 +177,7 @@ fn executable(flags: &Flags, name: &str) -> Result<NodeBinary, NoVerdictReason> 
     if !runs {
         return Err(NoVerdictReason::Usage(format!("--{name} {path} is not an executable file")));
     }
-    NodeBinary::of(flags, path).map_err(NoVerdictReason::Usage)
+    NodeFile::of(flags, path).map_err(NoVerdictReason::Usage)
 }
 
 fn number(flags: &Flags, name: &str) -> Result<Option<u64>, NoVerdictReason> {
@@ -495,8 +495,8 @@ mod tests {
 
     fn options(mode: Mode) -> Options {
         Options {
-            base: NodeBinary::for_test("base"),
-            candidate: NodeBinary::for_test("candidate"),
+            base: NodeFile::for_test("base"),
+            candidate: NodeFile::for_test("candidate"),
             mode,
             control: Control::of_bytes_cell(CONTROL),
             caps_rows: vec!["caps_row".into()],

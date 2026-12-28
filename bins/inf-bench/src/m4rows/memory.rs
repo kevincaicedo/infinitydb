@@ -23,7 +23,7 @@ use crate::gates::Gate;
 use crate::idle_resident::{Arm, LEG_ORDER};
 use crate::load::{LoadSpec, run_checked as run_load};
 use crate::m1rows::{EMPTY_NODE_CELLS, RECEIVE_BUFFER_BYTES, RECEIVE_BUFFERS_DEFAULT};
-use crate::node::NodeBinary;
+use crate::node::NodeFile;
 use crate::resident_delta::{Host, NoVerdictReason, RISE, preflight};
 use crate::resp::{connect, request};
 
@@ -256,8 +256,8 @@ fn withhold(m: &mut Measurements, why: Withheld, reference_box: bool) {
 
 /// The two builds, and what both are started with.
 pub(super) struct Builds<'a> {
-    pub(super) base: &'a NodeBinary,
-    pub(super) tip: &'a NodeBinary,
+    pub(super) base: &'a NodeFile,
+    pub(super) tip: &'a NodeFile,
     pub(super) cells: u16,
     pub(super) server_extra: &'a [&'a str],
 }
@@ -362,7 +362,7 @@ fn load(value_size: usize, shape: Shape, now: Duration) -> LoadSpec {
 /// One node from its boot to its second reading; its guard then ends it.
 fn boot(
     builds: &Builds<'_>,
-    bin: &NodeBinary,
+    bin: &NodeFile,
     label: &str,
     spec: &LoadSpec,
     log: &mut String,

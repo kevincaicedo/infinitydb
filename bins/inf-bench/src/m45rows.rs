@@ -55,7 +55,7 @@ use crate::gaterun::{
     sum_field,
 };
 use crate::load::{LoadSpec, run as run_load};
-use crate::node::{NodeBinary, RunNodes};
+use crate::node::{NodeFile, RunNodes};
 use crate::resp::{connect, request};
 
 mod index_memory;
@@ -611,7 +611,7 @@ fn measured_node(flags: &Flags, cells: u16) -> Result<MeasuredNode, String> {
 /// section proves the regime engaged.
 fn s27_write_repeat_row(
     flags: &Flags,
-    infinityd: &NodeBinary,
+    infinityd: &NodeFile,
     cells: u16,
     duration: u64,
     data_root: &str,
@@ -789,7 +789,7 @@ struct S35Leg {
 #[allow(clippy::too_many_arguments)] // orchestration script
 fn s35_frame_pipeline_row(
     flags: &Flags,
-    infinityd: &NodeBinary,
+    infinityd: &NodeFile,
     cells: u16,
     duration: u64,
     replicates: usize,
@@ -1189,7 +1189,7 @@ struct S36Leg {
 /// root the admission rule exempts, labelled): the 0.85× denominator.
 fn s36_device_budget_row(
     flags: &Flags,
-    infinityd: &NodeBinary,
+    infinityd: &NodeFile,
     cells: u16,
     duration: u64,
     data_root: &str,
@@ -1346,7 +1346,7 @@ fn s36_device_budget_row(
 /// control runs the flush class and says so).
 fn s36_spawn(
     flags: &Flags,
-    infinityd: &NodeBinary,
+    infinityd: &NodeFile,
     cells: u16,
     dir: &str,
     barrier_override: Option<&str>,
@@ -1451,7 +1451,7 @@ fn s35_idle(idle_s: u64, leg: &str) {
 /// durable arms and creates + fans the flat `always` namespace.
 fn s35_spawn(
     flags: &Flags,
-    infinityd: &NodeBinary,
+    infinityd: &NodeFile,
     cells: u16,
     dir: &str,
 ) -> Result<(crate::gaterun::ServerGuard, u16), String> {
@@ -1554,7 +1554,7 @@ fn s35_write_leg(
 /// namespaces.
 fn s27_spawn(
     flags: &Flags,
-    infinityd: &NodeBinary,
+    infinityd: &NodeFile,
     cells: u16,
     data_root: &str,
     staging_mib: Option<u32>,

@@ -150,7 +150,7 @@ or SMT isolation; the reference environment must document those separately.
 |---|---|
 | `--out DIR` | Artifacts root (default `.artifacts/compare`). |
 | `--reference-box` | Requires both CPU ranges on Linux host launches and a clean box (`inf-bench env-check` must pass). |
-| `--infinityd-bin FILE` | The InfinityDB node to start; default: the build beside this program. `--reference-box` takes the `infinityd` of a `scripts/release-build.sh` directory alone (ADR-0254 D5), and no InfinityDB of `--docker` or `--attach`. |
+| `--infinityd-bin FILE` | The InfinityDB node to start; default: the build beside this program. `--reference-box` takes the `infinityd` of a `scripts/release-build.sh` directory alone, and no InfinityDB of `--docker` or `--attach`. |
 | `--unsafe-env` | Proceed on a non-clean box; stamps the run non-citable. |
 
 ## Workloads

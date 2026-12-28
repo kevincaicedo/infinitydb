@@ -22,7 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cli::Flags;
 use crate::gaterun::{ServerGuard, spawn_infinityd, spawn_redis};
-use crate::node::{NodeBinary, RunNodes};
+use crate::node::{NodeFile, RunNodes};
 use crate::resp::{connect, encode_command, reply_len};
 
 /// Deterministic SplitMix64 — the trace must be byte-for-byte identical
@@ -232,7 +232,7 @@ fn replay(
 /// Spawns both engines under `allkeys-lfu`, replays the identical trace, and
 /// returns each engine's hit rate.
 pub fn run_parity(
-    infinityd_bin: &NodeBinary,
+    infinityd_bin: &NodeFile,
     redis_bin: &str,
     p: &ParityParams,
 ) -> Result<ParityResult, String> {

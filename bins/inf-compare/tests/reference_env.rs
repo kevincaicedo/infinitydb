@@ -68,8 +68,8 @@ fn a_binding_run_starts_the_releases_node_alone() {
         String::from_utf8_lossy(&output.stderr).into_owned()
     };
     let pins = ["--threads", "1", "--pin-start", "0", "--load-pin-start", "1"];
-    let named = run(&[&["--infinityd-bin", "/x/infinityd"], &pins[..]].concat());
-    assert!(named.contains("/x/infinityd is another build"), "{named}");
+    let named = run(&[&["--infinityd-bin", "/x/native"], &pins[..]].concat());
+    assert!(named.contains("/x/native is another build"), "{named}");
     assert!(named.contains("the release's infinityd alone"), "{named}");
     for elsewhere in [&["--attach", "infinitydb=127.0.0.1:1"][..], &["--docker"]] {
         let said = run(&[elsewhere, &pins[..]].concat());

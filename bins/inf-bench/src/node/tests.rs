@@ -136,6 +136,15 @@ fn other_pins_than_the_recipes_are_refused() {
     }
 }
 
+/// Forty letters are no commit, and sixty-four no digest.
+#[test]
+fn a_name_that_is_not_in_hexadecimal_is_refused() {
+    let release = Release::new("letters");
+    release.plant(COMMIT, &"g".repeat(40));
+    assert!(release.refusal().contains("wants `# commit <40 hex digits>`"));
+    assert_eq!(sha256_digest(&"g".repeat(64)), None);
+}
+
 /// The recipe's three: a pin that moves its line's form would leave the list
 /// short, and a `MANIFEST` without it would pass.
 #[test]
@@ -185,6 +194,8 @@ fn a_manifest_that_says_a_thing_twice_or_not_is_refused() {
     release
         .plant(&format!("# commit {COMMIT}\n"), &format!("# commit {COMMIT}\n# commit {COMMIT}\n"));
     assert!(release.refusal().contains("more than one line `# commit …`"));
+    release.write("MANIFEST", &vec![b'#'; MANIFEST_BYTES_MAX as usize]);
+    assert!(release.refusal().contains("no line `# commit …`"));
     release.write("MANIFEST", &vec![b'#'; MANIFEST_BYTES_MAX as usize + 1]);
     assert!(release.refusal().contains("over 1048576 bytes"));
 }

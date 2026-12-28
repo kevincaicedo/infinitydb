@@ -2,7 +2,7 @@
 //! (ADR-0093).
 
 use super::*;
-use crate::node::NodeBinary;
+use crate::node::NodeFile;
 
 // ---- M4.5-S37 step 1: the cold-overwrite ceiling (bench-diagnostics arm) ------
 
@@ -213,7 +213,7 @@ fn s37_arms(flags: &Flags) -> Result<(Vec<S37Arm>, bool), String> {
 /// bound at all (≈ the cap = saturated).
 pub(super) fn s37_row(
     flags: &Flags,
-    infinityd: &NodeBinary,
+    infinityd: &NodeFile,
     cells: u16,
     duration: u64,
     replicates: usize,
@@ -717,7 +717,7 @@ struct S37DelLeg {
 /// informational — the row records, the D9 campaign decides.
 pub(super) fn s37_ticketed_del_row(
     flags: &Flags,
-    infinityd: &NodeBinary,
+    infinityd: &NodeFile,
     cells: u16,
     replicates: usize,
     data_root: &str,

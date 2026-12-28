@@ -37,7 +37,7 @@ use crate::gaterun::{
 };
 use crate::load::{LoadSpec, render, run as run_load};
 use crate::m2rows::{delta_pct, rel_spread_pct};
-use crate::node::{NodeBinary, RunNodes};
+use crate::node::{NodeFile, RunNodes};
 use crate::writeamp;
 
 mod memory;
@@ -94,8 +94,8 @@ fn degenerate_row(
     name: &str,
     keys: &RowKeys,
     replicates: usize,
-    infinityd_bin: &NodeBinary,
-    baseline_bin: Option<&NodeBinary>,
+    infinityd_bin: &NodeFile,
+    baseline_bin: Option<&NodeFile>,
     cells: u16,
     server_extra: &[&str],
     spec_for: impl Fn(u16) -> LoadSpec,
@@ -106,7 +106,7 @@ fn degenerate_row(
     let mut m4_scrape: Vec<BTreeMap<String, String>> = Vec::new();
     for rep in 0..replicates {
         // Slot order this replicate: (binary, is_m4) in spawn order.
-        let order: Vec<(&NodeBinary, bool)> = match baseline_bin {
+        let order: Vec<(&NodeFile, bool)> = match baseline_bin {
             Some(base_bin) if rep.is_multiple_of(2) => {
                 vec![(infinityd_bin, true), (base_bin, false)]
             }

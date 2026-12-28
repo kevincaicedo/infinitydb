@@ -40,7 +40,7 @@ use crate::cli::Flags;
 use crate::contention::PIN_STRIDE;
 use crate::forkcost::{generator_affinity, placement, thread_siblings};
 use crate::gaterun::{Measurements, median, spawn_serving};
-use crate::node::{NodeBinary, RunNodes};
+use crate::node::{NodeFile, RunNodes};
 use crate::resp::{connect, encode_command, reply_len, request};
 
 const SUBSCRIBERS: usize = 512;
@@ -183,7 +183,7 @@ fn publish(port: u16, over: &AtomicBool) -> Result<(), String> {
 }
 
 /// One leg on a fresh node of `bin`, its cell on CPU `pin`.
-fn leg(bin: &NodeBinary, pin: Option<usize>, window: Duration) -> Result<Leg, String> {
+fn leg(bin: &NodeFile, pin: Option<usize>, window: Duration) -> Result<Leg, String> {
     let pin = pin.map(|cpu| cpu.to_string());
     let pinned: Vec<&str> = pin.iter().flat_map(|cpu| ["--pin-start", cpu.as_str()]).collect();
     let server = spawn_serving(bin, 1, &pinned)?;
@@ -305,7 +305,7 @@ pub(super) fn run(
         None => None,
     };
     let window = fixed_window(duration, WINDOW_S);
-    let mut read = |name: &str, bin: &NodeBinary| -> Result<Leg, String> {
+    let mut read = |name: &str, bin: &NodeFile| -> Result<Leg, String> {
         let leg = leg(bin, pin, window)?;
         let line = format!(
             "{name}: {:.0} commands/s, {:.0} deliveries/s, the cell {:.2} cores, the generator \

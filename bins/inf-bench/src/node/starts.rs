@@ -1,5 +1,5 @@
 //! Every process that the two bench tools start, by file (ADR-0254 D5): a node
-//! has one way, `launch_infinityd` from a judged [`super::NodeBinary`] here and
+//! has one way, `launch_infinityd` from a judged [`super::NodeFile`] here and
 //! `inf-compare`'s own from a file that this harness judged for it. A start that
 //! is not in this table is a red, so a verb that starts a node another way
 //! says so here or does not merge.

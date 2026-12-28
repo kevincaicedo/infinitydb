@@ -401,7 +401,7 @@ but stamps it non-citation-grade. macOS runs validate plumbing only.
 
 ### The node of a binding run
 
-A published number is read on the file a user downloads (ADR-0254 D5). Under
+A published number is read on the file a user downloads. Under
 `--reference-box`, `gate-run`, `ycsb`, `zipfian`, `mixed-audit` and `blob-set`
 start `--infinityd-bin` and `--baseline-bin` only from a directory that
 `scripts/release-build.sh` wrote, or from an unpacked release. The harness reads

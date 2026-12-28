@@ -1,7 +1,7 @@
 //! M4.5-S39d rows: recovery attribution per phase (fixed-work row).
 
 use super::*;
-use crate::node::NodeBinary;
+use crate::node::NodeFile;
 
 // ---- M4.5-S39d: fixed-work recovery attribution (ADR-0090 A10) -------------
 
@@ -177,7 +177,7 @@ pub(super) fn s39d_settle_truncation(
 /// process's storage reads at that instant.
 fn s39d_boot(
     flags: &Flags,
-    infinityd: &NodeBinary,
+    infinityd: &NodeFile,
     cells: u16,
     dir: &str,
     arm_args: &[&str],
@@ -223,7 +223,7 @@ pub(super) fn s39d_recovered(
 #[allow(clippy::too_many_arguments)]
 fn s39d_leg(
     flags: &Flags,
-    infinityd: &NodeBinary,
+    infinityd: &NodeFile,
     cells: u16,
     warm: u64,
     tail: u64,
@@ -316,7 +316,7 @@ fn s39d_leg(
 /// eviction must never be read as cold.
 pub(super) fn s39d_cache_evict(
     flags: &Flags,
-    infinityd: &NodeBinary,
+    infinityd: &NodeFile,
     dir: &str,
     arm: &str,
 ) -> Result<(u64, u64), String> {
@@ -365,7 +365,7 @@ pub(super) fn s39d_cache_evict(
 /// recycled log.
 pub(super) fn s39d_recovery_row(
     flags: &Flags,
-    infinityd: &NodeBinary,
+    infinityd: &NodeFile,
     cells: u16,
     replicates: usize,
     data_root: &str,

@@ -102,7 +102,7 @@ use crate::contention::{MeasuredNode, PIN_STRIDE};
 use crate::gaterun::{CLOCK_TICKS_PER_S, env_gate, read_proc, scrape_cells, spawn_infinityd};
 use crate::load::split::{CellSplit, Placement, Split};
 use crate::load::{LoadSpec, run_checked, split_line};
-use crate::node::{NodeBinary, sha256};
+use crate::node::{NodeFile, sha256};
 use crate::resp::{connect, request};
 
 /// The verdict lines' token: `FORK-COST-PASS:`, `FORK-COST-VACUOUS:`.
@@ -210,7 +210,7 @@ const READING_HEADING: &str = "fork (candidate over BASE)";
 
 struct Options {
     /// The candidate: every run boots it.
-    candidate: NodeBinary,
+    candidate: NodeFile,
     /// What a verdict reads beside it; `None` under `--liveness-only`.
     load: Option<LoadArms>,
     cells: u16,
@@ -225,13 +225,13 @@ struct Options {
 /// The base, the cells' CPUs, apart from the generator's, and how each leg
 /// places its connections over the cells.
 struct LoadArms {
-    base: NodeBinary,
+    base: NodeFile,
     cell_cpus: Vec<usize>,
     split: CellSplit,
 }
 
 impl Options {
-    fn binary<'a>(&'a self, load: &'a LoadArms, arm: Arm) -> &'a NodeBinary {
+    fn binary<'a>(&'a self, load: &'a LoadArms, arm: Arm) -> &'a NodeFile {
         match arm {
             Arm::Base => &load.base,
             Arm::Candidate => &self.candidate,
@@ -239,7 +239,7 @@ impl Options {
     }
 
     /// Each build the run boots, by arm.
-    fn builds(&self) -> Vec<(Arm, &NodeBinary)> {
+    fn builds(&self) -> Vec<(Arm, &NodeFile)> {
         match &self.load {
             Some(load) => ARMS.iter().map(|&arm| (arm, self.binary(load, arm))).collect(),
             None => vec![(Arm::Candidate, &self.candidate)],
@@ -482,7 +482,7 @@ fn cell_split(flags: &Flags, cells: u16) -> Result<CellSplit, String> {
 }
 
 /// A path that is a file with an execute bit.
-fn executable(flags: &Flags, name: &str) -> Result<NodeBinary, String> {
+fn executable(flags: &Flags, name: &str) -> Result<NodeFile, String> {
     use std::os::unix::fs::PermissionsExt as _;
     let path = flags.get(name).ok_or_else(|| format!("--{name} is required"))?;
     let runs = std::fs::metadata(path)
@@ -490,7 +490,7 @@ fn executable(flags: &Flags, name: &str) -> Result<NodeBinary, String> {
     if !runs {
         return Err(format!("--{name} {path} is not an executable"));
     }
-    NodeBinary::of(flags, path)
+    NodeFile::of(flags, path)
 }
 
 /// A CPU's hyperthread siblings, itself among them: the host's topology, or a

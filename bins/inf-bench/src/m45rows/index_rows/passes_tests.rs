@@ -372,7 +372,7 @@ fn a_run_with_no_history_is_refused() {
         Flags::parse(&args, &[], &["price-log"]).expect("flags")
     };
     let harness = std::env::current_exe().expect("this binary");
-    let harness = crate::node::NodeBinary::for_test(&harness.to_string_lossy());
+    let harness = crate::node::NodeFile::for_test(&harness.to_string_lossy());
     let refused = |args: &[&str]| Book::open(&flags(args), &harness).err().expect("refused");
     assert!(refused(&[]).contains("need --price-log FILE"));
     assert!(refused(&["--price-log", "/no/such/file"]).contains("/no/such/file"));

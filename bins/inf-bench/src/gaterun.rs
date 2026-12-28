@@ -19,7 +19,7 @@ use crate::contention::{self, MeasuredNode, PIN_STRIDE};
 use crate::envcheck;
 use crate::gates;
 use crate::load::{LoadSpec, render, run_checked as run_load};
-use crate::node::{NodeBinary, RunNodes};
+use crate::node::{NodeFile, RunNodes};
 use crate::resp::{connect, parse_info, request};
 
 pub(crate) mod loop_scrape;
@@ -234,7 +234,7 @@ fn wait_ready(guard: &mut ServerGuard, started: Instant) -> Result<(), String> {
 /// [`spawn_serving`], or its first command rides each `-LOADING` it meets,
 /// or it waits for `loading:0`; a review rule until a lint holds it.
 pub(crate) fn spawn_infinityd(
-    bin: &NodeBinary,
+    bin: &NodeFile,
     cells: u16,
     extra: &[&str],
 ) -> Result<ServerGuard, String> {
@@ -249,7 +249,7 @@ pub(crate) fn spawn_infinityd(
 /// proves nothing: the listener binds before recovery, and until every cell
 /// serves each command without the loading flag answers `-LOADING`.
 pub(crate) fn spawn_serving(
-    bin: &NodeBinary,
+    bin: &NodeFile,
     cells: u16,
     extra: &[&str],
 ) -> Result<ServerGuard, String> {
@@ -292,7 +292,7 @@ fn node_args(port: u16, cells: u16, extra: &[&str]) -> Vec<String> {
 /// Spawns infinityd without waiting for it: the guard and the spawn
 /// instant, from which a caller times its own readiness.
 pub(crate) fn launch_infinityd(
-    bin: &NodeBinary,
+    bin: &NodeFile,
     cells: u16,
     extra: &[&str],
 ) -> Result<(ServerGuard, Instant), String> {

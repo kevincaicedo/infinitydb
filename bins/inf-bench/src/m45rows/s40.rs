@@ -1,7 +1,7 @@
 //! M4.5-S40 rows: the write-stall attribution row.
 
 use super::*;
-use crate::node::NodeBinary;
+use crate::node::NodeFile;
 
 // ---- M4.5-S40: stall attribution at the memtier shape (S27 D5 `max`) ---------
 
@@ -223,7 +223,7 @@ struct S40Leg {
 #[allow(clippy::too_many_arguments)]
 fn s40_leg(
     flags: &Flags,
-    infinityd: &NodeBinary,
+    infinityd: &NodeFile,
     cells: u16,
     duration: u64,
     offered: u64,
@@ -347,7 +347,7 @@ fn s40_leg(
 /// leg — a note, never a gate.
 pub(super) fn s40_stall_row(
     flags: &Flags,
-    infinityd: &NodeBinary,
+    infinityd: &NodeFile,
     cells: u16,
     duration: u64,
     replicates: usize,

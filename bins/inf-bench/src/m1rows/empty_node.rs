@@ -22,7 +22,7 @@ use crate::gaterun::{
     ProcSample, SourceValue, launch_infinityd, read_proc, serve,
 };
 use crate::gates::Gate;
-use crate::node::NodeBinary;
+use crate::node::NodeFile;
 use crate::resident_delta::{Host, NoVerdictReason, preflight};
 
 #[cfg(test)]
@@ -166,7 +166,7 @@ enum Tier {
 }
 
 struct Context<'a> {
-    infinityd: &'a NodeBinary,
+    infinityd: &'a NodeFile,
     replicates: usize,
     gates: &'a [Gate],
 }
@@ -178,7 +178,7 @@ pub(super) fn run(
     flags: &Flags,
     gates: &[Gate],
     m: &mut Measurements,
-    infinityd: &NodeBinary,
+    infinityd: &NodeFile,
     cells: u16,
     reference_box: bool,
 ) -> Result<(), String> {
@@ -447,13 +447,13 @@ impl MemoryLeg {
 /// `empty_idle_rss`'s memory leg at the shipped defaults on `infinityd`:
 /// the one implementation gate-run m1's control legs and the `idle-resident`
 /// instrument both boot.
-pub(crate) fn idle_leg(infinityd: &NodeBinary) -> Result<MemoryLeg, String> {
+pub(crate) fn idle_leg(infinityd: &NodeFile) -> Result<MemoryLeg, String> {
     memory_leg(infinityd, MemoryArm::Control)
 }
 
 /// Spawn → first `+PONG` → settle → window → INFO per cell → SIGKILL
 /// (memory-only: nothing to keep).
-fn memory_leg(infinityd: &NodeBinary, arm: MemoryArm) -> Result<MemoryLeg, String> {
+fn memory_leg(infinityd: &NodeFile, arm: MemoryArm) -> Result<MemoryLeg, String> {
     let args = arm.args();
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let (mut guard, spawned_at) = launch_infinityd(infinityd, EMPTY_NODE_CELLS, &refs)?;

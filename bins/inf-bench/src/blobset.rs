@@ -70,7 +70,7 @@ use crate::gaterun::{
     CLOCK_TICKS_PER_S, EnvGate, ServerGuard, admit_device_root, env_gate, read_proc,
     spawn_infinityd,
 };
-use crate::node::{NodeBinary, RunNodes};
+use crate::node::{NodeFile, RunNodes};
 use crate::resp::{connect, encode_command, reply_len, request};
 
 const FLAGS: (&[&str], &[&str]) = (
@@ -683,7 +683,7 @@ fn remove_tree(path: &Path) -> Result<(), String> {
 
 /// Boots a fresh node from `binary` on `data_dir`, a `LegDir`'s path.
 fn boot(
-    binary: &NodeBinary,
+    binary: &NodeFile,
     cells: u16,
     data_dir: &Path,
     pin_start: Option<&str>,
@@ -698,7 +698,7 @@ fn boot(
 }
 
 struct LegSpec<'a> {
-    binary: &'a NodeBinary,
+    binary: &'a NodeFile,
     cells: u16,
     data_root: &'a Path,
     pin_start: Option<&'a str>,
