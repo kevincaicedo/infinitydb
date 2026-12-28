@@ -902,9 +902,11 @@ mod tests {
     /// A nearer deadline that trades nodes leaves what a removal and a
     /// filing leave (ADR-0008 A1 rules 3 and 4): the same node in the same
     /// list for each hash, the same free list, the same outcome at a full
-    /// budget. The hashes share a shard, a fingerprint and a home, so a
-    /// successor's entry stands beside the key's own; few deadlines give
-    /// every key a successor, and a key's own tombstone among them.
+    /// budget. A third of the hashes share a shard, a fingerprint and a home,
+    /// so a successor's entry stands beside the key's own; a third share the
+    /// shard alone, and a third nothing. Few deadlines give every key a
+    /// successor, and a key's own tombstone among them; the others are a
+    /// millisecond nearer, past, and each side of a tier's edge.
     #[test]
     fn a_nearer_deadline_leaves_the_wheel_as_a_removal_and_a_filing_do() {
         let budget = WheelNodesMax::new(24).expect("small");
@@ -918,7 +920,12 @@ mod tests {
         };
         let (mut now, mut seen) = (0u64, BTreeMap::new());
         for _ in 0..if cfg!(miri) { 400 } else { 40_000 } {
-            let hash = 0x2A5A_0000_0000_0000 | ((rand() % 28) << 16);
+            let key = rand() % 28;
+            let hash = match key % 3 {
+                0 => 0x2A5A_0000_0000_0000 | (key << 16),
+                1 => 0x2A00_0000_0000_0000 | (key << 48) | (key % 5),
+                _ => (key << 56) | (key << 48),
+            };
             match rand() % 16 {
                 0 => {
                     now += rand() % 300;
@@ -930,7 +937,13 @@ mod tests {
                     assert_eq!(removed[0], removed[1]);
                 }
                 _ => {
-                    let deadline = now + [40, 80, 600, 1_200, HORIZON_MS * 2][rand() as usize % 5];
+                    let filed = wheels[0].node_deadline(hash).unwrap_or(now);
+                    let far = [40, 80, 600, 1_200, HORIZON_MS * 2].map(|far| now + far);
+                    let edge = [filed.max(1) - 1, now.max(3) - 3, (now | 511) - 1, now | 511];
+                    let deadline = match rand() % 9 {
+                        at @ 0..5 => far[at as usize],
+                        at => edge[at as usize - 5],
+                    };
                     let [traded, stepped] = &mut wheels;
                     let outcome = traded.place(hash, deadline);
                     assert_eq!(outcome, place_by_removal(stepped, hash, deadline));
