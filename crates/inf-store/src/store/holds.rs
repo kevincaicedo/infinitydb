@@ -3235,7 +3235,7 @@ mod tests {
     use crate::{Keyspace, KeyspaceSeed};
 
     use super::test_support::capturing_keyspace;
-    use super::{Answer, ArenaKind, CountClause, FabricIn, OwnStep, StreamKind, StreamLimits};
+    use super::{Answer, ArenaKind, CountClause, FabricIn, StreamKind, StreamLimits};
     use super::{CellHolds, StreamOwner};
 
     /// A read stream's owner record in `holds`.
@@ -3644,7 +3644,7 @@ mod tests {
         let receipt = CanonicalDoc::validate(&next).expect("canonical");
         store.json_set(b"next", &receipt, JsonSetOptions::default(), NOW).expect("json set");
         assert_eq!(
-            store.pull(&reader, OwnStep::Next),
+            store.pull(&reader, super::OwnStep::Next),
             Pulled::Sources,
             "no cap took the read's source"
         );
