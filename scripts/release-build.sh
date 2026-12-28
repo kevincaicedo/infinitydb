@@ -63,6 +63,12 @@ files_of() {
         *)
             mkdir "$tmp/$3"
             git -C "$1" archive "$2" | tar -x -C "$tmp/$3"
+            # Attributes that no commit holds (.git/info) can leave a file out of an
+            # archive or rewrite it, so each file is held to its name in the commit.
+            (cd "$tmp/$3" && find . -type f -printf '%P\n') | sort >"$tmp/names"
+            diff <(git -C "$1" -c core.quotePath=off ls-tree -r --format='%(path) %(objectname)' "$2" | sort) \
+                <(cd "$tmp/$3" && git hash-object --no-filters --stdin-paths <"$tmp/names" | paste -d' ' "$tmp/names" - | sort) >&2 ||
+                red "git gives other files (>) than those of $2 (<)"
             echo "$tmp/$3"
             ;;
     esac
