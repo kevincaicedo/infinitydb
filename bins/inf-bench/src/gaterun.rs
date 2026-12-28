@@ -1024,7 +1024,7 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
         .get("fill-keys")
         .map_or(Ok(10_000_000), str::parse)
         .map_err(|e| format!("--fill-keys: {e}"))?;
-    let nodes = RunNodes::of(&flags)?;
+    let nodes = RunNodes::of(flags)?;
     let infinityd = &nodes.candidate;
     let redis_bin = flags.str_or("redis-bin", "redis-server");
     let reference_box = nodes.reference_box;
