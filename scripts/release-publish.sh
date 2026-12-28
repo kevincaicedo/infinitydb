@@ -152,7 +152,7 @@ version_layout() {
     local dir=$tmp/version index
     mkdir -p "$dir/blobs/sha256"
     # A layout's bytes are read-only, and two images may share some.
-    cp -Rf "${images[@]/%//blobs/sha256/.}" --target-directory "$dir/blobs/sha256"
+    cp -Rf -t "$dir/blobs/sha256" "${images[@]/%//blobs/sha256/.}"
     echo '{"imageLayoutVersion":"1.0.0"}' >"$dir/oci-layout"
     jq -cjs '{schemaVersion: 2, mediaType: "application/vnd.oci.image.index.v1+json",
         manifests: [.[].manifests[0] | {mediaType, digest, size}]}
