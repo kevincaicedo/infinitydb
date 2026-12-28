@@ -1006,7 +1006,8 @@ fn an_extent_written_over_is_asked_as_a_rewrite_by_its_device_bytes() {
     };
     let (first, hash) = (write(&mut rig), KeyHasher::default().hash(b"blob"));
     let at = rig.table.insert_extent(b"blob", hash, &first).expect("the reference lands");
-    let old = Some((at, rig.table.record(at).encoded_len));
+    let len = rig.table.record(at).encoded_len;
+    let old = Some((at, len));
     // Between the two lines, with room for the longer one below the higher.
     let limit = rig.table.disk_adds_limit();
     let extent = rig.table.disk_used(0);
@@ -1023,7 +1024,6 @@ fn an_extent_written_over_is_asked_as_a_rewrite_by_its_device_bytes() {
     rig.table.refresh_disk_admission(TierFileBytes::standing(0));
     rig.table.refresh_disk_admission(TierFileBytes::standing(line - extent - extent * 3 / 2));
     let second = write(&mut rig);
-    let (at, len) = old.expect("the record");
     let at = rig.table.update_extent(b"blob", hash, &second, at, len, 0).expect("REFUSED: lands");
     let old = Some((at, rig.table.record(at).encoded_len));
     assert!(rig.table.ask_extent(b"blob", LEN, old).is_err(), "NOT DEBITED: a second extent");
