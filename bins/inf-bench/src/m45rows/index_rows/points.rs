@@ -262,8 +262,10 @@ fn plants(
     let [crowd] = node.queries(0, [crowd], log)?;
     let unpaired = |judge: Judge| judge.unpaired(RATE_BUDGET_PERCENT);
     let crowd = unpaired(judges.equality_rate).row(alone(&crowd, size, QueryClass::Crowded));
-    let (class, past) = past_capacity(node, size, log)?;
-    let past = unpaired(judges.key_rate).row(alone(&past, size, class));
+    cost_of_an_equality(node, size, log)?;
+    let past = Leg { timed: false, ..timed(size, Ask::Only(QueryClass::Crowded), KEY_RATE, WIDE) };
+    let [past] = node.queries(0, [past], log)?;
+    let past = unpaired(judges.key_rate).row(alone(&past, size, QueryClass::Crowded));
     let read = [
         ("equality on the hottest value, its p50", &slow),
         ("equality on the hottest value, its rate", &crowd),
@@ -272,32 +274,22 @@ fn plants(
     Ok(read.into_iter().filter_map(|(what, row)| expect(what, row, red, "RED", log)).collect())
 }
 
-/// The median leg of equalities offered at the `$key` rate, far past what the
-/// cells answer: a cell's cost of one. A smoke's thousand documents answer an
-/// equality from the caches, near the `$key` bar itself, so its leg asks for a
-/// page instead.
-fn past_capacity(
-    node: &mut Node,
-    size: &Size,
-    log: &mut Log,
-) -> Result<(QueryClass, QueryRead), String> {
-    let smoke = size.noise_percent.is_some();
-    let class = if smoke { QueryClass::Crowded } else { QueryClass::Equality };
-    let leg = Leg { timed: false, ..timed(size, Ask::Only(class), KEY_RATE, WIDE) };
-    let mut read = Vec::new();
+/// Equalities offered at the `$key` rate, more than the cells answer: the median
+/// leg's rate is a cell's cost of one, `C_point` (ADR-0140 A1). It is no plant of
+/// the `$key` row: it reads near that row's bar.
+fn cost_of_an_equality(node: &mut Node, size: &Size, log: &mut Log) -> Result<(), String> {
+    let leg = Leg { timed: false, ..timed(size, Ask::Only(QueryClass::Equality), KEY_RATE, WIDE) };
+    let mut rates = Vec::new();
     for at in 0..size.pure_replicates {
-        let [past] = node.queries(at, [leg], log)?;
-        read.push(past);
+        let [read] = node.queries(at, [leg], log)?;
+        rates.push(read.per_s(QueryClass::Equality));
     }
-    read.sort_by(|a, b| a.per_s(class).total_cmp(&b.per_s(class)));
-    let past = read.swap_remove(read.len() / 2);
-    let per_s = past.per_s(class);
+    let per_s = median(&mut rates);
     log.note(format!(
-        "gated by nothing, {} past capacity: {per_s:.0}/s, {:.0} us of a cell each",
-        class.name(),
+        "gated by nothing, equality past capacity: {per_s:.0}/s, {:.0} us of a cell each",
         node.cells.get() as f64 / per_s * 1e6
     ));
-    Ok((class, past))
+    Ok(())
 }
 
 fn crowded(

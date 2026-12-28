@@ -432,10 +432,12 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             ),
         );
     }
+    let idle_s = reference_idle_s(flags)?;
     m.note(format!(
         "row shape: {FILL_KEYS} keys × 1 KiB per namespace, tiered MEM-BUDGET {MEM_BUDGET}/cell \
          (demoter active), 100% SET closed-loop (pipeline 1), conns {CONNS_LOW} vs {CONNS_HIGH}, \
-         {duration}s legs, median of {replicates} replicates, fresh server + data-dir per replicate"
+         {duration}s legs, {idle_s}s idle before each, median of {replicates} replicates, fresh \
+         server + data-dir per replicate"
     ));
     m.note(
         "data-root must not be tmpfs — the row's fsyncs must hit a real device or the \
@@ -516,6 +518,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             ("s29flat", CONNS_LOW),
             ("s29flat", CONNS_HIGH),
         ] {
+            s35_idle(idle_s, &format!("s29 rep{rep} {ns} c{conns}"));
             let sample = write_leg(port, ns, conns, duration, cells, &mut raw, rep)?;
             match (ns, conns) {
                 ("s29tiered", CONNS_LOW) => {
@@ -766,6 +769,13 @@ fn s27_write_repeat_row(
 /// tail goes bimodal — 7 of 18 preview runs at 20 s, 0 of 9 at 40 s).
 /// `--leg-idle-s` overrides; 0 for harness smoke.
 const S35_LEG_IDLE_S: u64 = 40;
+
+/// The idle before a drive leg of S29's row and of M2's: on the reference box
+/// `--leg-idle-s`, [`S35_LEG_IDLE_S`] where it is not given; elsewhere none.
+pub(crate) fn reference_idle_s(flags: &Flags) -> Result<u64, String> {
+    let default = if flags.bool("reference-box") { S35_LEG_IDLE_S } else { 0 };
+    flags.u64_or("leg-idle-s", default)
+}
 
 /// The S35 AC shape: the closed loop S33's bound-2 arm lost.
 const S35_CONNS_AC: usize = 32;
@@ -1485,9 +1495,9 @@ fn s36_write_leg(
 
 /// Drive-state idle before a durable leg (disclosed on stdout so a
 /// reader of the terminal log can see the campaign rule being applied).
-fn s35_idle(idle_s: u64, leg: &str) {
+pub(crate) fn s35_idle(idle_s: u64, leg: &str) {
     if idle_s > 0 {
-        println!("  s35: {idle_s}s drive-state idle before {leg}");
+        println!("  {idle_s}s drive-state idle before {leg}");
         #[allow(clippy::disallowed_methods)] // bench orchestration idle, not cell code
         std::thread::sleep(Duration::from_secs(idle_s));
     }

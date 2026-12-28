@@ -26,6 +26,7 @@ use crate::gaterun::{
 };
 use crate::gates::Reader;
 use crate::load::{LoadSpec, render, run_checked as run_load};
+use crate::m45rows::{reference_idle_s, s35_idle};
 use crate::node::{NodeFile, RunNodes};
 use crate::resp::{connect, request};
 
@@ -432,6 +433,7 @@ fn always_row(
     data_root: &std::path::Path,
     ratio_floor: f64,
     canary: bool,
+    idle_s: u64,
 ) -> Result<(), String> {
     let label = if canary { "grouping-canary" } else { "always-grouped" };
     println!("\n== row: always grouped writes (S21{}) ==", if canary { ", canary" } else { "" });
@@ -478,6 +480,7 @@ fn always_row(
         setup: use_alw,
         ..Default::default()
     };
+    s35_idle(idle_s, "the always leg");
     let report = run_load(&spec)?;
     m.raw_section(&format!("always grouped writes ({label})"), &render(&report));
 
@@ -604,6 +607,7 @@ fn everysec_row(
             return Err(format!("everysec row DDL failed: {}", String::from_utf8_lossy(&reply)));
         }
     }
+    let idle_s = reference_idle_s(flags)?;
     let use_ns = |ns: &[u8]| -> Vec<Vec<Vec<u8>>> {
         vec![vec![b"INF.NS".to_vec(), b"USE".to_vec(), ns.to_vec()]]
     };
@@ -656,6 +660,7 @@ fn everysec_row(
                     generator_samples.push(("m2 everysec memory arm", spec_for(b"memns"), report));
                 }
             } else {
+                s35_idle(idle_s, &format!("everysec rep {rep}"));
                 let report = run_load(&spec_for(b"esec"))?;
                 println!(
                     "  rep {rep} everysec:  {:.0} ops/s, p999 {} µs",
@@ -765,9 +770,11 @@ fn pressure_rows(
     cells: u16,
     server_extra: &[&str],
     duration: u64,
-    replicates: usize,
     data_root: &std::path::Path,
+    flags: &Flags,
 ) -> Result<(), String> {
+    let replicates = flags.usize_or("pressure-replicates", 3)?;
+    let idle_s = reference_idle_s(flags)?;
     println!("\n== row: checkpoint under full durable load (S12) × {replicates} ==");
     m.note(format!(
         "S12 pressure data root: {} (default is the system temp dir — often tmpfs; point \
@@ -788,6 +795,7 @@ fn pressure_rows(
     for rep in 0..replicates {
         // Alternate leg order (the ABBA discipline against drift).
         for leg in 0..2 {
+            s35_idle(idle_s, &format!("pressure rep {rep}, its leg {leg}"));
             if (leg == 0) == (rep % 2 == 0) {
                 let base = pressure_leg(
                     m,
@@ -921,6 +929,7 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
     let artifacts_root = flags.str_or("artifacts-root", ".artifacts/m2");
     let replicates: usize = flags.usize_or("replicates", 5)?;
     let duration: u64 = flags.u64_or("duration", 10)?;
+    let idle_s = reference_idle_s(flags)?;
     let cells: u16 = flags.u16_or("cells", 4)?;
     let nodes = RunNodes::of(flags)?;
     let infinityd = &nodes.candidate;
@@ -963,6 +972,7 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");
     }
     m.note(format!("data root: {} ({root_fstype})", data_root.display()));
+    m.note(format!("{idle_s}s idle before each leg that writes to the drive (--leg-idle-s)"));
     if crate::gaterun::is_memory_fs(&root_fstype) {
         m.note(format!(
             "data root is {root_fstype} (memory-backed): the durable rows measure the page \
@@ -1005,6 +1015,7 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
             &data_root,
             ratio_floor,
             true,
+            idle_s,
         );
     }
 
@@ -1019,6 +1030,7 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
             &data_root,
             ratio_floor,
             false,
+            idle_s,
         )?;
         return finish_report(
             "m2",
@@ -1143,6 +1155,7 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
             &data_root,
             ratio_floor,
             false,
+            idle_s,
         )?;
         // §6 everysec penalty + the durable attribution rows (S22).
         everysec_row(
@@ -1163,16 +1176,7 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
     if flags.bool("skip-pressure") {
         m.note("S12 pressure rows SKIPPED (--skip-pressure): ckpt gates stay UNMEASURED");
     } else {
-        let pressure_reps = flags.usize_or("pressure-replicates", 3)?;
-        pressure_rows(
-            &mut m,
-            infinityd,
-            cells,
-            &server_extra,
-            duration,
-            pressure_reps,
-            &data_root,
-        )?;
+        pressure_rows(&mut m, infinityd, cells, &server_extra, duration, &data_root, flags)?;
     }
 
     carriers.bind(&mut m);
