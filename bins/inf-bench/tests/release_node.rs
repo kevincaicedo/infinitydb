@@ -1,6 +1,6 @@
 //! Every verb that can bind refuses a node that is not the release's, before it
 //! starts one or writes a report (ADR-0254 D5).
-#![allow(clippy::disallowed_types, reason = "test target: runs the built harness")]
+#![allow(clippy::disallowed_methods, reason = "test target: runs the built harness")]
 
 use std::process::{Command, Output};
 
