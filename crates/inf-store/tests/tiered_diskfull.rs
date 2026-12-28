@@ -1016,6 +1016,17 @@ fn an_extent_written_over_is_asked_as_a_rewrite_by_its_device_bytes() {
     assert_eq!(asked, [true, true, false, false], "the same, shorter, longer, a new key");
     assert!(rig.table.full_for(b"blob", LEN as usize, true, old).is_none(), "ahead of its turn");
     assert!(rig.table.full_for(b"blob", LEN as usize, true, None).is_some(), "a new key's");
+    // Room for one and a half: the first takes its bytes off the turn's count, and the
+    // extent that it displaced is still on the disk.
+    let line = BUDGET - BUDGET / 100;
+    // A turn with room for all first: nobody refused waits beside it.
+    rig.table.refresh_disk_admission(TierFileBytes::standing(0));
+    rig.table.refresh_disk_admission(TierFileBytes::standing(line - extent - extent * 3 / 2));
+    let second = write(&mut rig);
+    let (at, len) = old.expect("the record");
+    let at = rig.table.update_extent(b"blob", hash, &second, at, len, 0).expect("REFUSED: lands");
+    let old = Some((at, rig.table.record(at).encoded_len));
+    assert!(rig.table.ask_extent(b"blob", LEN, old).is_err(), "NOT DEBITED: a second extent");
 }
 
 /// The budget leg bounds blobs too (ADR-0063 D2): `append_extent`

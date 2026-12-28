@@ -1843,6 +1843,53 @@ mod tests {
         assert!(!t.disk_admit.asked(1 << 20), "nobody was refused");
     }
 
+    /// The live bytes may stand between the two lines, as behind a lowered budget: a
+    /// refused rewrite is remembered there by its own line, and a new key is not. An
+    /// extent that a record names is alive with it (ADR-0266 D6).
+    #[test]
+    fn a_refused_rewrite_is_remembered_by_its_own_line() {
+        const BYTES: u64 = 100;
+        for extent in [false, true] {
+            let mut t = table();
+            let hash = t.hash_key(b"a");
+            let at = t.insert(b"a", &[7; 1_000], hash).expect("an empty table");
+            let fits = t.record(at).encoded_len as u64 + BYTES;
+            if extent {
+                t.extents.register(at.to_raw(), 7, 5_000);
+            }
+            t.set_disk_budget(fits * 100 / 98);
+            assert!(t.disk_adds_limit() < fits, "VACUOUS: one line would do");
+            t.refresh_disk_admission(TierFileBytes::standing(fits));
+            for line in [DiskLine::ADDS, DiskLine::REWRITES] {
+                assert!(t.disk_admit_write(BYTES, line).is_err());
+            }
+            let remembered = (t.disk_admit.refused_add, t.disk_admit.refused_rewrite);
+            let bytes = if extent { 0 } else { BYTES };
+            assert_eq!(remembered, (0, bytes), "beside an extent: {extent}");
+        }
+    }
+
+    /// Between two turns a rewrite that is let in takes its bytes off the one count:
+    /// the next finds that much less, and a new key too (ADR-0266 D2).
+    #[test]
+    fn a_rewrite_is_debited_within_its_turn() {
+        let mut t = table();
+        let hash = t.hash_key(b"a");
+        let at = t.insert(b"a", &[7; 1_000], hash).expect("an empty table");
+        let len = t.record(at).encoded_len as u64;
+        t.set_disk_budget(1 << 20);
+        let line = crate::limits::disk_rewrites_line_bytes(1 << 20);
+        t.refresh_disk_admission(TierFileBytes::standing(line - len - len * 3 / 2));
+        let shorter = |t: &mut TieredTable, len: usize| {
+            let (at, old, version) = find(t, b"a");
+            t.update(b"a", &vec![8; len], hash, at, old, version)
+        };
+        assert!(shorter(&mut t, 999).is_ok(), "VACUOUS: no rewrite is let in");
+        assert!(matches!(shorter(&mut t, 998), Err(OpError::DiskFull(_))), "NOT DEBITED");
+        let held = find(&t, b"a").0;
+        assert_eq!(t.record(held).value, [8; 999], "the refused one changes nothing");
+    }
+
     /// Rewrites stop the rewrite room above the adds' line while a refused add waits,
     /// go on to their own without one, and the region is cut for one by the same rule.
     #[test]

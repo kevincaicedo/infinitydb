@@ -80,9 +80,11 @@ impl Cell {
         self.rig.table.refresh_disk_admission(TierFileBytes::standing(self.rig.flush.disk_bytes()));
     }
 
-    /// The rewrite room of the settings in force.
+    /// The rewrite room of the settings in force, which the table says itself.
     fn room(&self) -> u64 {
-        self.rig.table.demotion().mutable_target_bytes().min(self.budget / 8)
+        let room = self.rig.table.demotion().mutable_target_bytes().min(self.budget / 8);
+        assert_eq!(self.rig.table.disk_rewrite_room(), room, "the region, or an eighth");
+        room
     }
 
     /// The bound a drive is planned by: the budget and the larger of the rewrite
