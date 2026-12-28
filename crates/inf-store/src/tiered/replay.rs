@@ -1724,6 +1724,28 @@ mod tests {
         assert_eq!(replay.phase(), ReplayPhase::Spilling);
     }
 
+    /// A boot's seal leaves the records that died below it out of the region's count,
+    /// as a seal of the served table does: a new key let in on them would take room
+    /// that is not there (ADR-0266 D2).
+    #[test]
+    fn a_boots_seal_takes_the_dead_below_it_out_of_the_region() {
+        let fs = MemFs::new();
+        let mut table = table();
+        let mut replay = machine(&fs, &table);
+        // Each key twice, one behind the other: every other record is dead.
+        for i in 0..160u32 {
+            let key = format!("k:{i:04}").into_bytes();
+            for fill in [1, 2] {
+                upsert(&mut table, &mut replay, &key, &[fill; 900]);
+            }
+        }
+        let ro = table.space.ro_boundary().to_raw();
+        assert!(replay.counters().demote_steps > 0 && ro > 0, "VACUOUS: nothing is sealed");
+        let dead = table.live.pending_dead_in(ro, u64::MAX);
+        assert!(dead > 0, "VACUOUS: nothing is dead in the region");
+        assert_eq!(table.disk_region_dead(), dead, "COUNTED: what the seal has passed");
+    }
+
     /// R10: a machine that demoted is handed over only with every RAM
     /// record settled — `Spilling` has no arm, `Settling` only at the
     /// tail; a settle step before the end of replay is declared is a
