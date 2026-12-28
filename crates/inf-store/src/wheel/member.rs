@@ -176,9 +176,16 @@ impl Membership {
 }
 
 impl Shard {
-    /// The slot holding `hash`'s entry. A probe ends at an `EMPTY`; the
-    /// 7/8 load bound guarantees one within `slots.len()` steps.
+    /// The slot holding `hash`'s entry.
     fn position(&self, hash: u64, pool: &[Node]) -> Option<usize> {
+        self.probe(hash, |e| e >> 24 == fingerprint(hash) && pool[node_of(e) as usize].hash == hash)
+    }
+
+    /// The first slot of `hash`'s probe sequence whose entry `is` accepts.
+    /// A probe ends at an `EMPTY`; the 7/8 load bound guarantees one within
+    /// `slots.len()` steps.
+    #[inline]
+    fn probe(&self, hash: u64, is: impl Fn(u32) -> bool) -> Option<usize> {
         if self.slots.is_empty() {
             return None;
         }
@@ -189,7 +196,7 @@ impl Shard {
             if e == EMPTY {
                 return None;
             }
-            if e >> 24 == fingerprint(hash) && pool[node_of(e) as usize].hash == hash {
+            if is(e) {
                 return Some(at);
             }
             at = (at + 1) & mask;
