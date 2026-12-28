@@ -5,6 +5,8 @@
 use super::*;
 
 const CELLS: u16 = 2;
+/// Steps of the peer's clock, a second each, past any wait of a thread's start.
+const STEPS_AHEAD_MAX: u32 = 600;
 
 /// `INFO`'s age and its maximum, as this connection's cell answers.
 fn ages(c: &mut TcpStream) -> (u64, u64) {
@@ -26,6 +28,27 @@ fn step(node: &Node, cell: u16, ms: u64) {
 fn set(c: &mut TcpStream, key: &[u8]) {
     c.write_all(&cmd(&[b"SET", key, b"v"])).expect("write");
     read_exactly(c, b"+OK\r\n");
+}
+
+/// Holds both clocks, each at the last reading its cell had: a step moves an age
+/// by itself and by nothing the host did.
+fn hold_clocks(node: &Node, own: &mut TcpStream, peer: &mut TcpStream) {
+    node.clock_gates.iter().for_each(|gate| gate.hold());
+    // An answer ends the turn that may have read its clock before the hold.
+    ages(own);
+    ages(peer);
+    node.clock_gates.iter().for_each(|gate| gate.settle());
+}
+
+/// Steps the peer's clock on until it reads an age. The two clocks were started
+/// and held at different moments, so how far apart they stand is the host's: no
+/// fixed step is sure to pass it.
+fn step_ahead(node: &Node, peer: &mut TcpStream) -> u64 {
+    let read = (0..STEPS_AHEAD_MAX).find_map(|_| {
+        step(node, 1, 1_050);
+        Some(ages(peer).0).filter(|age| *age > 0)
+    });
+    read.expect("the peer shows no age for the write another cell owes")
 }
 
 /// Steps cell 0 over its tick, until the tick's flush has covered everything:
@@ -55,16 +78,15 @@ fn an_uncovered_everysec_write_ages_on_every_cell_until_a_flush_covers_it() {
     let mut own = conn_on_cell_use(&node, 0, b"es");
     let mut peer = conn_on_cell(&node, 1);
     let key = key_for_cell(CELLS, 0);
-    node.clock_gates.iter().for_each(|gate| gate.hold());
+    hold_clocks(&node, &mut own, &mut peer);
     // A second holds one tick, wherever the clock was held.
     set(&mut own, &key);
     step_over_the_tick(&node, &mut own, 1_000);
     let aligned = ages(&mut own);
-    // The peer's clock goes ahead of the owner's, so it reads their distance.
-    step(&node, 1, 1_050);
 
     set(&mut own, &key);
-    let (apart, _) = ages(&mut peer);
+    // The peer's clock goes ahead of the owner's, so it reads their distance.
+    let apart = step_ahead(&node, &mut peer);
     // Cell 0 stands still and cell 1 goes on: the mark is an instant.
     step(&node, 1, 400);
     let (peer_age, _) = ages(&mut peer);
@@ -80,7 +102,6 @@ fn an_uncovered_everysec_write_ages_on_every_cell_until_a_flush_covers_it() {
     node.stop_synced();
     std::fs::remove_dir_all(&dir).ok();
     assert_eq!(aligned, (0, 1_000), "the first write, covered by the tick of its second");
-    assert!(apart > 0, "the peer's clock stands ahead of the owner's");
     assert_eq!(peer_age, apart + 400, "the peer's reading grew by its own step");
     assert_eq!(owner, [0, 400, 999], "the owner's grew by its steps, up to the tick");
     assert_eq!(covered, [(0, 1_500); 2], "covered on both cells, with the age it had");
