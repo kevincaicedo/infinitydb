@@ -205,6 +205,50 @@ fn a_cold_key_refused_on_the_shadow_path_is_counted_once() {
     assert_eq!(refusals(&rig).0, before + 1, "the refusal is counted once, beside {n} let in");
 }
 
+/// Two clients write more cold keys over at once than the rewrites' room holds. A
+/// shadow write takes its place at once, and the others wait for their reads side by
+/// side: each asks for its bytes as it is placed, so those that come too late are
+/// refused, and every key holds the value it was answered for (ADR-0266 D1).
+#[test]
+fn cold_rewrites_that_wait_side_by_side_take_the_room_once() {
+    const EACH: usize = 400;
+    for shadow in [b"yes".as_slice(), b"no"] {
+        let (mut rig, user) = room(None, &[b"DISK-BUDGET", b"8mb"]);
+        let (last, _) = fill(&mut rig, user);
+        assert!(last > 4 * EACH, "VACUOUS: {last} keys, and the region's among them");
+        assert_eq!(rig.call(user, &[b"CONFIG", b"SET", b"tiered-shadow-overwrite", shadow]), OK);
+        let other = rig.connect(OWNER);
+        assert_eq!(rig.call(other, &[b"INF.NS", b"USE", b"room"]), OK);
+        let clients = [user, other];
+        for n in 0..EACH {
+            for (at, client) in clients.into_iter().enumerate() {
+                rig.send(client, &[b"SET", &key(2 * n + at), &NEWER]);
+            }
+        }
+        rig.drain();
+        let answers = clients.map(|client| rig.replies(client));
+        let taken = answers.iter().flatten().filter(|said| *said == OK).count();
+        assert!(0 < taken && taken < 2 * EACH, "VACUOUS: {taken} let in");
+        // The disk's own bound: the budget, with the room or a file copied past it.
+        let top = table(&rig, |t| {
+            let longest = t.live_set().files().iter().map(|file| file.data_len).max();
+            t.disk_budget() + t.disk_rewrite_room().max(longest.unwrap_or(0))
+        });
+        let gross = table(&rig, |t| {
+            t.disk_admission_used() + t.space().tail().to_raw() - t.live_set().filed_end()
+        });
+        assert!(gross <= top, "PAST THE TOP: {gross} of {top} beside {taken} let in");
+        for (at, answers) in answers.iter().enumerate() {
+            assert_eq!(answers.len(), EACH);
+            for (n, said) in answers.iter().enumerate() {
+                assert!(said == OK || said.starts_with(b"-DISKFULL"), "{said:?}");
+                let held = bulk(if said == OK { &NEWER } else { &VALUE });
+                assert_eq!(rig.call(user, &[b"GET", &key(2 * n + at)]), held, "key {n} of {at}");
+            }
+        }
+    }
+}
+
 /// A value that takes an extent is refused where no byte fits before it waits
 /// for its extent's turn: at a window that is full of other writes' extents,
 /// whose barriers the device withholds, it has its answer at once.
