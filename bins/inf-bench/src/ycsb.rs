@@ -1313,6 +1313,16 @@ pub(crate) const FLAGS: (&[&str], &[&str]) = (
     ],
 );
 
+/// The worst cell's cold-read p99, or none where no cell read a cold record: the gate is an upper
+/// bound, which a zero would pass with nothing read.
+fn cold_read_p99_ms(scrape: &[std::collections::BTreeMap<String, String>]) -> Option<f64> {
+    let worst = scrape
+        .iter()
+        .filter_map(|cell| cell.get("tiering_cold_p99_us")?.parse::<u64>().ok())
+        .max()?;
+    (worst > 0).then_some(worst as f64 / 1000.0)
+}
+
 /// The commands a `ycsb` run covers, whose rows it owes (ADR-0132 A1). A fill
 /// reads nothing, a run told that no tier is there has no tiered row, and the
 /// leg whose dataset fits its memory is the reference of another run's.
@@ -1630,14 +1640,10 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
         m.row_write_amp(&format!("{} · blob: {}", disposition.render(), blob.render()));
         // Cold-read gate source (tiered rows only, worst loaded row).
         if tiered_live {
-            let cold_p99_us = scrape
-                .iter()
-                .filter_map(|cells| cells.get("tiering_cold_p99_us"))
-                .filter_map(|v| v.parse::<u64>().ok())
-                .max()
-                .unwrap_or(0);
-            let worst = m.values.get("ycsb:cold_read_p99_ms").copied().unwrap_or(0.0);
-            m.set("ycsb:cold_read_p99_ms", worst.max(cold_p99_us as f64 / 1000.0));
+            if let Some(p99) = cold_read_p99_ms(&scrape) {
+                let worst = m.values.get("ycsb:cold_read_p99_ms").copied().unwrap_or(0.0);
+                m.set("ycsb:cold_read_p99_ms", worst.max(p99));
+            }
         }
         // §19 saturation disposition: once per run at the shared config
         // (the mixed-audit probe shape), on the first zipfian row.
@@ -2026,6 +2032,16 @@ mod tests {
         let (note, _) = compare_hot_set(&mut m, &mem_hits, &reference, Some(this), &this, "ref");
         assert!(note.contains("1 row(s) compared"), "{note}");
         assert!(m.values.contains_key("ycsb:hot_set_p50_delta_pct"));
+    }
+
+    #[test]
+    fn a_row_with_no_cold_read_has_no_cold_figure() {
+        let cell = |p99: &str| {
+            std::collections::BTreeMap::from([("tiering_cold_p99_us".to_string(), p99.to_string())])
+        };
+        assert_eq!(cold_read_p99_ms(&[cell("0"), cell("0")]), None, "zero would pass the gate");
+        assert_eq!(cold_read_p99_ms(&[cell("0"), cell("1700"), cell("900")]), Some(1.7));
+        assert_eq!(cold_read_p99_ms(&[]), None);
     }
 
     #[test]
