@@ -803,7 +803,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         #[cfg(not(feature = "doc"))]
         let arg_reserve = arg_bytes;
         let mut est = 64usize.saturating_add(arg_reserve);
-        let store = ks.ns_store(ns);
+        let image = |key: &[u8]| {
+            ks.ns_store(ns).and_then(|store| store.log_image_bytes(key, now)).unwrap_or(0)
+        };
         // Per-key reserve mirrors `stage_durable_effects` by effect class
         // (M4.5-S27, ADR-0083 D2). `stage()` treats a post-admission refusal
         // as an invariant violation, so the estimate must bound the staged
@@ -813,7 +815,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         // provably excludes the current image must not charge it: with the old
         // blanket `+image`, a DEL of a near-capacity value could never be
         // admitted (a park livelock), and a replace-SET was double-billed.
-        for key in extract_keys_slices(meta, argv) {
+        for key in extract_keys_iter(meta, argv) {
             let per_key = match meta.id {
                 // Delete effect only: `Delete { ns, key }` (+96 framing).
                 CommandId::Del | CommandId::Unlink | CommandId::Getdel => key.len() + 96,
@@ -837,17 +839,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
                         .and_then(|a| std::str::from_utf8(a).ok())
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0);
-                    let image = store.and_then(|s| s.log_image_bytes(key, now)).unwrap_or(0);
-                    key.len() + 96 + image.max(offset)
+                    key.len() + 96 + image(key).max(offset)
                 }
                 // Read-modify default (APPEND, INCR-family, COPY, expiry
                 // rewrites, doc writes): charges the current image and the
                 // arguments, which the stored text of an `INCRBYFLOAT` result
                 // can exceed (`1e308` stores 309 bytes).
-                _ => {
-                    let image = store.and_then(|s| s.log_image_bytes(key, now)).unwrap_or(0);
-                    key.len() + 96 + image
-                }
+                _ => key.len() + 96 + image(key),
             };
             est = est.saturating_add(per_key);
         }
@@ -898,8 +896,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
 
         #[cfg(feature = "doc")]
         if crate::json::is_json_write(meta.id) {
-            let keys = extract_keys_slices(meta, argv);
-            let key = *keys.first()?;
+            let key = extract_keys_iter(meta, argv).next()?;
             let scratch = self.node.doc_log.borrow();
             match &scratch.intent {
                 crate::json::DocLogIntent::None => {}
@@ -979,8 +976,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             return last;
         }
 
-        let keys = extract_keys_slices(meta, argv);
-        for key in &keys {
+        for key in extract_keys_iter(meta, argv) {
             match store.log_full_image(key, now) {
                 #[cfg(feature = "doc")]
                 Some(LogFullImage::JsonDoc(JsonLogDecision::Full {
