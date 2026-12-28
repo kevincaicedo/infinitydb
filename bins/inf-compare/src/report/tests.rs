@@ -101,6 +101,16 @@ fn cell(workload: &'static str, surface: Surface, ops_per_sec: f64) -> Cell {
     }
 }
 
+/// The head names the node's file (ADR-0254 D5), and no node when none ran.
+#[test]
+fn the_head_names_the_node() {
+    let of = |node: Option<&str>| {
+        render(&Env { node: node.map(str::to_owned), ..env() }, &params(), &[], &[], &[])
+    };
+    assert!(of(Some("the file")).contains("| InfinityDB node | the file |"));
+    assert!(!of(None).contains("InfinityDB node"));
+}
+
 /// A `ql` lane is headed as absolute context, and no table of a comparison
 /// holds it: every line that names it stands under that head.
 #[test]

@@ -136,13 +136,20 @@ fn other_pins_than_the_recipes_are_refused() {
     }
 }
 
-/// Forty letters are no commit, and sixty-four no digest.
+/// A commit is forty hex digits and a digest sixty-four: no letter, none short.
 #[test]
 fn a_name_that_is_not_in_hexadecimal_is_refused() {
     let release = Release::new("letters");
-    release.plant(COMMIT, &"g".repeat(40));
-    assert!(release.refusal().contains("wants `# commit <40 hex digits>`"));
-    assert_eq!(sha256_digest(&"g".repeat(64)), None);
+    for name in ["g".repeat(40), COMMIT[..9].to_owned(), "4".repeat(41)] {
+        release.plant(COMMIT, &name);
+        let why = release.refusal();
+        assert!(why.contains(&format!("`# commit {name}`: wants `# commit <40 hex digits>`")));
+        release.seal();
+    }
+    assert_eq!(sha256_digest(&"4".repeat(64)), Some("4".repeat(64)));
+    for printed in ["g".repeat(64), "4".repeat(63), "4".repeat(65)] {
+        assert_eq!(sha256_digest(&printed), None, "{printed}");
+    }
 }
 
 /// The recipe's three: a pin that moves its line's form would leave the list
@@ -182,6 +189,12 @@ fn the_loader_is_read_from_a_whole_file_alone() {
         let mut wild = whole.clone();
         wild[at..at + width].fill(0xff);
         let _ = interpreter(&wild);
+    }
+    // Not ELF, 32 bits, big-endian; and a file whose second entry is a load too.
+    for (at, byte) in [(0, 0), (4, 1), (5, 2), (120, 1)] {
+        let mut other = whole.clone();
+        other[at] = byte;
+        assert_eq!(interpreter(&other), None, "byte {at}");
     }
 }
 
