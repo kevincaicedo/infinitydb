@@ -7,6 +7,7 @@
 //! catalog. Each verdict reads the node's own words, its descriptor table or
 //! its exit; the limit is the shell's, set before it runs the node.
 #![cfg(target_os = "linux")]
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)] // harness process, not cell code
 
 // nextest-stall-default: no value is written, so no write waits for a tail.
 
