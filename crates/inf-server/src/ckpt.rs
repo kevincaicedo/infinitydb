@@ -1261,8 +1261,7 @@ impl<F: SegmentFs> ManifestCell<F> {
         ks: &mut Keyspace,
         tier: Option<&mut crate::tier_cell::TierCell<F>>,
     ) -> u32 {
-        // Canary: a unit is staged over directories a cut may take.
-        let dirs_named = dirs_named || cfg!(inf_canary_unit_before_attach_syncs);
+        let durable = durable.filter(|_| dirs_named);
         match std::mem::replace(&mut self.phase, SwapPhase::Idle) {
             SwapPhase::Idle => 0,
             SwapPhase::IckDirOwed { image, slices: 0 } => self.sync_ick_dir(cx, image),
@@ -1310,20 +1309,18 @@ impl<F: SegmentFs> ManifestCell<F> {
                 self.phase = SwapPhase::Named { image, since, slices };
                 0
             }
-            SwapPhase::Named { image, since, slices } => {
-                match image.cover(durable.filter(|_| dirs_named)) {
-                    Ok(image) => {
-                        self.stats.gate_waited(since, cx.now);
-                        self.stage(cx, image, ks, tier)
-                    }
-                    Err(image) => {
-                        self.stats.gate_waits += u64::from(since.is_none());
-                        let since = since.or(Some(cx.now));
-                        self.phase = SwapPhase::Named { image, since, slices };
-                        0
-                    }
+            SwapPhase::Named { image, since, slices } => match image.cover(durable) {
+                Ok(image) => {
+                    self.stats.gate_waited(since, cx.now);
+                    self.stage(cx, image, ks, tier)
                 }
-            }
+                Err(image) => {
+                    self.stats.gate_waits += u64::from(since.is_none());
+                    let since = since.or(Some(cx.now));
+                    self.phase = SwapPhase::Named { image, since, slices };
+                    0
+                }
+            },
             // A namespace may be attached in the back-off.
             SwapPhase::Backoff { image, slices: 0 } if dirs_named => {
                 self.stage(cx, image, ks, tier)

@@ -323,7 +323,8 @@ impl<File: SegmentFile> Extents<File> {
     /// here, with every tier file in it: a checkpoint's unit lists those files
     /// and is not staged until the syncs ended.
     pub(crate) fn names_owed(&self) -> bool {
-        self.unnamed != 0
+        // Canary: a unit is staged over directories a cut may take.
+        self.unnamed != 0 && !cfg!(inf_canary_unit_before_attach_syncs)
     }
 
     /// Units not free, and directories with a sync owed or in the driver.
