@@ -7,7 +7,7 @@
 use std::path::Path;
 
 /// File, its `Command::new` calls, and what they start.
-const STARTS: [(&str, usize, &str); 13] = [
+const STARTS: [(&str, usize, &str); 14] = [
     ("inf-bench/src/blobset.rs", 1, "test: a shell"),
     ("inf-bench/src/envcheck.rs", 1, "the host's git and pmset"),
     (
@@ -26,6 +26,7 @@ const STARTS: [(&str, usize, &str); 13] = [
     ("inf-compare/src/engine.rs", 9, "NODE and the comparators, by spawn; docker; versions"),
     ("inf-compare/src/env.rs", 3, "inf-bench env-check, versions, the host's tools"),
     ("inf-compare/src/main.rs", 1, "docker info"),
+    ("inf-compare/src/node.rs", 1, "inf-bench env-check --node: the judge of its NODE"),
 ];
 
 fn sources(dir: &Path, found: &mut Vec<std::path::PathBuf>) {

@@ -180,3 +180,11 @@ fn others_beside_the_node_after_the_rows_fail_a_strict_run() {
     assert!(body.contains("foreign load after the rows: others took 0.21 of 24 CPUs"), "{body}");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// Under the tier, the head says what the numbers were read on (ADR-0254 D5).
+#[test]
+fn the_head_names_the_node() {
+    let (_, body) = report_for("m9", &[], &Measurements::new(), false);
+    let head = "tier: dev (non-binding)\nnode: native build, not the release's (a test)\n\n";
+    assert!(body.contains(head), "{body}");
+}

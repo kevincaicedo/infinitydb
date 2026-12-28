@@ -11,6 +11,7 @@ fn env() -> Env {
         memtier_version: "test".into(),
         redisbench_version: "test".into(),
         envcheck: None,
+        node: None,
         tier: "DEV-TIER".into(),
         binding: false,
         reasons: vec![],
