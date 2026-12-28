@@ -126,7 +126,7 @@ comparator = ">="
 unit = "GB/s/cell"
 tier = "linux-reference-box"
 source = "external:recovery_gbps_per_cell"
-reader = "gate-run m4.5 --only-s39d"
+reader = "replay.py"
 measured_by = "S13 artifact: per-cell replay throughput counters on the reference NVMe"
 
 [[gate]]
@@ -137,7 +137,7 @@ comparator = "<"
 unit = "s"
 tier = "linux-reference-box"
 source = "external:recovery_10gb_boot_s"
-reader = "gate-run m4.5 --only-s39d"
+reader = "s17.py boot"
 measured_by = "S15 artifact: timed cold boot, 8-cell 10 GB dataset"
 
 [[gate]]

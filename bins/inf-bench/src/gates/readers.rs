@@ -58,6 +58,8 @@ readers! {
     FuzzNightly = "infinity-fuzz-nightly.yml",
     ShippedSpeed = "shipped_speed.sh",
     Sweep = "sweep.py",
+    Replay = "replay.py",
+    ColdBoot = "s17.py boot",
     SoakUnified = "soak-unified.sh",
     M3Wire = "bench-m3-wire.sh",
     M3Rss = "bench-m3-rss.sh",

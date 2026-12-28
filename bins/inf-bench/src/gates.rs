@@ -34,12 +34,12 @@ impl Gate {
     }
 }
 
-/// A `[[gate]]` table as it is read: a row without its reader is no [`Gate`] yet.
+/// A `[[gate]]` table as it is read: a row short of a field is no [`Gate`] yet.
 #[derive(Default)]
 struct Row {
     id: String,
     name: String,
-    threshold: f64,
+    threshold: Option<f64>,
     comparator: String,
     unit: String,
     tier: String,
@@ -49,17 +49,29 @@ struct Row {
 }
 
 impl Row {
+    /// The row as a gate. One without a limit, or with one that every value or none meets, would
+    /// be judged all the same; one without a source is measured by nobody.
     fn finish(self, path: &str) -> Result<Gate, String> {
+        let refused = |what: &str| format!("{path}: gate {:?} {what}", self.id);
         let Some(reader) = self.reader else {
-            return Err(format!(
-                "{path}: gate {:?} names no reader, so no command owes it (ADR-0132 A1)",
-                self.id
-            ));
+            return Err(refused("names no reader, so no command owes it (ADR-0132 A1)"));
         };
+        let Some(threshold) = self.threshold.filter(|limit| limit.is_finite()) else {
+            return Err(refused("has no finite threshold"));
+        };
+        if !matches!(self.comparator.as_str(), ">=" | "<=" | ">" | "<") {
+            return Err(refused(&format!("has the comparator {:?}", self.comparator)));
+        }
+        if !matches!(self.tier.as_str(), "any" | "linux-reference-box") {
+            return Err(refused(&format!("has the tier {:?}", self.tier)));
+        }
+        if self.id.is_empty() || self.source.is_empty() {
+            return Err(refused("needs an id and a source"));
+        }
         Ok(Gate {
             id: self.id,
             name: self.name,
-            threshold: self.threshold,
+            threshold,
             comparator: self.comparator,
             unit: self.unit,
             tier: self.tier,
@@ -70,10 +82,21 @@ impl Row {
     }
 }
 
+/// Ends the row that was being read.
+fn close(row: Option<Row>, gates: &mut Vec<Gate>, path: &str) -> Result<(), String> {
+    let Some(gate) = row.map(|row| row.finish(path)).transpose()? else { return Ok(()) };
+    if gates.iter().any(|known| known.id == gate.id) {
+        return Err(format!("{path}: two gates are named {:?}", gate.id));
+    }
+    gates.push(gate);
+    Ok(())
+}
+
 /// Parses the gates file.
 ///
 /// # Errors
-/// Malformed lines, a row whose reader is missing or unknown, or a missing file.
+/// Malformed lines, a row short of a field that its judge needs, two rows of one id, a reader that
+/// is unknown, or a missing file.
 pub fn load(path: &str) -> Result<Vec<Gate>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let mut gates: Vec<Gate> = Vec::new();
@@ -84,10 +107,7 @@ pub fn load(path: &str) -> Result<Vec<Gate>, String> {
             continue;
         }
         if line == "[[gate]]" {
-            if let Some(row) = current.take() {
-                gates.push(row.finish(path)?);
-            }
-            current = Some(Row::default());
+            close(current.replace(Row::default()), &mut gates, path)?;
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
@@ -102,8 +122,9 @@ pub fn load(path: &str) -> Result<Vec<Gate>, String> {
             "id" => gate.id = value.into(),
             "name" => gate.name = value.into(),
             "threshold" => {
-                gate.threshold =
-                    value.parse().map_err(|e| format!("{path}:{}: threshold: {e}", lineno + 1))?;
+                gate.threshold = Some(
+                    value.parse().map_err(|e| format!("{path}:{}: threshold: {e}", lineno + 1))?,
+                );
             }
             "comparator" => gate.comparator = value.into(),
             "unit" => gate.unit = value.into(),
@@ -120,9 +141,7 @@ pub fn load(path: &str) -> Result<Vec<Gate>, String> {
             }
         }
     }
-    if let Some(row) = current.take() {
-        gates.push(row.finish(path)?);
-    }
+    close(current, &mut gates, path)?;
     if gates.is_empty() {
         return Err(format!("{path}: no [[gate]] entries"));
     }

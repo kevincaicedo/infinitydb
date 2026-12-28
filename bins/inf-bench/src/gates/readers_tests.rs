@@ -45,8 +45,25 @@ fn every_row_is_owed_by_the_command_it_names() {
             let command = gate.reader.command();
             if let Some(owed) = declared(command) {
                 assert!(owed.contains(&gate.reader), "{milestone} {}: {command} owes it", gate.id);
+                assert_eq!(
+                    read_by(command),
+                    milestone,
+                    "{}: {command} opens another file",
+                    gate.id
+                );
             }
         }
+    }
+}
+
+/// The one file of gates that a verb of this harness opens: a row of another file that names it is
+/// charged to a run that never sees it.
+fn read_by(command: &str) -> &str {
+    let mut words = command.split(' ');
+    match (words.next(), words.next()) {
+        (Some("ycsb"), _) => "m4",
+        (Some("gate-run"), Some(milestone)) => milestone,
+        _ => panic!("{command} is no verb of this harness"),
     }
 }
 
@@ -99,10 +116,24 @@ fn a_run_owes_what_it_covers() {
     assert_eq!(of("ycsb --dataset-multiple 2"), [Reader::Ycsb]);
 }
 
-fn parsed(name: &str, reader: &str) -> Result<Vec<Gate>, String> {
+/// A whole row but for its reader, with some of its lines in the place of others.
+fn row(id: &str, reader: &str, instead: &[(&str, &str)]) -> String {
+    let mut row = format!(
+        "[[gate]]\nid = \"{id}\"\nsource = \"probe:value\"\nthreshold = 1\ncomparator = \"<=\"\n\
+         tier = \"any\"\n{reader}\n"
+    );
+    for (line, other) in instead {
+        assert!(row.contains(line), "{line} is a line of the row");
+        row = row.replace(line, other);
+    }
+    row
+}
+
+const READ: &str = "reader = \"gate-run m4\"";
+
+fn parsed(name: &str, text: &str) -> Result<Vec<Gate>, String> {
     let path = std::env::temp_dir().join(format!("inf-bench-reader-{}-{name}", std::process::id()));
-    let row = format!("[[gate]]\nid = \"probe\"\nsource = \"probe:value\"\n{reader}\n");
-    std::fs::write(&path, row).unwrap();
+    std::fs::write(&path, text).unwrap();
     let read = load(path.to_str().unwrap());
     std::fs::remove_file(&path).unwrap();
     read
@@ -110,17 +141,38 @@ fn parsed(name: &str, reader: &str) -> Result<Vec<Gate>, String> {
 
 #[test]
 fn a_row_nobody_reads_stops_the_file() {
-    let refused = parsed("none", "").expect_err("no reader");
+    let refused = parsed("none", &row("probe", "", &[])).expect_err("no reader");
     assert!(refused.contains("gate \"probe\" names no reader"), "{refused}");
     // The last row of a file and one before it are closed at two places.
-    let refused = parsed("first", "[[gate]]\nid = \"next\"\nreader = \"gate-run m4\"")
+    let refused = parsed("first", &(row("probe", "", &[]) + &row("next", READ, &[])))
         .expect_err("the first has none");
     assert!(refused.contains("\"probe\""), "{refused}");
 }
 
 #[test]
 fn a_readers_name_misspelt_stops_the_file() {
-    let refused = parsed("misspelt", "reader = \"gate-run m44\"").expect_err("no such reader");
-    assert!(refused.contains(":4: no reader is named \"gate-run m44\""), "{refused}");
-    assert_eq!(parsed("right", "reader = \"gate-run m4\"").unwrap()[0].reader, Reader::M4);
+    let refused = parsed("misspelt", &row("probe", "reader = \"gate-run m44\"", &[]))
+        .expect_err("no such reader");
+    assert!(refused.contains(":7: no reader is named \"gate-run m44\""), "{refused}");
+    assert_eq!(parsed("right", &row("probe", READ, &[])).unwrap()[0].reader, Reader::M4);
+}
+
+/// What would judge a value by nothing, or find no value: each stops the file.
+#[test]
+fn a_row_that_judges_nothing_stops_the_file() {
+    for (name, line, other, why) in [
+        ("limitless", "threshold = 1\n", "", "no finite threshold"),
+        ("nan", "threshold = 1\n", "threshold = nan\n", "no finite threshold"),
+        ("infinite", "threshold = 1\n", "threshold = inf\n", "no finite threshold"),
+        ("uncompared", "comparator = \"<=\"\n", "", "the comparator \"\""),
+        ("tier", "\"any\"", "\"linux-refrence-box\"", "the tier \"linux-refrence-box\""),
+        ("sourceless", "source = \"probe:value\"\n", "", "needs an id and a source"),
+    ] {
+        let read = parsed(name, &row("probe", READ, &[(line, other)]));
+        let refused = read.expect_err(name);
+        assert!(refused.contains(why), "{name}: {refused}");
+    }
+    let twice = row("probe", READ, &[]) + &row("probe", READ, &[]);
+    let refused = parsed("twice", &twice).expect_err("one id, two rows");
+    assert!(refused.contains("two gates are named \"probe\""), "{refused}");
 }
