@@ -662,6 +662,13 @@ pub(crate) struct TierRetireStats {
 /// outstanding.
 pub(crate) struct LifetimeHold(#[allow(dead_code, reason = "held for its drop")] Rc<()>);
 
+impl LifetimeHold {
+    /// A hold of the owner whose token is `owner`.
+    pub(crate) fn of(owner: &Rc<()>) -> LifetimeHold {
+        LifetimeHold(Rc::clone(owner))
+    }
+}
+
 /// Why a cell refused to install a tiered namespace's owner (ADR-0148 D2).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum InstallRefused {
@@ -955,7 +962,7 @@ impl<F: SegmentFs> TierCell<F> {
     ) -> std::io::Result<(inf_log::blob::ExtentReader<F::File>, LifetimeHold)> {
         let t = self.ns(ns).ok_or_else(|| std::io::Error::other("namespace dropped"))?;
         let reader = inf_log::blob::open_extent(&self.fs, &t.dir, ExtentId(extent_id), t.io_mode)?;
-        Ok((reader, LifetimeHold(Rc::clone(&t.holds))))
+        Ok((reader, LifetimeHold::of(&t.holds)))
     }
 
     /// The owning cell index (extent headers carry it).

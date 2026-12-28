@@ -1841,6 +1841,10 @@ ordered_rows=(
   # `fsync(2)` promises a directory's entry for a full sync alone (ADR-0261 D1). Planted, a
   # directory's sync asks for its data, as a file's does.
   "inf_canary_dir_sync_data_only crate-test inf-runtime/uring lib a_directorys_sync_is_a_full_one a directory's sync asks for its names"
+  # ADR-0261 D5: a unit's states against a kernel that keeps its own account.
+  "inf_canary_extent_unit_free_at_close crate-test inf-log lib a_unit_ends_once_with_nothing_out_in_every_order a close was out"
+  "inf_canary_extent_pair_reaped_half crate-test inf-log lib a_unit_ends_once_with_nothing_out_in_every_order a close beside an operation"
+  "inf_canary_extent_name_any_sync crate-test inf-log lib a_unit_ends_once_with_nothing_out_in_every_order a receipt before its name's sync"
   # A write the disk budget refused asks compaction for its bytes until they fit (ADR-0063 D2).
   # Planted, the refusal is forgotten at the next refresh, which leaves a few bytes to admit: the
   # table is refused for good beside its dead bytes.

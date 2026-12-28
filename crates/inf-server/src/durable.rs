@@ -55,6 +55,8 @@ pub(crate) mod boot;
 mod ckpt;
 mod everysec_age;
 mod extent_window;
+#[cfg_attr(not(test), expect(dead_code, reason = "the attach owes its first sync next"))]
+pub(crate) mod extents;
 #[cfg(inf_canary_stage_past_footer)]
 mod past_footer;
 
