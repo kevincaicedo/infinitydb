@@ -166,6 +166,16 @@ source = "external:image_size"
 measured_by = "release pipeline size gate, the bytes of the image's files (scripts/image-gates.sh)"
 
 [[gate]]
+id = "shipped_speed"
+name = "Shipped image's rate over the native build's"
+threshold = 0.90
+comparator = ">="
+unit = "x native"
+tier = "linux-reference-box"
+source = "external:shipped_speed"
+measured_by = "harness substitution, labelled: a hosted runner reads no rate, so a tool outside this repository reads each release's own x86-64 image on the reference box before the version is created (ADR-0254 D4). The value is the 6th least of 36 ratios, image over native build, of six 20 s legs each: GET on four cells and SET on two, 1 KiB, depth 32, 32 connections, the lesser of the two. No value counts unless the native build given twice reads 0.95 to 1.05, three quarters of the client's threads move its rate by under 3 %, and a musl build reads under the bar in the same run"
+
+[[gate]]
 id = "client_smoke"
 name = "Client smoke green x4 libraries"
 threshold = 4

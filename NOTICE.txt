@@ -28,8 +28,11 @@ packages, unchanged:
   package gcc-16.
 
 The image's files under /var/lib/dpkg/status.d/ give each package's exact
-version, and `scripts/release-build.sh --sources` fetches the source packages of
-those versions with InfinityDB's own source. InfinityDB's programs link both
+version. A released image's sources are another image of the same registry
+repository, at no charge: its tag is the version with "-sources" behind it, as
+in v1.2.3-sources. It holds the source packages of those versions, InfinityDB's
+own source and the crates; docs/deployment.md copies them out. For a build of
+your own, `scripts/release-build.sh --sources` makes it. The programs link both
 libraries dynamically: another compatible build of a library can take its file's
 place, as docs/deployment.md shows.
 

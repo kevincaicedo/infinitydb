@@ -207,7 +207,10 @@ mod tests {
     fn parses_the_m1_gates_file() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/milestones/m1-gates.toml");
         let gates = load(path).expect("m1 gates file parses");
-        assert_eq!(gates.len(), 20, "the M1 rows plus the four empty-node rows");
+        assert_eq!(gates.len(), 21, "the M1 rows plus the four empty-node rows");
+        let shipped = gates.iter().find(|g| g.id == "shipped_speed").expect("shipped speed gate");
+        assert!(shipped.passes(0.90) && !shipped.passes(0.899), "a lower bound, at least 0.90");
+        assert!(!shipped.informational, "a release stops on it");
         let storm = gates.iter().find(|g| g.id == "expiry_storm_p999").expect("storm gate");
         assert!(storm.passes(1999.0) && !storm.passes(2000.0));
         let mem = gates.iter().find(|g| g.id == "memory_1x").expect("memory gate");

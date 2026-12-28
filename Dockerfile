@@ -86,11 +86,13 @@ COPY --from=build /evidence/ /
 # The two libraries' source packages at the shipped versions, and our crates.
 FROM build AS fetch-sources
 RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources \
-    && apt-get update && mkdir /sources && cd /sources \
+    && apt-get update && mkdir -p /sources/libraries && cd /sources/libraries \
     && apt-get source --download-only \
         $(dpkg-query -W -f '${source:Package}=${source:Version} ' libc6 libgcc-s1) \
     && cargo vendor --locked --manifest-path /src/Cargo.toml /tmp/vendor \
-    && tar -C /tmp -czf crates-vendor.tar.gz vendor
+    && tar -C /tmp --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+        -cf /sources/crates-vendor.tar vendor \
+    && gzip -9n /sources/crates-vendor.tar
 FROM scratch AS sources
 COPY --from=fetch-sources /sources/ /
 

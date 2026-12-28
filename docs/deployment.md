@@ -114,6 +114,18 @@ docker run ... \
 
 A scanner still reads the version the image was built with.
 
+**The sources** of a released image are the image `<version>-sources` beside it:
+Ubuntu's source packages of the C library and of GCC, whose library the image
+holds too, this repository at the version's commit, and the Rust crates. That
+image has no program. Copy its files out, on any machine:
+
+```bash
+id=$(docker create --platform linux/amd64 \
+  ghcr.io/kevincaicedo/infinitydb:<version>-sources none)
+docker cp "$id:/" infinitydb-sources
+docker rm "$id"
+```
+
 ## The io_uring / seccomp requirement
 
 InfinityDB's networking is built on Linux `io_uring`. **Docker's default

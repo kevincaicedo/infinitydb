@@ -301,13 +301,24 @@ group_copies() {
 # The copies of whole directories: one helper a kind, and nothing else in the gates' scripts
 # copies a directory (copy_forms). Every script and Python file of scripts/ is read, the
 # self-test and its lib among them, so a plant below spells its verb through a variable. The
-# release's three are not: images and tarballs are what they pack and unpack, and those are
-# made of a commit's archive, which holds no ignored file (ADR-0254 D2).
-copy_scope=()
+# release's three pack and unpack images and tarballs, made of a commit's archive, which holds
+# no ignored file (ADR-0254 D2): in those a copy is refused where it names a checkout.
+copy_scope=() release_scope=()
 for f in "$SCRIPT_DIR"/*.sh "$SCRIPT_DIR"/*.py; do
-    case ${f##*/} in image-gates.sh | release-build.sh | release-publish.sh) continue ;; esac
-    copy_scope+=("$f")
+    case ${f##*/} in
+        image-gates.sh | release-build.sh | release-publish.sh) release_scope+=("$f") ;;
+        *) copy_scope+=("$f") ;;
+    esac
 done
+checkout_copies() { # <file>…
+    copy_forms "$@" >"$work/copy-release" || true
+    ! grep -E '[$][{]?(root|source|PWD)\b' "$work/copy-release"
+}
+expect green "copies: the release's scripts copy no checkout" checkout_copies "${release_scope[@]}"
+cp "$SCRIPT_DIR/release-build.sh" "$work/copy-of-checkout.sh"
+printf '%s\n' 'c''p -R "$source" "$tmp/files"' >>"$work/copy-of-checkout.sh"
+expect_red_because "copies: a checkout copied by the release's build is refused (canary)" \
+    "copy-of-checkout.sh:[0-9]*: a recursive" checkout_copies "$work/copy-of-checkout.sh"
 expect green "copies: no script of the gates copies a directory but through its helper" \
     copy_forms "${copy_scope[@]}"
 expect_output "copies: the scan reads every script of the gates" \
@@ -3420,6 +3431,15 @@ done
 expect_output "run-sweep: a day past is said" "A-FINDING: its day 2030-01-02 is past" env INF_SIM_BIN="$stub" INF_SWEEP_SHARDS=1 INF_SWEEP_ALLOWANCES="$work/allowances.tsv" INF_CHECK_TODAY=2030-01-03 $SWEEP stub 8 0x1
 mkdir "$work/bare"
 expect_red_because "run-sweep: no table of allowances" "run-sweep: no .*/bare/allowances.tsv" env INF_SIM_BIN="$stub" INF_SWEEP_SHARDS=1 INF_SWEEP_ALLOWANCES="$work/bare/allowances.tsv" $SWEEP stub 8 0x1
+}
+
+# ------------------------------------------------------ the release's push
+group_release_publish() {
+# It runs on Linux alone (ADR-0254 D3), with GNU's tools and jq.
+case $(uname -s) in
+    Linux) expect_output "release-publish: each planted fault is refused by its own words" "RELEASE PUBLISH self-test OK" ./scripts/release-publish.sh --self-test ;;
+    *) expect green "release-publish: not run here, no Linux" true ;;
+esac
 }
 
 # ------------------------------------------------------ shipping features
@@ -8039,6 +8059,7 @@ FILES = {
     "infinity-dst-nightly.yml": "a schedule",
     "infinity-fuzz-nightly.yml": "a schedule",
     "infinity-release.yml": f"a push of tags; its test of the locked matrix, {SOLO}",
+    "infinity-scan-weekly.yml": "a schedule",
 }
 COMPAT = "compat-diff runs compat, with its pinned oracles"
 # (the recipe's line, the bound job, its `run:` or `name: <the step's>`, the
@@ -8195,6 +8216,55 @@ def host_words(file, jobs, readers):
     return met
 
 
+RELEASE_FILE = "infinity-release.yml"
+# The rights by which a token changes what a user gets, and the one job that holds each
+# (ADR-0254 D3).
+PUBLIC = {"packages", "contents"}
+PUBLISHERS = {(RELEASE_FILE, "publish"): {"packages"}, (RELEASE_FILE, "release"): {"contents"}}
+
+
+def may_write(file, holder, indent, otherwise):
+    """The rights a `permissions:` lets the token write; one that is absent leaves `otherwise`."""
+    if "permissions" not in holder:
+        return otherwise
+    value, under = holder["permissions"]
+    if "write" in value:
+        return PUBLIC
+    return {name for name, (right, _) in entries(file, under, indent).items() if "write" in right}
+
+
+def pins(file, top, jobs):
+    """The two rights to publish are with their two jobs. Beside a token that may write, and in
+    the release, each action is named by its commit. The release pastes no `${{ }}` into a shell
+    and restores no cache, which another workflow's run may have written.
+
+    A workflow with no `permissions:` has the repository's default, which may write.
+    """
+    writes = may_write(file, top, 2, PUBLIC)
+    for job, (_, lines) in jobs.items():
+        keys = entries(file, lines, 4)
+        held = may_write(file, keys, 6, writes)
+        if held & PUBLIC != PUBLISHERS.get((file, job), set()):
+            red(f"{file}:{lines[0][0]}: {job}: its token may write {sorted(held & PUBLIC)}, not "
+                f"{sorted(PUBLISHERS.get((file, job), set()))}")
+        if not held and file != RELEASE_FILE:
+            continue
+        pinned_jobs.add((file, job))
+        for n, step in steps_of(file, keys.get("steps", ("", []))[1]):
+            value, under = step.get("run", ("", []))
+            if file == RELEASE_FILE and any("${{" in text for text in [value, *(line for _, line in under)]):
+                red(f"{file}:{n}: {job}: a `${{{{ }}}}` is pasted into this shell; `env:` hands it")
+        used = [(n, step["uses"][0]) for n, step in
+                steps_of(file, keys.get("steps", ("", []))[1]) if "uses" in step]
+        used += [(lines[0][0], keys["uses"][0])] if "uses" in keys else []
+        for n, action in used:
+            if not re.search(r"@[0-9a-f]{40}$", action):
+                red(f"{file}:{n}: {job}: `{action}` is not pinned by its commit, and the token may "
+                    "write, or a release is made here")
+            if file == RELEASE_FILE and "cache" in action:
+                red(f"{file}:{n}: {job}: `{action}`: a release restores no cache")
+
+
 recipe = []
 for text in check_recipe(root) or []:
     line = uncommented(text)
@@ -8221,7 +8291,7 @@ if not readers:
     red("SCOPE ERROR: no test target reads a HOST_WORD")
 
 jobs_seen, files_seen, steps_seen, on_every_pr = set(), set(), set(), set()
-hosted = set()
+hosted, pinned_jobs = set(), set()
 rows = {(job, step): keys for _, job, step, keys, _ in ROWS if step}
 for path in paths:
     file = path.name
@@ -8229,7 +8299,9 @@ for path in paths:
     triggers = entries(file, top.get("on", ("", []))[1], 2)
     if not triggers or top["on"][0]:
         red(f"{file}: an `on:` this reader does not parse")
-    hosted |= host_words(file, entries(file, top.get("jobs", ("", []))[1], 2), readers)
+    every_job = entries(file, top.get("jobs", ("", []))[1], 2)
+    hosted |= host_words(file, every_job, readers)
+    pins(file, top, every_job)
     judges = judging(file, triggers)
     if not judges:
         files_seen.add(file)
@@ -8297,7 +8369,8 @@ if errors:
 bound = sum(state == BOUND for state in JOBS.values())
 print(f"{TOKEN} OK: {len(paths)} workflows, {len(files_seen)} judging no change; {bound} of "
       f"{len(jobs_seen)} jobs bound, {len(steps_seen)} steps; {len(recipe)} lines of `check`; "
-      f"{len(ROWS)} rows; {len(hosted)} tests a host answers for")
+      f"{len(ROWS)} rows; {len(hosted)} tests a host answers for; the actions of "
+      f"{len(pinned_jobs)} jobs pinned by commit")
 PY
 }
 expect green "workflow-twins: PR CI and the check recipe run the same lines, or a row says why" \
@@ -8439,6 +8512,26 @@ tw "an action the table does not hold" "a bound job uses .actions/planted., no a
     "$TW_CI" "$TW_STEP" $'      - uses: actions/planted@v1\n'"$TW_STEP"
 tw "a bound job's checkout of another commit" "its checkout carries .ref:." \
     "$TW_CI" $'          fetch-depth: 0\n' $'          fetch-depth: 0\n          ref: main\n'
+# An action that its owner can change under a token that may write.
+TW_RELEASE=.github/workflows/infinity-release.yml
+tw "an unpinned action beside the right to push" \
+    "infinity-release.yml:[0-9]*: publish: .actions/checkout@v4. is not pinned by its commit" \
+    "$TW_RELEASE" $'      packages: write\n    runs-on: ubuntu-24.04\n    steps:\n' \
+    $'      packages: write\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@v4\n'
+tw "a job that gains a right to write" "infinity-ci.yml:[0-9]*: loom: .actions/checkout@v5. is not pinned" \
+    "$TW_CI" $'\n  loom:\n' $'\n  loom:\n    permissions:\n      issues: write\n'
+tw "a workflow that states no right" "infinity-bench-weekly.yml:[0-9]*: pressure-rows: .actions/checkout@v4. is not" \
+    .github/workflows/infinity-bench-weekly.yml $'permissions:\n  contents: read\n' ''
+# The right to publish, outside the job that holds it.
+tw "the right to push at the release's head" "infinity-release.yml:[0-9]*: build: its token may write ..packages" \
+    "$TW_RELEASE" $'permissions:\n  contents: read\n\nenv:' $'permissions:\n  contents: read\n  packages: write\n\nenv:'
+tw "the right to push in CI" "infinity-ci.yml:[0-9]*: loom: its token may write ..packages.., not ..$" \
+    "$TW_CI" $'\n  loom:\n' $'\n  loom:\n    permissions:\n      packages: write\n'
+tw "a tag's name pasted into the release's shell" "infinity-release.yml:[0-9]*: meta: a .* is pasted into this shell" \
+    "$TW_RELEASE" 'version=$GITHUB_REF_NAME' 'version=${{ github.ref_name }}'
+tw "a cache under the release's build" "infinity-release.yml:[0-9]*: build: .*: a release restores no cache" \
+    "$TW_RELEASE" $'      - name: build the files, the tarball' \
+    $'      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6\n      - name: build the files, the tarball'
 # A form the reader does not parse, and an empty scope.
 tw "an on: list" "infinity-ci.yml: an .on:. this reader does not parse" \
     "$TW_CI" $'on:\n  push:\n    branches: [main]\n  pull_request:\n' $'on: [push, pull_request]\n'
@@ -13459,6 +13552,10 @@ expect_red_because "target-dirs: an export row outside the justfile is red" "the
 td_tree scripts/a.sh 'x --config y'
 td_row scripts/a.sh maybe 1 'x --config y'
 expect_red_because "target-dirs: a row of an unknown kind is red" "the kind 'maybe' is not one of" td "$TD_DIR"
+td_tree scripts/a.sh 'cargo build --target-dir y'
+td_row scripts/a.sh other 1 'cargo build --target-dir y'
+expect_red_because "target-dirs: a build's own directory is no other row" \
+    "an other row's text names --target or CARGO_HOME alone" td "$TD_DIR"
 td_tree scripts/a.sh 'x --config y' 'x --config y'
 td_row scripts/a.sh triple 1 'x --config y'
 expect_red_because "target-dirs: a row whose count is below its lines is red" \

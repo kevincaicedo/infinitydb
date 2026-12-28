@@ -28,7 +28,7 @@ scripts/probe-target.sh	triple	1	names its own target triple: the probe gates' e
 scripts/probe-target.sh	triple	1	names its own target triple: the probe gates' explicit --target (CARGO_BUILD_TARGET is their knob when one runs alone), the waker gate's tree build; each reads a path that names the triple	PROBE_ARCH=$(rustc $tc --print cfg --target "$PROBE_TARGET" |
 scripts/probe-target.sh	triple	1	names its own target triple: the probe gates' explicit --target (CARGO_BUILD_TARGET is their knob when one runs alone), the waker gate's tree build; each reads a path that names the triple	[ -z "${CARGO_BUILD_TARGET:-}" ] || return 0
 scripts/release-build.sh	other	1	another program's flag: Docker's, which names a stage of the Dockerfile	build --target evidence -o "type=local,dest=$evidence"
-scripts/release-build.sh	other	1	another program's flag: Docker's, which names a stage of the Dockerfile	build --target sources -o "type=local,dest=$out/sources"
+scripts/release-build.sh	other	1	another program's flag: Docker's, which names a stage of the Dockerfile	build --target sources -o "type=local,dest=$tmp/sources"
 scripts/release-licences.sh	triple	1	names the host's own triple, for `cargo tree`, which builds nothing	--target "$(rustc -vV | sed -n 's/^host: //p')"
 scripts/release-licences.sh	other	1	reads the crates' sources that the build stage fetched, and sets nothing	find "$CARGO_HOME"/registry/src/*/"$crate" -maxdepth 1 -type f \
 scripts/run-sweep.sh	comment	1	a comment that states the rule	# run in this checkout's target root, whatever CARGO_TARGET_DIR holds
