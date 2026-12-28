@@ -7,8 +7,9 @@
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
-/// Each test writes a script and has it run: a child that another thread forks
-/// meanwhile holds the script open for writing, and Linux then refuses to run it.
+// Each test writes a script and has it run: a child that another thread forks
+// meanwhile holds the script open for writing, and Linux then refuses to run it.
+// nextest-in-process: a race between the threads of one test process
 #[allow(clippy::disallowed_types, reason = "one test at a time writes a script and runs it")]
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
