@@ -977,10 +977,10 @@ impl StoreMut<'_> {
                 if self.store.index.needs_grow() {
                     let hasher = self.store.cfg.hasher;
                     let arena = &self.store.arena;
-                    self.store
-                        .index
-                        .table
-                        .grow(|addr, _| hasher.hash(record_at(arena, addr).key()));
+                    self.store.index.table.grow_ahead(
+                        |addr| ask_record_head(arena, addr),
+                        |addr, _| hasher.hash(record_at(arena, addr).key()),
+                    );
                     self.store.stats.index_grows += 1;
                 }
                 let new_addr = self
@@ -1199,6 +1199,55 @@ fn fire_answer(group: GroupFire, tally: &mut FireTally, run: &mut DeathRun) -> F
                 None => FireNext::Release,
             };
             Fire { reaped, next, least_deadline_ms, last: run.is_spent() }
+        }
+    }
+}
+
+/// Asks for the line `addr`'s header and, but for a long one, its key begin on.
+#[inline]
+fn ask_record_head(arena: &Arena, addr: ArenaAddr) {
+    #[cfg(test)]
+    tests::ASKED.with_borrow_mut(|asked| asked.push(addr));
+    inf_simd::prefetch_read(arena.bytes(addr, HEADER_LEN).as_ptr());
+}
+
+#[cfg(test)]
+mod tests {
+    use core::cell::RefCell;
+
+    use inf_foundation::CellId;
+    use inf_foundation::bounded::CapCensus;
+    use inf_foundation::time::Nanos;
+
+    use super::*;
+    use crate::Keyspace;
+    use crate::index::GROW_AHEAD;
+
+    const T0: Nanos = Nanos(0);
+
+    thread_local! {
+        /// Every record [`ask_record_head`] asked for on this thread.
+        pub(super) static ASKED: RefCell<Vec<ArenaAddr>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// The write that doubles the table asks once for each record its growth
+    /// reads, in slot order and but for the first groups'; no other write asks.
+    #[test]
+    fn the_write_that_grows_the_table_asks_for_its_records_ahead() {
+        let mut ks = Keyspace::new(StoreConfig::default(), &CapCensus::new(CellId(0)).0);
+        let mut store = ks.db_mut(0);
+        for i in 0.. {
+            let (grows, mut held) = (store.stats().index_grows, Vec::new());
+            store.store.index.live_walk(0, usize::MAX, |addr| held.push(addr));
+            store.set(format!("k:{i}").as_bytes(), b"v", SetOptions::default(), T0).expect("set");
+            let asked = ASKED.take();
+            if store.stats().index_grows == grows {
+                assert!(asked.is_empty(), "write {i} grows nothing");
+                continue;
+            }
+            assert!(held.ends_with(&asked) && held.len() - asked.len() <= GROW_AHEAD);
+            assert!(asked.len() > GROW_AHEAD, "a table of more than a few groups");
+            return;
         }
     }
 }
