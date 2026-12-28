@@ -43,6 +43,13 @@ pub(crate) struct RunNodes {
 impl RunNodes {
     /// The verb's `--infinityd-bin` and `--baseline-bin`, judged and printed.
     pub(crate) fn of(flags: &Flags) -> Result<RunNodes, String> {
+        RunNodes::of_env(flags, in_this_process)
+    }
+
+    fn of_env(flags: &Flags, is_set: impl Fn(&str) -> bool) -> Result<RunNodes, String> {
+        if flags.bool("reference-box") {
+            untouched(is_set).map_err(|why| format!("--reference-box: {why}"))?;
+        }
         let candidate = match flags.get("attach-port") {
             Some(port) => NodeFile::attached(flags, port)?,
             None => NodeFile::of(flags, &flags.str_or("infinityd-bin", &default_infinityd_bin()))?,
@@ -88,15 +95,26 @@ pub(crate) enum NodeFile {
 impl NodeFile {
     /// The file at `path` for the run that `flags` describe. A verb that knows
     /// no `--reference-box` never binds, and its nodes are named all the same.
-    pub(crate) fn of(_flags: &Flags, path: &str) -> Result<NodeFile, String> {
-        Ok(match ReleaseBinary::open(path) {
-            Ok(release) => NodeFile::Release(release),
-            Err(why) => NodeFile::Native { path: path.to_owned(), why },
-        })
+    pub(crate) fn of(flags: &Flags, path: &str) -> Result<NodeFile, String> {
+        match ReleaseBinary::open(path) {
+            Ok(release) => Ok(NodeFile::Release(release)),
+            Err(why) if flags.bool("reference-box") => Err(format!(
+                "--reference-box starts the release's infinityd alone (ADR-0254 D5): {why}; name \
+                 one by --infinityd-bin or --baseline-bin <out>/infinityd, of \
+                 scripts/release-build.sh [--source <checkout>] <out>"
+            )),
+            Err(why) => Ok(NodeFile::Native { path: path.to_owned(), why }),
+        }
     }
 
     /// A node that something else started: which file it runs is not known.
-    fn attached(_flags: &Flags, port: &str) -> Result<NodeFile, String> {
+    fn attached(flags: &Flags, port: &str) -> Result<NodeFile, String> {
+        if flags.bool("reference-box") {
+            return Err(format!(
+                "--attach-port {port} with --reference-box: this run did not start that node, so \
+                 no file is judged (ADR-0254 D5)"
+            ));
+        }
         let why = "this run did not start it, so its file is not judged".to_owned();
         Ok(NodeFile::Native { path: format!("the node attached at port {port}"), why })
     }

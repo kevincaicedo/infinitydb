@@ -155,6 +155,8 @@ pub struct Spec {
     /// `io-properties.toml` copied into infinitydb's data dir (the
     /// probed barrier class and device model); absent = FLUSH class.
     pub probe_file: Option<PathBuf>,
+    /// The file of [`crate::node::Node`] that an infinitydb host launch starts.
+    pub infinityd: PathBuf,
     /// Diagnostic-only Redis arm: disable automatic AOF rewrites. Never a
     /// production comparison and always disclosed in the report.
     pub redis_no_auto_rewrite: bool,
@@ -524,7 +526,6 @@ fn dragonfly_argv(spec: &Spec, in_docker: bool) -> Result<(String, Vec<String>),
 }
 
 fn infinity_host_argv(spec: &Spec) -> Result<(String, Vec<String>), String> {
-    let bin = resolve_infinityd();
     let mut argv = vec![
         "--port".to_string(),
         spec.port.to_string(),
@@ -549,7 +550,7 @@ fn infinity_host_argv(spec: &Spec) -> Result<(String, Vec<String>), String> {
     if spec.durability == Durability::Everysec {
         argv.extend(["--conn-default-ns".to_string(), DURABLE_NS.to_string()]);
     }
-    Ok((bin.to_string_lossy().into_owned(), argv))
+    Ok((spec.infinityd.to_string_lossy().into_owned(), argv))
 }
 
 /// CPU time (user + system, clock ticks of 1/100 s) a host-launched
@@ -903,7 +904,7 @@ fn shell_token(s: &str) -> String {
 
 /// The server built in the target root that built this binary, release
 /// before debug, else `$PATH`'s (`env::built_binaries`).
-fn resolve_infinityd() -> PathBuf {
+pub fn resolve_infinityd() -> PathBuf {
     crate::env::built_binaries("infinityd")
         .into_iter()
         .find(|path| path.exists())
@@ -935,6 +936,7 @@ mod tests {
             durability,
             data_dir: (durability == Durability::Everysec).then(|| PathBuf::from("data")),
             probe_file: None,
+            infinityd: PathBuf::from("infinityd"),
             redis_no_auto_rewrite: false,
         }
     }
