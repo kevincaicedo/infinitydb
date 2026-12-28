@@ -115,9 +115,6 @@ pub fn render(
     if let Some(detail) = &env.envcheck {
         let _ = writeln!(md, "| inf-bench env-check | {detail} |");
     }
-    if let Some(node) = &env.node {
-        let _ = writeln!(md, "| InfinityDB node | {node} |");
-    }
     let _ = writeln!(md, "| Replicates | {} |", p.replicates);
     let _ = writeln!(md, "| Mode | {} |", p.mode);
     let _ = writeln!(md, "| Generators | {} |", p.generators);
