@@ -1313,14 +1313,19 @@ pub(crate) const FLAGS: (&[&str], &[&str]) = (
     ],
 );
 
-/// The worst cell's cold-read p99, or none where no cell read a cold record: the gate is an upper
-/// bound, which a zero would pass with nothing read.
-fn cold_read_p99_ms(scrape: &[std::collections::BTreeMap<String, String>]) -> Option<f64> {
-    let worst = scrape
+/// The cold-read p99 of a run is its worst row's worst cell. A row where no cell read a cold record
+/// gives none: the gate is an upper bound, which a zero would pass with nothing read.
+fn read_cold_p99(m: &mut Measurements, scrape: &[std::collections::BTreeMap<String, String>]) {
+    let row = scrape
         .iter()
         .filter_map(|cell| cell.get("tiering_cold_p99_us")?.parse::<u64>().ok())
-        .max()?;
-    (worst > 0).then_some(worst as f64 / 1000.0)
+        .max()
+        .unwrap_or(0) as f64
+        / 1000.0;
+    let before = m.values.get("ycsb:cold_read_p99_ms").copied().unwrap_or(0.0);
+    if row > before {
+        m.set("ycsb:cold_read_p99_ms", row);
+    }
 }
 
 /// The commands a `ycsb` run covers, whose rows it owes (ADR-0132 A1). A fill
@@ -1639,9 +1644,8 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
         let blob = writeamp::blob_disposition(&scrape)?;
         m.row_write_amp(&format!("{} · blob: {}", disposition.render(), blob.render()));
         // Cold-read gate source (tiered rows only, worst loaded row).
-        if tiered_live && let Some(p99) = cold_read_p99_ms(&scrape) {
-            let worst = m.values.get("ycsb:cold_read_p99_ms").copied().unwrap_or(0.0);
-            m.set("ycsb:cold_read_p99_ms", worst.max(p99));
+        if tiered_live {
+            read_cold_p99(&mut m, &scrape);
         }
         // §19 saturation disposition: once per run at the shared config
         // (the mixed-audit probe shape), on the first zipfian row.
@@ -2033,13 +2037,18 @@ mod tests {
     }
 
     #[test]
-    fn a_row_with_no_cold_read_has_no_cold_figure() {
+    fn a_run_with_no_cold_read_has_no_cold_figure() {
         let cell = |p99: &str| {
             std::collections::BTreeMap::from([("tiering_cold_p99_us".to_string(), p99.to_string())])
         };
-        assert_eq!(cold_read_p99_ms(&[cell("0"), cell("0")]), None, "zero would pass the gate");
-        assert_eq!(cold_read_p99_ms(&[cell("0"), cell("1700"), cell("900")]), Some(1.7));
-        assert_eq!(cold_read_p99_ms(&[]), None);
+        let mut m = Measurements::owing(&[Reader::Ycsb]);
+        let read = |m: &Measurements| m.values.get("ycsb:cold_read_p99_ms").copied();
+        read_cold_p99(&mut m, &[cell("0"), cell("0")]);
+        assert_eq!(read(&m), None, "zero would pass the gate");
+        read_cold_p99(&mut m, &[cell("0"), cell("1700"), cell("900")]);
+        assert_eq!(read(&m), Some(1.7), "the worst cell");
+        read_cold_p99(&mut m, &[cell("1100")]);
+        assert_eq!(read(&m), Some(1.7), "the worst row");
     }
 
     #[test]

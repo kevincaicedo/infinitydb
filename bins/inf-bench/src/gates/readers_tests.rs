@@ -83,16 +83,20 @@ fn a_run_owes_what_it_covers() {
     assert_eq!(of("gate-run m1 --only-subscribed-commands"), []);
     assert_eq!(of("gate-run m2"), [Reader::M2, Reader::M2Always, Reader::M2Everysec]);
     assert_eq!(of("gate-run m2 --only-always"), [Reader::M2Always]);
+    assert_eq!(of("gate-run m2 --only-everysec"), [Reader::M2Everysec]);
     assert_eq!(of("gate-run m2 --skip-pressure"), of("gate-run m2"), "a skip waives nothing");
     assert_eq!(of("gate-run m4.5"), [Reader::S29, Reader::S27, Reader::S35, Reader::S36]);
     assert_eq!(of("gate-run m4.5 --only-s14"), []);
     assert_eq!(of("gate-run m4.5 --only-s37 --s37-dbsize"), []);
+    assert_eq!(of("gate-run m4.5 --only-s37 --s37-ticketed-del"), []);
     assert_eq!(of("gate-run m4.5 --only-s17").len(), 4, "the boot runs only when it is named");
     assert_eq!(of("ycsb"), [Reader::Ycsb]);
     assert_eq!(of("ycsb --skip-fill"), [Reader::Ycsb], "a soak's leg is a run like another");
     assert_eq!(of("ycsb --hot-set-reference"), [Reader::Ycsb, Reader::YcsbHotSet]);
     assert_eq!(of("ycsb --fill-only"), []);
     assert_eq!(of("ycsb --named-absent"), []);
+    assert_eq!(of("ycsb --dataset-multiple 1"), [], "the hot set's reference leg");
+    assert_eq!(of("ycsb --dataset-multiple 2"), [Reader::Ycsb]);
 }
 
 fn parsed(name: &str, reader: &str) -> Result<Vec<Gate>, String> {
