@@ -724,7 +724,7 @@ fn get_one<'a>(
         return Ok(reply.null()?);
     };
     let evaluation = program.eval(read.root, &limits, reply.meter())?;
-    let Some(tree) = path_reply(&program, evaluation) else {
+    let Some(tree) = path_reply(&program, &evaluation) else {
         return Err(ReplyError::PathMissing(path).into());
     };
     reply.reply_tree(&tree, &args.opts)
@@ -756,7 +756,7 @@ fn get_many<'a>(
     for (at, &path) in paths.iter().enumerate() {
         let program = programs.argument(at);
         let evaluation = program.eval(read.root, &limits, reply.meter())?;
-        let Some(tree) = path_reply(program, evaluation) else {
+        let Some(tree) = path_reply(program, &evaluation) else {
             return Err(ReplyError::PathMissing(path).into());
         };
         members.push((path, tree));
@@ -793,8 +793,8 @@ fn open_stream(
 
 /// One path's reply subtree: `$` mode wraps every match in an array;
 /// legacy answers the first match (reads — ADR-0041 D7), and none has none.
-fn path_reply<'a>(program: &JsonPath, evaluation: Evaluation<'a>) -> Option<Reply<'a>> {
-    let mut values = evaluation.into_values().into_iter().map(Reply::Value);
+fn path_reply<'a>(program: &JsonPath, evaluation: &Evaluation<'a>) -> Option<Reply<'a>> {
+    let mut values = evaluation.values().iter().copied().map(Reply::Value);
     match program.is_legacy() {
         true => values.next(),
         false => Some(Reply::Array(values.collect())),
@@ -838,7 +838,7 @@ fn mget_build(
         // is content, not a refusal.
         let element = match store.json_get(argv.arg(i), now) {
             Ok(Some(read)) => match program.eval(read.root, &limits, reply.meter()) {
-                Ok(evaluation) => path_reply(program, evaluation),
+                Ok(evaluation) => path_reply(program, &evaluation),
                 // The cell's keys share one meter: its end is the command's
                 // (ADR-0217 D6), never one key's null; so is a filter test's
                 // fuel stop (ADR-0246 D4).
