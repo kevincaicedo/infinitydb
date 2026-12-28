@@ -229,7 +229,7 @@ does. A run declares the commands it covers and ends 1 for a row of theirs that
 it did not measure. Another command's row is printed `not this verb's (...)` and
 moves no exit, unless a carrier flag gave the run its value. So exit 0 is this
 run's and never the milestone's. A row with no reader, or an unknown one, stops
-the file's parse (ADR-0132 A1).
+the file's parse.
 
 ### `zipfian`
 

@@ -51,8 +51,7 @@ fn every_row_is_owed_by_the_command_it_names() {
 }
 
 /// A reader outside the harness is one a person can start: the engine's own scripts, recipes and
-/// workflows are in its tree. The governance repository's tools are named without a path, and its
-/// runbook holds them.
+/// workflows are in its tree. A tool that lives elsewhere is named without a path.
 #[test]
 fn a_reader_of_this_repository_is_in_it() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
