@@ -2649,6 +2649,8 @@ ordered_rows=(
   "inf_canary_open_file_unasked crate-test inf-store lib the_open_files_dead_bytes_are_owed_a_landing_once_nothing_else_is_left OPEN FILE"
   "inf_canary_open_file_unasked crate-test inf-store lib a_file_left_for_its_origins_is_owed_the_landing_that_drops_them ORIGINS"
   "inf_canary_open_file_unasked m4-diskfull RELIEF-ORACLE"
+  # The node keeps the soft open-file limit it was started with.
+  "inf_canary_open_limit_unraised crate-test infinityd test:open_files a_node_takes_the_hard_limit_and_starts_over_more_files_than_the_soft_one a start under a soft limit of 256"
   # A whole frame above a root's failed frame whose `durable` is past it states it durable:
   # rot, and the open refuses (ADR-0225 D4). Planted, the read takes a begun head alone.
   "inf_canary_open_scan_begun_only crate-test inf-log test:root_open a_place_above_a_failed_frame_states_it_durable_or_is_passed ROT WAS CUT"

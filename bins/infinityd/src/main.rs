@@ -829,6 +829,26 @@ fn refuse_log_geometry(refused: inf_server::LogGeometryError, least: u64) -> ! {
     );
 }
 
+/// Ends a start that the process's open-file limit cannot carry, before a cell
+/// exists: past it a directory or a segment is refused halfway through a boot.
+fn require_open_files(
+    limit: inf_runtime::open_files::OpenFiles,
+    cells: inf_foundation::CellCount,
+    tiered: usize,
+) {
+    let need = inf_server::boot_descriptors(cells, tiered);
+    if limit.now < need {
+        let refused = format!(
+            "infinityd: boot refused: {cells} cells with {tiered} tiered namespaces hold {need} \
+             files open at once, and the open-file limit is {} at most: raise the hard limit \
+             (ulimit -Hn, LimitNOFILE= of a systemd unit) to {need} and one for each client",
+            limit.now,
+            cells = cells.get(),
+        );
+        lines::end(1, refused, LINE_LATE);
+    }
+}
+
 fn short_uuid(uuid: &str) -> String {
     if uuid.is_empty() {
         "(no uuid)".to_owned()
@@ -862,6 +882,14 @@ fn main() {
             lines::end(2, format!("infinityd: {e}"), LINE_LATE);
         }
     };
+    // Before the mesh, whose wakeups are the first descriptors a cell has.
+    let open_files = match inf_runtime::open_files::raise_open_files() {
+        Ok(limit) => limit,
+        Err(e) => {
+            lines::end(1, format!("infinityd: the open-file limit: {e}"), LINE_LATE);
+        }
+    };
+    require_open_files(open_files, args.cells, 0);
     // The graceful stop (ADR-0124 D1): one flag every cell polls.
     let stop = match inf_runtime::signal::install_stop_flag() {
         Ok(flag) => flag,
@@ -1051,6 +1079,10 @@ fn main() {
             if catalog.found().is_some() { "META" } else { "none yet" },
             took.as_millis()
         ));
+        let tiered = catalog.found().map_or(0, |found| {
+            found.entries.iter().filter(|namespace| namespace.tier.is_some()).count()
+        });
+        require_open_files(open_files, args.cells, tiered);
         #[allow(
             clippy::disallowed_methods,
             reason = "process main thread: the wall-clock boot stamp, never oracle input"
@@ -1210,16 +1242,18 @@ fn main() {
             }
         };
         let boot = (dir, catalog, control, io, seal_barriers_per_s, geometry, provenance);
-        (boot, ckpt_issuers, parts)
+        (boot, ckpt_issuers, parts, tiered)
     });
     // Each cell takes its own checkpoint allowance (ADR-0159 A1.2). The
     // control writer's quota paid the boot restamp; this binary makes no
     // direct requests, so the host drops it. Each cell's tier-file
     // transport part stays with the spawns until its thread exists; no exit
     // from here drops one (`lines::end` runs no destructor).
-    let (boot, mut cell_issuers, mut cell_parts) = match boot {
-        Some((boot, issuers, parts)) => (Some(boot), issuers.cells.into_iter(), parts.into_iter()),
-        None => (None, Vec::new().into_iter(), Vec::new().into_iter()),
+    let (boot, mut cell_issuers, mut cell_parts, tiered) = match boot {
+        Some((boot, issuers, parts, tiered)) => {
+            (Some(boot), issuers.cells.into_iter(), parts.into_iter(), tiered)
+        }
+        None => (None, Vec::new().into_iter(), Vec::new().into_iter(), 0),
     };
 
     say(version_line());
@@ -1230,6 +1264,13 @@ fn main() {
         backend_name(),
         if args.route_local_only { "local-only" } else { "natural" },
         if args.accept_handoff { "on" } else { "off" }
+    ));
+    say(format!(
+        "infinityd: open files: limit {}, started with {}; this start holds {} at most, and each \
+         client one more",
+        open_files.now,
+        open_files.found,
+        inf_server::boot_descriptors(args.cells, tiered)
     ));
     let mut cache_boot = inf_server::CacheBootGroup::new(args.cells.non_zero());
     let reports = std::sync::Arc::clone(&wiring);

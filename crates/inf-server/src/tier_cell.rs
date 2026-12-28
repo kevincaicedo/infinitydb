@@ -685,6 +685,11 @@ pub(crate) struct NsDirs<F: SegmentFs> {
     cold: SegmentDir<F::File>,
 }
 
+impl<F: SegmentFs> NsDirs<F> {
+    /// The handles it is: every field is one, so a directory more moves it.
+    pub(crate) const HANDLES: usize = size_of::<Self>() / size_of::<SegmentDir<F::File>>();
+}
+
 /// A child owner's hold on a tiered namespace's lifetime (ADR-0148 D3): a
 /// clone of a token the owner holds, so its drop borrows nothing. A blob
 /// `GET`'s extent reader carries one across its awaits; a dropped
