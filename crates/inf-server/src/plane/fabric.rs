@@ -391,8 +391,6 @@ pub(super) struct StagedApply {
     token: FabricToken,
     cmd: u8,
     program: bool,
-    /// [`asks_for_expiry`] of its argv.
-    expiry: bool,
     /// Offset of the flat argv block in the stage scratch.
     off: u32,
     /// The hash of `argv[1]` when the op carries one, computed here for the
@@ -517,9 +515,6 @@ pub(super) fn flush_parse_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone
         let ks = shared.store.borrow();
         if let Some(store) = ks.db(usize::from(conn_cx.db)) {
             for e in stage.iter().filter(|e| e.has_key) {
-                if e.expiry {
-                    store.probe_prefetch_expiry(e.hash);
-                }
                 store.probe_prefetch(e.hash);
             }
             for e in stage.iter().filter(|e| e.has_key) {
@@ -673,13 +668,9 @@ fn stage_or_handle_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
                 && let Some(store) = shared.store.borrow().db(usize::from(db))
             {
                 store.prefetch(hash.get());
-                if asks_for_expiry(argv.len()) {
-                    store.prefetch_expiry(hash.get());
-                }
             }
             let off = stage_argv_block(stage_bytes, argv);
-            let expiry = asks_for_expiry(argv.len());
-            stage.push(StagedApply { from, token, cmd, program, expiry, off, first, db });
+            stage.push(StagedApply { from, token, cmd, program, off, first, db });
         }
         // A batch inside a batch: nothing executes, so no order barrier —
         // dropped whole and counted (F-L18-06).
@@ -729,16 +720,13 @@ pub(super) fn flush_apply_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone
     }
     {
         let ks = shared.store.borrow();
-        let keyed = || stage.iter().filter_map(|e| Some((e.first?.get(), e.db, e.expiry)));
-        for (hash, db, expiry) in keyed() {
+        let keyed = || stage.iter().filter_map(|e| Some((e.first?.get(), e.db)));
+        for (hash, db) in keyed() {
             if let Some(store) = ks.db(usize::from(db)) {
-                if expiry {
-                    store.probe_prefetch_expiry(hash);
-                }
                 store.probe_prefetch(hash);
             }
         }
-        for (hash, db, _) in keyed() {
+        for (hash, db) in keyed() {
             if let Some(store) = ks.db(usize::from(db)) {
                 store.prefetch_doc_root(hash);
             }

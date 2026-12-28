@@ -724,15 +724,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         conn_cx: &ConnCx,
         (staging, receiver): (&mut Staging<'_>, Spent),
     ) {
-        let expiry = asks_for_expiry(argv.len());
         let (hash, has_key) = match argv.len() >= 2 {
             true => {
                 let hash = self.shared.hasher.hash(argv.arg(1));
                 if let Some(store) = self.shared.store.borrow().db(usize::from(conn_cx.db)) {
                     store.prefetch(hash);
-                    if expiry {
-                        store.prefetch_expiry(hash);
-                    }
                 }
                 (hash, true)
             }
@@ -741,7 +737,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let cleared = !staging.stage.is_empty() || staging.bytes.is_empty();
         debug_assert!(cleared, "stage-bytes-kept: a flush left its commands' bytes");
         let off = stage_argv_block_argv(staging.bytes, argv);
-        staging.stage.push(StagedParse { off, hash, has_key, expiry, meta, receiver });
+        staging.stage.push(StagedParse { off, hash, has_key, meta, receiver });
     }
 
     /// An inline command executed into `out`: `Flow::Quit` when it was
