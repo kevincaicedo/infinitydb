@@ -319,6 +319,7 @@ fn a_cold_key_is_written_over_where_a_new_key_is_refused() {
         let mut t = Budget::of("disk-budget-rewrite", 8, 64);
         t.c.ok(&[b"CONFIG", b"SET", b"tiered-shadow-overwrite", shadow.as_bytes()]);
         let refused = t.fill();
+        assert_eq!(t.info("disk_adds_limit"), t.bytes - t.bytes / 20, "where new bytes stop");
         // The room is an eighth of the budget or the region, less a sixteenth.
         let hot = t.info("disk_rewrite_room") as usize * 15 / 16 / (VALUE + 64);
         assert!(hot > 64, "VACUOUS: a room of {hot} records");

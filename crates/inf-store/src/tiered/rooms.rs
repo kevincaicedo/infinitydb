@@ -128,10 +128,14 @@ impl TieredTable {
     }
 
     /// Record bytes alive in this table, its extents' device bytes with them. A
-    /// pass over the files, so asked of a refused write and never of one let in.
+    /// pass over the files, the extents and what died between the seal and the
+    /// files, so asked of a refused write and never of one let in.
     fn disk_live(&self) -> u64 {
         let (filed, tail) = (self.live.filed_end(), self.space.tail().to_raw());
-        let unfiled = (tail - filed) - self.live.pending_dead_in(filed, tail);
+        // The region's dead are a count: asked each turn a write stands refused,
+        // the spans of a whole region would be walked each time.
+        let sealed_dead = self.live.pending_dead_in(filed, self.space.ro_boundary().to_raw());
+        let unfiled = (tail - filed) - sealed_dead - self.region_dead;
         let extents = self.extents.live_disk_bytes();
         self.live.filed_live_bytes().saturating_add(unfiled).saturating_add(extents)
     }
