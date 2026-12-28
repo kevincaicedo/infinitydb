@@ -507,6 +507,32 @@ fn rewrites_beside_a_copy_leave_it_the_rest_of_its_bytes() {
     assert!(most > 1, "VACUOUS: no file is copied beside one that waits");
 }
 
+/// A setting made while a round is out reads the files as the last look counted
+/// them, and with it where they ended: a span that was filed since is no room.
+#[test]
+fn a_setting_beside_a_round_finds_the_room_that_the_look_left() {
+    let mut cell = Cell::new(64 * MEM, 500);
+    let mut key = 0;
+    while !cell.rig.table.flush_pending(&cell.rig.flush) {
+        assert!(cell.set(key, LEN), "a budget far off");
+        key += 1;
+        cell.rig.table.seal_slice();
+    }
+    cell.refresh();
+    let room = |cell: &Cell| {
+        let refused = |bytes: &usize| cell.rig.table.budget_refuses_add(*bytes);
+        let steps = (0..64 * MEM as usize).step_by(OVERHEAD);
+        steps.into_iter().find(refused).expect("a budget")
+    };
+    let left = room(&cell);
+    let filed = cell.rig.table.live_set().filed_end();
+    let span = cell.rig.table.stage_flush_round(&mut cell.rig.flush).expect("stages");
+    assert!(cell.rig.table.live_set().filed_end() > filed, "VACUOUS: no span is filed");
+    cell.rig.table.set_disk_budget(cell.budget);
+    assert_eq!(room(&cell), left, "GIVEN TWICE: the {span} bytes of the round");
+    cell.rig.run_round();
+}
+
 /// The sums of a disk budget (ADR-0266 D2) counted anew from the files on the
 /// disk, those given up and not unlinked among them, and from the test's own
 /// record of what was written, copied and died.

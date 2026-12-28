@@ -108,14 +108,14 @@ impl DiskSums {
 }
 
 impl TieredTable {
-    /// The sums at `used` bytes on the disk. A byte below the end of the filed
-    /// ones is in `used`, claimed by a frame or not.
+    /// The sums at `used` bytes on the disk, as the last look counted them. A byte
+    /// below the end of what was filed then is in `used`, claimed by a frame or not.
     pub(super) fn disk_sums(&self, used: u64) -> DiskSums {
         // The planted canary counts the open file's last round twice.
         let filed = if cfg!(inf_canary_round_counted_twice) {
             self.space.flushed().to_raw()
         } else {
-            self.live.filed_end()
+            self.disk_admit.filed
         };
         // The planted canary has the source off the disk at its landing.
         let given_up =

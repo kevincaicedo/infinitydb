@@ -268,6 +268,9 @@ struct DiskAdmission {
     /// The tier-file byte half at the last refresh (`None` = never
     /// refreshed). Lets `set_disk_budget` recompute without the plane.
     last_tier_bytes: Option<TierFileBytes>,
+    /// Where the filed bytes ended then: a span that a round files between two looks
+    /// is not in that half yet.
+    filed: u64,
     /// `disk_used` at the last recompute — the refusal payload numbers.
     used: u64,
     /// The longest write that adds live bytes among those refused, until a
@@ -957,6 +960,7 @@ impl TieredTable {
     /// [`disk_pressure`](Self::disk_pressure) poll already rides.
     pub fn refresh_disk_admission(&mut self, bytes: TierFileBytes) {
         self.disk_admit.last_tier_bytes = Some(bytes);
+        self.disk_admit.filed = self.live.filed_end();
         if bytes.unlinking == 0 {
             self.live.note_unlinked();
         }
