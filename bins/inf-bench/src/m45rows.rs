@@ -54,6 +54,7 @@ use crate::gaterun::{
     Measurements, env_gate, finish_report, load_gates, median, scrape_cells, spawn_infinityd,
     sum_field,
 };
+use crate::gates::Reader;
 use crate::load::{LoadSpec, run as run_load};
 use crate::node::{NodeFile, RunNodes};
 use crate::resp::{connect, request};
@@ -214,7 +215,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     // a FUA arm on a memory filesystem refuses here.
     let root_fstype =
         crate::gaterun::admit_device_root(flags, std::path::Path::new(&data_root), reference_box)?;
-    let mut m = Measurements::new();
+    let mut m = Measurements::owing(&readers(flags)?);
     if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");
     }
@@ -580,6 +581,51 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
         &artifacts_root,
         &format!("binary {infinityd} · cells {cells} · {replicates} replicates · {arms_note}"),
     )
+}
+
+/// The commands a `gate-run m4.5` covers, whose rows it owes (ADR-0132 A1).
+/// Without an `--only-*` it runs four of them.
+///
+/// # Errors
+/// An unknown name in `--parts`.
+pub(crate) fn readers(flags: &Flags) -> Result<Vec<Reader>, String> {
+    if flags.get("index-memory").is_some() {
+        return Ok(vec![Reader::IndexMemory]);
+    }
+    if flags.bool("only-s17") {
+        return Ok(index_rows::Part::of(flags)?
+            .into_iter()
+            .map(index_rows::Part::reader)
+            .collect());
+    }
+    if flags.bool("only-s14") {
+        return Ok(Vec::new());
+    }
+    if flags.bool("only-s37") {
+        return Ok(if flags.bool("s37-dbsize") || flags.bool("s37-ticketed-del") {
+            Vec::new()
+        } else if flags.bool("s37-shadow") {
+            vec![Reader::S37Shadow]
+        } else if flags.get("s37-cold-read-qd").is_some() {
+            vec![Reader::S37ColdReadQd]
+        } else {
+            vec![Reader::S37Ceiling]
+        });
+    }
+    let alone = [
+        ("only-s27", Reader::S27),
+        ("only-s29", Reader::S29),
+        ("only-s35", Reader::S35),
+        ("only-s36", Reader::S36),
+        ("only-s39b", Reader::S39b),
+        ("only-s39d", Reader::S39d),
+        ("only-s40", Reader::S40),
+        ("only-s42", Reader::S42),
+    ];
+    Ok(match alone.into_iter().find(|(flag, _)| flags.bool(flag)) {
+        Some((_, reader)) => vec![reader],
+        None => vec![Reader::S29, Reader::S27, Reader::S35, Reader::S36],
+    })
 }
 
 /// The node a run's figures come from: the storm row's floats, the indexed

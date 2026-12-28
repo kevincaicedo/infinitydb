@@ -10,6 +10,7 @@ use crate::gaterun::serving::wait_pong;
 
 fn row_gate(row: Row, threshold: f64) -> Gate {
     Gate {
+        reader: crate::gates::Reader::M1EmptyNode,
         id: format!("{row:?}"),
         name: format!("{row:?}"),
         threshold,
@@ -93,7 +94,7 @@ fn the_row_table_names_every_checked_in_row() {
 fn another_topology_withholds_every_row_without_a_spawn() {
     let (bools, values) = crate::gaterun::GATE_RUN_FLAGS;
     let flags = Flags::parse(&[], bools, values).expect("flags");
-    let mut m = Measurements::new();
+    let mut m = Measurements::owing(crate::gates::Reader::ALL);
     run(&flags, &[], &mut m, &crate::node::NodeFile::for_test("/nonexistent/infinityd"), 8, true)
         .expect("withheld, not refused");
     assert!(m.values.is_empty());
@@ -108,7 +109,7 @@ fn another_topology_withholds_every_row_without_a_spawn() {
 fn off_linux_every_row_is_withheld_without_a_spawn() {
     let (bools, values) = crate::gaterun::GATE_RUN_FLAGS;
     let flags = Flags::parse(&[], bools, values).expect("flags");
-    let mut m = Measurements::new();
+    let mut m = Measurements::owing(crate::gates::Reader::ALL);
     run(
         &flags,
         &[],
@@ -289,7 +290,7 @@ fn outcome_fixture(rss: Result<PinnedRss, PinUnproven>, block_bytes_max: u64) ->
 #[test]
 fn publication_sets_exactly_the_checked_rows() {
     let pinned = Ok(PinnedRss { rss_bytes: 80 << 20 });
-    let mut m = Measurements::new();
+    let mut m = Measurements::owing(crate::gates::Reader::ALL);
     publish_rows(&mut m, Tier::Binding, &outcome_fixture(pinned, 4096));
     assert_eq!(m.measured(Row::IdleRss.key()), Some(80.0));
     assert_eq!(m.measured(Row::DataDir.key()), Some(128.0));
@@ -313,7 +314,7 @@ fn a_green_plant_unsets_its_own_row_only() {
             Row::WarmBoot => outcome.plants.boot = verdict,
             Row::IdleCpu => outcome.plants.cpu = verdict,
         }
-        let mut m = Measurements::new();
+        let mut m = Measurements::owing(crate::gates::Reader::ALL);
         m.set(green.key(), 0.0);
         publish_rows(&mut m, Tier::Dev, &outcome);
         for row in Row::ALL {
@@ -325,14 +326,14 @@ fn a_green_plant_unsets_its_own_row_only() {
 #[test]
 fn unproven_preconditions_withhold_their_rows() {
     let unproven = Err(PinUnproven { pinned_bytes: 1, floor_bytes: 2 });
-    let mut m = Measurements::new();
+    let mut m = Measurements::owing(crate::gates::Reader::ALL);
     publish_rows(&mut m, Tier::Dev, &outcome_fixture(unproven, 65_536));
     assert_eq!(m.measured(Row::IdleRss.key()), None, "an unproven pin withholds RSS");
     assert_eq!(m.measured(Row::DataDir.key()), None, "a 64 KiB block withholds the dir row");
     assert_eq!(m.measured(Row::WarmBoot.key()), Some(15.0));
     assert_eq!(m.notes.iter().filter(|note| note.contains("withheld")).count(), 2);
 
-    let mut binding = Measurements::new();
+    let mut binding = Measurements::owing(crate::gates::Reader::ALL);
     publish_rows(&mut binding, Tier::Binding, &outcome_fixture(unproven, 4096));
     assert_eq!(binding.measured(Row::IdleRss.key()), None);
     assert!(!binding.notes.iter().any(|note| note.contains("withheld")), "binding: a failure");
@@ -351,7 +352,7 @@ fn huge_pages_by_the_host_withhold_the_idle_rss_row_alone() {
     for (tier, fails) in [(Tier::Dev, false), (Tier::Binding, true)] {
         let mut outcome = outcome_fixture(Ok(PinnedRss { rss_bytes: 80 << 20 }), 4096);
         outcome.host = Err(NoVerdictReason::Withheld("huge pages [always]".into()));
-        let mut m = Measurements::new();
+        let mut m = Measurements::owing(crate::gates::Reader::ALL);
         publish_rows(&mut m, tier, &outcome);
         for row in Row::ALL {
             assert_eq!(m.measured(row.key()).is_some(), row != Row::IdleRss, "{row:?}");

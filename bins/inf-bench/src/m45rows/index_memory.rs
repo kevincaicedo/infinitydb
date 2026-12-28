@@ -177,7 +177,7 @@ mod tests {
     }
 
     fn bound(log: &str) -> Result<Measurements, String> {
-        let mut m = Measurements::new();
+        let mut m = Measurements::owing(crate::gates::Reader::ALL);
         bind(log, None, &gates(), &mut m).map(|()| m)
     }
 

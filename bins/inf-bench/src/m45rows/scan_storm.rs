@@ -1305,7 +1305,7 @@ fn deviation_line(who: &str, read: &LegRead) -> String {
 /// lines go through `Lines`, printed as each is made, so an arm that fails
 /// leaves every line before it shown beside its `NO VERDICT`.
 pub(crate) fn cmd_scan_storm(args: &[String]) -> u8 {
-    let mut kept = Measurements::new();
+    let mut kept = Measurements::owing(crate::gates::Reader::ALL);
     let mut lines = Lines(&mut kept);
     canary(args, &mut lines).unwrap_or_else(|why| {
         lines.note(format!("NO VERDICT: {why}"));
@@ -1918,7 +1918,7 @@ mod tests {
     /// A canary over two arms already read: every line it printed, in order,
     /// and its exit.
     fn canary_of(leg: Leg, base: &LegRead, candidate: &LegRead) -> (Vec<String>, u8) {
-        let mut m = Measurements::new();
+        let mut m = Measurements::owing(crate::gates::Reader::ALL);
         let run = |side| match side {
             Side::Base => Ok(base.clone()),
             Side::Candidate => Ok(candidate.clone()),
@@ -1976,7 +1976,7 @@ mod tests {
         let judged = |legs: u64, samples: u64| {
             let mut leg = live(0);
             leg.cells[0] = cell(&[(300, samples)], legs, 0);
-            let mut m = Measurements::new();
+            let mut m = Measurements::owing(crate::gates::Reader::ALL);
             judge_leg((0, Tier::Dev), Leg::Live, &leg, &mut Lines(&mut m), &mut 0);
             m.failures().to_vec()
         };
@@ -2012,7 +2012,7 @@ mod tests {
 
     /// A session's failures of one leg, in the order it printed them.
     fn session_fails(leg: Leg, read: &LegRead) -> Vec<String> {
-        let mut m = Measurements::new();
+        let mut m = Measurements::owing(crate::gates::Reader::ALL);
         judge_leg((0, Tier::Dev), leg, read, &mut Lines(&mut m), &mut 0);
         m.failures().to_vec()
     }
@@ -2131,7 +2131,7 @@ mod tests {
     /// which `cmd_scan_storm` prints beside `NO VERDICT`.
     #[test]
     fn a_failed_candidate_arm_leaves_the_base_lines() {
-        let mut m = Measurements::new();
+        let mut m = Measurements::owing(crate::gates::Reader::ALL);
         let run = |side| match side {
             Side::Base => Ok(live(0)),
             Side::Candidate => Err("the candidate's node hung".to_string()),
@@ -2256,7 +2256,7 @@ mod tests {
     fn a_red_beside_an_invalid_stands() {
         let behind = LoadReport { offered: 1_000, sent: 940, ..LoadReport::default() };
         let judged = |read: &LegRead| {
-            let mut m = Measurements::new();
+            let mut m = Measurements::owing(crate::gates::Reader::ALL);
             judge_leg((0, Tier::Dev), Leg::Live, read, &mut Lines(&mut m), &mut 0);
             m.failures().to_vec()
         };
@@ -2307,7 +2307,7 @@ mod tests {
             leg
         };
         let judged = |controls: &[LegRead]| {
-            let mut m = Measurements::new();
+            let mut m = Measurements::owing(crate::gates::Reader::ALL);
             spread(2, controls, &mut Lines(&mut m));
             (m.notes.clone(), m.failures().to_vec())
         };

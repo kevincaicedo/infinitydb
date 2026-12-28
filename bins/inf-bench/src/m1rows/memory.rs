@@ -50,7 +50,7 @@ mod tests {
             [("memory_scope".into(), "node".into()), ("used_memory".into(), bytes.to_string())]
                 .into()
         });
-        let mut measurements = Measurements::new();
+        let mut measurements = Measurements::owing(crate::gates::Reader::ALL);
         record_eviction_memory(&mut measurements, &infos, 1024).unwrap();
         assert!(measurements.notes[0].contains("resident incl. slack/buffers: 104 B"));
     }
@@ -65,7 +65,7 @@ mod tests {
             if let Some(scope) = scope {
                 invalid.insert("memory_scope".into(), scope.into());
             }
-            let mut measurements = Measurements::new();
+            let mut measurements = Measurements::owing(crate::gates::Reader::ALL);
             assert!(
                 record_eviction_memory(&mut measurements, &[valid.clone(), invalid], 1).is_err()
             );
@@ -77,10 +77,27 @@ mod tests {
             if let Some(value) = value {
                 invalid.insert("used_memory".into(), value.into());
             }
-            assert!(record_eviction_memory(&mut Measurements::new(), &[invalid], 1).is_err());
+            assert!(
+                record_eviction_memory(
+                    &mut Measurements::owing(crate::gates::Reader::ALL),
+                    &[invalid],
+                    1
+                )
+                .is_err()
+            );
         }
-        assert!(record_eviction_memory(&mut Measurements::new(), &[], 1).is_err());
-        assert!(record_eviction_memory(&mut Measurements::new(), &[valid], 0).is_err());
+        assert!(
+            record_eviction_memory(&mut Measurements::owing(crate::gates::Reader::ALL), &[], 1)
+                .is_err()
+        );
+        assert!(
+            record_eviction_memory(
+                &mut Measurements::owing(crate::gates::Reader::ALL),
+                &[valid],
+                0
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -99,7 +116,7 @@ mod tests {
                     .into()
                 })
                 .collect();
-            let mut measurements = Measurements::new();
+            let mut measurements = Measurements::owing(crate::gates::Reader::ALL);
             record_eviction_memory(&mut measurements, &infos, 1024).unwrap();
             assert!(measurements.notes[0].contains("resident incl. slack/buffers: 4096 B"));
             assert_eq!(

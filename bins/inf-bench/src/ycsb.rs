@@ -52,6 +52,7 @@ use crate::gaterun::{
     Measurements, ServerGuard, env_gate, finish_report, load_gates, max_field, scrape_cells,
     spawn_infinityd, sum_field,
 };
+use crate::gates::Reader;
 use crate::load::{LoadSpec, make_key, render, run as run_load};
 use crate::m2rows::delta_pct;
 use crate::node::RunNodes;
@@ -1268,6 +1269,82 @@ impl Drop for DataDirGuard {
     }
 }
 
+/// The flags with no value, then every flag.
+pub(crate) const FLAGS: (&[&str], &[&str]) = (
+    &[
+        "unsafe-env",
+        "allow-dirty",
+        "reference-box",
+        "verify-seed",
+        "skip-fill",
+        "fill-only",
+        "named-absent",
+    ],
+    &[
+        "workloads",
+        "distribution",
+        "theta",
+        "mem-budget-mb",
+        "dataset-multiple",
+        "value-size",
+        "duration",
+        "conns",
+        "pipeline",
+        "cells",
+        "pin-start",
+        "seed",
+        "data-root",
+        "infinityd-bin",
+        "artifacts-root",
+        "gates",
+        "unsafe-env",
+        "allow-dirty",
+        "reference-box",
+        "verify-seed",
+        // Soak/attach mode (M4-S23): drive an already-running node.
+        "attach-port",
+        "ns",
+        "skip-fill",
+        "fill-only",
+        "named-absent",
+        // Hot-set gate (ADR-0071 D3): the RAM-resident reference leg's
+        // gate-run dir (or its mem-hit.tsv) to compare against.
+        "hot-set-reference",
+    ],
+);
+
+/// The cold-read p99 of a run is its worst row's worst cell. A row where no cell read a cold record
+/// gives none: the gate is an upper bound, which a zero would pass with nothing read.
+fn read_cold_p99(m: &mut Measurements, scrape: &[std::collections::BTreeMap<String, String>]) {
+    let row = scrape
+        .iter()
+        .filter_map(|cell| cell.get("tiering_cold_p99_us")?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0) as f64
+        / 1000.0;
+    let before = m.values.get("ycsb:cold_read_p99_ms").copied().unwrap_or(0.0);
+    if row > before {
+        m.set("ycsb:cold_read_p99_ms", row);
+    }
+}
+
+/// The commands a `ycsb` run covers, whose rows it owes (ADR-0132 A1). A fill
+/// reads nothing, a run told that no tier is there has no tiered row, and the
+/// leg whose dataset fits its memory is the reference of another run's.
+pub(crate) fn readers(flags: &Flags) -> Result<Vec<Reader>, String> {
+    if flags.bool("fill-only")
+        || flags.bool("named-absent")
+        || flags.u64_or("dataset-multiple", 10)? <= 1
+    {
+        return Ok(Vec::new());
+    }
+    let mut covered = vec![Reader::Ycsb];
+    if flags.get("hot-set-reference").is_some() {
+        covered.push(Reader::YcsbHotSet);
+    }
+    Ok(covered)
+}
+
 /// `inf-bench ycsb` — see the module doc. Artifacts default to
 /// `.artifacts/m4/s22`.
 #[allow(
@@ -1275,49 +1352,7 @@ impl Drop for DataDirGuard {
     reason = "shape: orchestration script: linear rows, not branchy logic"
 )]
 pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
-    let flags = Flags::parse(
-        args,
-        &[
-            "unsafe-env",
-            "allow-dirty",
-            "reference-box",
-            "verify-seed",
-            "skip-fill",
-            "fill-only",
-            "named-absent",
-        ],
-        &[
-            "workloads",
-            "distribution",
-            "theta",
-            "mem-budget-mb",
-            "dataset-multiple",
-            "value-size",
-            "duration",
-            "conns",
-            "pipeline",
-            "cells",
-            "pin-start",
-            "seed",
-            "data-root",
-            "infinityd-bin",
-            "artifacts-root",
-            "gates",
-            "unsafe-env",
-            "allow-dirty",
-            "reference-box",
-            "verify-seed",
-            // Soak/attach mode (M4-S23): drive an already-running node.
-            "attach-port",
-            "ns",
-            "skip-fill",
-            "fill-only",
-            "named-absent",
-            // Hot-set gate (ADR-0071 D3): the RAM-resident reference leg's
-            // gate-run dir (or its mem-hit.tsv) to compare against.
-            "hot-set-reference",
-        ],
-    )?;
+    let flags = Flags::parse(args, FLAGS.0, FLAGS.1)?;
     let gates_list = load_gates(&flags, "m4")?;
     let artifacts_root = flags.str_or("artifacts-root", ".artifacts/m4/s22");
     let workloads = flags.str_or("workloads", "a,b,c,d,e,f");
@@ -1351,7 +1386,7 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
 
     let dataset_bytes = mem_budget_mb * (1 << 20) * dataset_multiple;
     let keys = (dataset_bytes / value_size as u64).max(100);
-    let mut m = Measurements::new();
+    let mut m = Measurements::owing(&readers(&flags)?);
 
     // Preamble (ADR-0025 D3): every adaptation named before any number.
     m.note("harness: inf-bench ycsb — memtier cannot drive a 10× RAM zipfian tier workload (§6)");
@@ -1610,14 +1645,7 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
         m.row_write_amp(&format!("{} · blob: {}", disposition.render(), blob.render()));
         // Cold-read gate source (tiered rows only, worst loaded row).
         if tiered_live {
-            let cold_p99_us = scrape
-                .iter()
-                .filter_map(|cells| cells.get("tiering_cold_p99_us"))
-                .filter_map(|v| v.parse::<u64>().ok())
-                .max()
-                .unwrap_or(0);
-            let worst = m.values.get("ycsb:cold_read_p99_ms").copied().unwrap_or(0.0);
-            m.set("ycsb:cold_read_p99_ms", worst.max(cold_p99_us as f64 / 1000.0));
+            read_cold_p99(&mut m, &scrape);
         }
         // §19 saturation disposition: once per run at the shared config
         // (the mixed-audit probe shape), on the first zipfian row.
@@ -1996,7 +2024,7 @@ mod tests {
             "ycsb-a-zipfian".to_string(),
             RefRow { p50_us: 80, p99_us: 80, p999_us: 80, eligible: true },
         );
-        let mut m = Measurements::new();
+        let mut m = Measurements::owing(Reader::ALL);
         let this = LegConfig { conns: 8, pipeline: 1, value_size: 1024 };
         let other = LegConfig { conns: 8, pipeline: 8, value_size: 1024 };
         let (note, _) = compare_hot_set(&mut m, &mem_hits, &reference, Some(other), &this, "ref");
@@ -2006,6 +2034,21 @@ mod tests {
         let (note, _) = compare_hot_set(&mut m, &mem_hits, &reference, Some(this), &this, "ref");
         assert!(note.contains("1 row(s) compared"), "{note}");
         assert!(m.values.contains_key("ycsb:hot_set_p50_delta_pct"));
+    }
+
+    #[test]
+    fn a_run_with_no_cold_read_has_no_cold_figure() {
+        let cell = |p99: &str| {
+            std::collections::BTreeMap::from([("tiering_cold_p99_us".to_string(), p99.to_string())])
+        };
+        let mut m = Measurements::owing(&[Reader::Ycsb]);
+        let read = |m: &Measurements| m.values.get("ycsb:cold_read_p99_ms").copied();
+        read_cold_p99(&mut m, &[cell("0"), cell("0")]);
+        assert_eq!(read(&m), None, "zero would pass the gate");
+        read_cold_p99(&mut m, &[cell("0"), cell("1700"), cell("900")]);
+        assert_eq!(read(&m), Some(1.7), "the worst cell");
+        read_cold_p99(&mut m, &[cell("1100")]);
+        assert_eq!(read(&m), Some(1.7), "the worst row");
     }
 
     #[test]

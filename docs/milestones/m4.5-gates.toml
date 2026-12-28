@@ -32,6 +32,7 @@ comparator = ">="
 unit = "x (ops/s ratio across 4x conns)"
 tier = "linux-reference-box"
 source = "s29:tiered_scaling_slope_x"
+reader = "gate-run m4.5 --only-s29"
 measured_by = "gate-run m4.5 tiered-always-scaling row, median of replicates"
 
 [[gate]]
@@ -42,6 +43,7 @@ comparator = ">="
 unit = "x (tiered ops/s / flat ops/s, same node+session)"
 tier = "linux-reference-box"
 source = "s29:tiered_flat_ratio_c64"
+reader = "gate-run m4.5 --only-s29"
 measured_by = "gate-run m4.5 tiered-always-scaling row, median of replicates"
 
 [[gate]]
@@ -52,6 +54,7 @@ comparator = ">="
 unit = "x (tiered ops/s / flat ops/s, same node+session)"
 tier = "linux-reference-box"
 source = "s29:tiered_flat_ratio_c256"
+reader = "gate-run m4.5 --only-s29"
 measured_by = "gate-run m4.5 tiered-always-scaling row, median of replicates"
 
 [[gate]]
@@ -62,6 +65,7 @@ comparator = "<="
 unit = "x (tiered p99 / flat p99 — pre-fix read ~40x)"
 tier = "linux-reference-box"
 source = "s29:tiered_flat_p99_ratio_c256"
+reader = "gate-run m4.5 --only-s29"
 measured_by = "gate-run m4.5 tiered-always-scaling row, median of replicates"
 
 [[gate]]
@@ -72,6 +76,7 @@ comparator = "<="
 unit = "% of operations (ADR-0081 D5: pacing, not refusal)"
 tier = "linux-reference-box"
 source = "s27:busy_refusals_pct"
+reader = "gate-run m4.5 --only-s27"
 measured_by = "gate-run m4.5 durable-write-backpressure row, both leg-sets (provoked --log-staging-mib 1 set + default-staging D5 set)"
 
 [[gate]]
@@ -82,6 +87,7 @@ comparator = ">="
 unit = "x (the finding's signature was 2.4x monotonic decay)"
 tier = "linux-reference-box"
 source = "s27:write_repeat_decay_x"
+reader = "gate-run m4.5 --only-s27"
 measured_by = "gate-run m4.5 durable-write-backpressure row, default-staging D5 leg-set (ADR-0081 D5 shape)"
 
 # The 50 ms bar binds at the comparators' offered rate (ADR-0088 D9), which
@@ -97,6 +103,7 @@ unit = "ms (disclosed at saturation; ADR-0088 D9 binds 50 ms at the offered rate
 tier = "linux-reference-box"
 informational = true
 source = "s27:max_ms"
+reader = "gate-run m4.5 --only-s27"
 measured_by = "gate-run m4.5 durable-write-backpressure row, default-staging D5 leg-set (ADR-0081 D5 shape)"
 
 # M4.5-S35 (ADR-0087 D8, 2026-08-21) — the frame-pipeline row. The
@@ -119,6 +126,7 @@ comparator = "<="
 unit = "x (client p50 / barrier p50; target 1.2 + 0.1-window loop overhead — K = 1 reads ~1.85)"
 tier = "linux-reference-box"
 source = "s35:p50_over_barrier_x"
+reader = "gate-run m4.5 --only-s35"
 measured_by = "gate-run m4.5 frame-pipeline row, median of replicates, N cells, 32 conns closed-loop"
 
 # Amended 2026-08-22 (ADR-0087 D8, third amendment — recorded before the
@@ -157,6 +165,7 @@ comparator = "<="
 unit = "x (N-cell barrier p50 / 1-cell barrier p50 at 32 conns, per-replicate median; FLUSH read ~1.8, FUA read 1.35–1.54 at every K on 08-22 — qd4 vs qd1 on the device)"
 tier = "linux-reference-box"
 source = "s35:multi_vs_one_cell_barrier_x"
+reader = "gate-run m4.5 --only-s35"
 measured_by = "gate-run m4.5 frame-pipeline row, median of per-replicate ratios (1-cell leg interleaved)"
 informational = true
 
@@ -168,6 +177,7 @@ comparator = "<="
 unit = "x (N-cell p50 / 1-cell p50 at 32 conns, per-replicate median on the 0.4 % client histogram; FLUSH read 1.8, FUA K = 1 1.45, K = 3 1.25–1.38 on the 3 % instrument)"
 tier = "linux-reference-box"
 source = "s35:multi_vs_one_cell_p50_x"
+reader = "gate-run m4.5 --only-s35"
 measured_by = "gate-run m4.5 frame-pipeline row, median of per-replicate ratios (1-cell leg interleaved)"
 informational = true
 
@@ -193,6 +203,7 @@ comparator = ">="
 unit = "% of one core (400 = four cells flat out; pre-S36 read 123–185)"
 tier = "linux-reference-box"
 source = "s36:server_cpu_pct"
+reader = "gate-run m4.5 --only-s36"
 measured_by = "gate-run m4.5 device-budget row, /proc/<pid>/stat across the closed-loop device leg"
 
 [[gate]]
@@ -203,6 +214,7 @@ comparator = ">="
 unit = "x (device arm ops/s / tmpfs control ops/s, same binary, same session)"
 tier = "linux-reference-box"
 source = "s36:everysec_vs_tmpfs_x"
+reader = "gate-run m4.5 --only-s36"
 measured_by = "gate-run m4.5 device-budget row, closed-loop legs on both roots"
 
 # Amended 2026-08-21 with the first S36 campaign's evidence (L10 — the
@@ -221,6 +233,7 @@ comparator = "<="
 unit = "milli-x (ADR-0088 D4: interval = α × last checkpoint ⇒ checkpoint ≤ log / α; UNDEFINED until a checkpoint publishes)"
 tier = "linux-reference-box"
 source = "s36:checkpoint_over_log_milli"
+reader = "gate-run m4.5 --only-s36"
 measured_by = "gate-run m4.5 device-budget row, INFO persistence scrape at the end of the device leg (cells summed)"
 
 [[gate]]
@@ -232,6 +245,7 @@ unit = "milli-x ((log frames + checkpoint + MANIFEST bytes) / encoded record byt
 tier = "any"
 informational = true
 source = "s36:write_amp_milli_log_checkpoint"
+reader = "gate-run m4.5 --only-s36"
 measured_by = "gate-run m4.5 device-budget row, INFO persistence scrape at the end of the device leg (worst cell)"
 
 [[gate]]
@@ -242,6 +256,7 @@ comparator = "<="
 unit = "ms (ADR-0081 D5 bar at an offered rate; latency from the intended send instant)"
 tier = "linux-reference-box"
 source = "s36:max_ms_offered_rate"
+reader = "gate-run m4.5 --only-s36"
 measured_by = "gate-run m4.5 device-budget row, offered-rate leg (--offered-ops, pipeline 16)"
 
 # M4.5-S39b (ADR-0090 D6 as amended, 2026-08-22) — the segment-recycling
@@ -269,6 +284,7 @@ comparator = "<="
 unit = "x (Δzero_fill_bytes / Δlog_frame_bytes after the first generation, per-replicate median; baseline ≈ 1.0; > 0.3 = falsifier (a))"
 tier = "linux-reference-box"
 source = "s39b:warmed_zero_fill_share_arm"
+reader = "gate-run m4.5 --only-s39b"
 measured_by = "gate-run m4.5 --only-s39b, warmed window (end − first-generation snapshot), N cells, 32 conns closed-loop always"
 
 [[gate]]
@@ -279,6 +295,7 @@ comparator = "<="
 unit = "segments (Δrotations − Δrecycled, worst cell, per-replicate median; ADR-0090 D6: recycled ≥ rotations − 2)"
 tier = "linux-reference-box"
 source = "s39b:recycle_deficit_per_cell"
+reader = "gate-run m4.5 --only-s39b"
 measured_by = "gate-run m4.5 --only-s39b, warmed window"
 
 [[gate]]
@@ -289,6 +306,7 @@ comparator = "<="
 unit = "percentage points (|arm − baseline| warmed log_padding_pct, per-replicate median; recycling must not touch the 2.2-record frame's block)"
 tier = "linux-reference-box"
 source = "s39b:padding_delta_pts"
+reader = "gate-run m4.5 --only-s39b"
 measured_by = "gate-run m4.5 --only-s39b, warmed window"
 
 [[gate]]
@@ -299,6 +317,7 @@ comparator = "<="
 unit = "x (arm / baseline, per-replicate median; falsifier (b): the rename or the residue read costs loop latency)"
 tier = "linux-reference-box"
 source = "s39b:always_c32_p50_x"
+reader = "gate-run m4.5 --only-s39b"
 measured_by = "gate-run m4.5 --only-s39b, whole write leg"
 
 [[gate]]
@@ -309,6 +328,7 @@ comparator = "<="
 unit = "x (arm / baseline, per-replicate median)"
 tier = "linux-reference-box"
 source = "s39b:always_c32_p99_x"
+reader = "gate-run m4.5 --only-s39b"
 measured_by = "gate-run m4.5 --only-s39b, whole write leg"
 
 [[gate]]
@@ -319,6 +339,7 @@ comparator = ">="
 unit = "x (arm / baseline GET ops/s at 64 conns × pipeline 16, per-replicate median)"
 tier = "linux-reference-box"
 source = "s39b:read_c64p16_x"
+reader = "gate-run m4.5 --only-s39b"
 measured_by = "gate-run m4.5 --only-s39b, read leg after the write leg"
 
 # Recovery is exactly one first boot per fresh crashed workload image. The
@@ -334,6 +355,7 @@ comparator = "<="
 unit = "x (arm / baseline seconds from first process launch to loading:0 after SIGKILL and --leg-idle-s, per-replicate median; falsifier (c): the residue scan is not O(frame))"
 tier = "linux-reference-box"
 source = "s39b:recovery_time_x"
+reader = "gate-run m4.5 --only-s39b"
 measured_by = "gate-run m4.5 --only-s39b, one first boot per fresh crashed image after the drive-state idle"
 
 [[gate]]
@@ -344,6 +366,7 @@ comparator = ">="
 unit = "rotations (min over cells and arms, per-replicate min; ADR-0090 D6 asks ≥ 8)"
 tier = "linux-reference-box"
 source = "s39b:rotations_per_cell_min"
+reader = "gate-run m4.5 --only-s39b"
 measured_by = "gate-run m4.5 --only-s39b"
 
 # ADR-0090 D9 (A9, 2026-08-22): the pool wait's row reads the S39b row
@@ -360,6 +383,7 @@ comparator = ">="
 unit = "share (Δrecycle_waits_satisfied / Δ(satisfied + expired), warmed; ADR-0090 A9: waits end predominantly satisfied; absent when no wait ended)"
 tier = "linux-reference-box"
 source = "s39b:wait_satisfied_share_arm"
+reader = "gate-run m4.5 --only-s39b"
 measured_by = "gate-run m4.5 --only-s39b --s39b-baseline wait-off, warmed window"
 
 [[gate]]
@@ -370,6 +394,7 @@ comparator = "<="
 unit = "rotations (cumulative at leg end, summed over cells, max over replicates; ADR-0090 D9 falsifier: the deferred fill missed the rotation)"
 tier = "linux-reference-box"
 source = "s39b:rotations_unzeroed_arm_max"
+reader = "gate-run m4.5 --only-s39b"
 measured_by = "gate-run m4.5 --only-s39b"
 
 [[gate]]
@@ -380,6 +405,7 @@ comparator = "<="
 unit = "preallocs (cumulative at leg end, summed over cells, max over replicates; a blocking prealloc on the loop — the wait must never cause one)"
 tier = "linux-reference-box"
 source = "s39b:inline_preallocs_arm_max"
+reader = "gate-run m4.5 --only-s39b"
 measured_by = "gate-run m4.5 --only-s39b"
 
 [[gate]]
@@ -390,6 +416,7 @@ comparator = "<="
 unit = "failures (cumulative at leg end, summed over cells, max over replicates; ENOSPC is discovered at the bound with 3/4 of the segment as headroom)"
 tier = "linux-reference-box"
 source = "s39b:prealloc_failures_arm_max"
+reader = "gate-run m4.5 --only-s39b"
 measured_by = "gate-run m4.5 --only-s39b"
 
 [[gate]]
@@ -400,6 +427,7 @@ comparator = "<="
 unit = "x (Δ(log + zero-fill + ckpt + MANIFEST) / Δlog_frame_bytes, warmed; baseline ≈ 2.2 with the zero-fill term)"
 tier = "linux-reference-box"
 source = "s39b:host_bytes_per_log_byte_arm"
+reader = "gate-run m4.5 --only-s39b"
 measured_by = "gate-run m4.5 --only-s39b, warmed window"
 informational = true
 
@@ -411,6 +439,7 @@ comparator = "<="
 unit = "x (Δsectors_written × 512 / Δlog_frame_bytes, warmed; /sys/block/<dev>/stat — journal + metadata included, NAND amplification not)"
 tier = "linux-reference-box"
 source = "s39b:device_bytes_per_log_byte_arm"
+reader = "gate-run m4.5 --only-s39b"
 measured_by = "gate-run m4.5 --only-s39b --device-stat <dev>, warmed window"
 informational = true
 
@@ -430,6 +459,7 @@ comparator = "<="
 unit = "x (recover_total_us on the slowest cell, arm ÷ baseline, per-replicate median; diagnostic — the per-phase ratios name the term)"
 tier = "linux-reference-box"
 source = "s39d:recovery_total_x"
+reader = "gate-run m4.5 --only-s39d"
 measured_by = "gate-run m4.5 --only-s39d, one first boot per fresh crashed fixed-work image after the drive-state idle"
 informational = true
 
@@ -441,6 +471,7 @@ comparator = "<="
 unit = "s (process launch to loading:0 on every cell, arm, per-replicate median; the dataset is the row's fixed work, disclosed in the report)"
 tier = "linux-reference-box"
 source = "s39d:recovery_first_boot_s_arm"
+reader = "gate-run m4.5 --only-s39d"
 measured_by = "gate-run m4.5 --only-s39d"
 
 [[gate]]
@@ -451,6 +482,7 @@ comparator = ">="
 unit = "1 = every replicate pair recovered warm + tail records on both arms, 0 = a pair did not (the row is then not fixed-work)"
 tier = "linux-reference-box"
 source = "s39d:records_recovered_match"
+reader = "gate-run m4.5 --only-s39d"
 measured_by = "gate-run m4.5 --only-s39d, INFO recover_records summed over cells after loading:0"
 
 [[gate]]
@@ -461,6 +493,7 @@ comparator = "<="
 unit = "x (Σcells recover_audit_us arm ÷ baseline, per-replicate median; residue is decoded and CRC-validated where zeros are skipped word-wise)"
 tier = "linux-reference-box"
 source = "s39d:phase_audit_x"
+reader = "gate-run m4.5 --only-s39d"
 measured_by = "gate-run m4.5 --only-s39d"
 informational = true
 
@@ -478,6 +511,7 @@ comparator = "<="
 unit = "ms (client max from the intended send instant, 32 conns pipeline 1 at 100 k offered over 1 M keys, worst of --replicates legs)"
 tier = "linux-reference-box"
 source = "s40:max_ms_worst"
+reader = "gate-run m4.5 --only-s40"
 measured_by = "gate-run m4.5 --only-s40"
 
 [[gate]]
@@ -488,6 +522,7 @@ comparator = ">="
 unit = "x (achieved ops/s ÷ offered, min over legs)"
 tier = "linux-reference-box"
 source = "s40:offered_rate_achieved_x_min"
+reader = "gate-run m4.5 --only-s40"
 measured_by = "gate-run m4.5 --only-s40"
 
 [[gate]]
@@ -498,6 +533,7 @@ comparator = "<="
 unit = "seconds (per-second client maxima; an isolated event reads 1, a regime reads many)"
 tier = "linux-reference-box"
 source = "s40:seconds_over_50ms_total"
+reader = "gate-run m4.5 --only-s40"
 measured_by = "gate-run m4.5 --only-s40"
 informational = true
 
@@ -516,6 +552,7 @@ comparator = ">="
 unit = "x (B ÷ A ops/s on the beyond-RAM tiered always write leg, per-replicate median; B unsound)"
 tier = "linux-reference-box"
 source = "s37:ceiling_ops_x_c256"
+reader = "gate-run m4.5 --only-s37"
 measured_by = "gate-run m4.5 --only-s37 (bench-diagnostics binary)"
 informational = true
 
@@ -527,6 +564,7 @@ comparator = ">="
 unit = "x (A ÷ B p99, per-replicate median; B unsound)"
 tier = "linux-reference-box"
 source = "s37:ceiling_p99_gain_x_c256"
+reader = "gate-run m4.5 --only-s37"
 measured_by = "gate-run m4.5 --only-s37 (bench-diagnostics binary)"
 informational = true
 
@@ -538,6 +576,7 @@ comparator = ">="
 unit = "share (blind_overwrites_ceiling ÷ SETs, arm B at 256 conns, per-replicate median)"
 tier = "linux-reference-box"
 source = "s37:blind_share_arm_b_c256"
+reader = "gate-run m4.5 --only-s37"
 measured_by = "gate-run m4.5 --only-s37 (bench-diagnostics binary)"
 
 # M4.5-S37 step 2's first discriminator (plan S37, 2026-08-23; harness
@@ -554,6 +593,7 @@ comparator = ">="
 unit = "x (arm ÷ baseline ops/s on the beyond-RAM tiered always write leg, per-replicate median; the ledger reads it against the ceiling's gap)"
 tier = "linux-reference-box"
 source = "s37:qd_wide_ops_x_c256"
+reader = "gate-run m4.5 --only-s37 --s37-cold-read-qd"
 measured_by = "gate-run m4.5 --only-s37 --s37-cold-read-qd <base>,...,<widest>"
 informational = true
 
@@ -565,6 +605,7 @@ comparator = "<="
 unit = "x (arm ÷ baseline p99, per-replicate median)"
 tier = "linux-reference-box"
 source = "s37:qd_wide_p99_x_c256"
+reader = "gate-run m4.5 --only-s37 --s37-cold-read-qd"
 measured_by = "gate-run m4.5 --only-s37 --s37-cold-read-qd <base>,...,<widest>"
 informational = true
 
@@ -576,6 +617,7 @@ comparator = ">="
 unit = "device reads in flight at the p99 issue (INFO cold_read_qd_p99, worst cell, whole-session histogram — carries the c64 leg's samples)"
 tier = "linux-reference-box"
 source = "s37:qd_base_cold_qd_p99_c256"
+reader = "gate-run m4.5 --only-s37 --s37-cold-read-qd"
 measured_by = "gate-run m4.5 --only-s37 --s37-cold-read-qd"
 informational = true
 
@@ -595,6 +637,7 @@ comparator = "<="
 unit = "s (spawn to first accepted connection, first − second, per-replicate median)"
 tier = "linux-reference-box"
 source = "s42:probe_overhead_s"
+reader = "gate-run m4.5 --only-s42"
 measured_by = "gate-run m4.5 --only-s42"
 
 [[gate]]
@@ -605,6 +648,7 @@ comparator = ">="
 unit = "1 = every replicate, 0 = a replicate did not"
 tier = "linux-reference-box"
 source = "s42:first_boot_probed"
+reader = "gate-run m4.5 --only-s42"
 measured_by = "gate-run m4.5 --only-s42"
 
 [[gate]]
@@ -615,6 +659,7 @@ comparator = ">="
 unit = "1 = every replicate, 0 = a replicate did not"
 tier = "linux-reference-box"
 source = "s42:second_boot_from_file"
+reader = "gate-run m4.5 --only-s42"
 measured_by = "gate-run m4.5 --only-s42"
 
 [[gate]]
@@ -625,6 +670,7 @@ comparator = ">="
 unit = "io_properties_schema (INFO)"
 tier = "linux-reference-box"
 source = "s42:schema"
+reader = "gate-run m4.5 --only-s42"
 measured_by = "gate-run m4.5 --only-s42"
 
 [[gate]]
@@ -635,6 +681,7 @@ comparator = "<="
 unit = "x (client p50 / barrier p50 of the class the probe chose; S35's bar)"
 tier = "linux-reference-box"
 source = "s42:p50_over_barrier_x"
+reader = "gate-run m4.5 --only-s42"
 measured_by = "gate-run m4.5 --only-s42"
 
 [[gate]]
@@ -645,6 +692,7 @@ comparator = ">="
 unit = "ops/s (32 conns closed loop, per-replicate median)"
 tier = "linux-reference-box"
 source = "s42:always_c32_ops_per_sec"
+reader = "gate-run m4.5 --only-s42"
 measured_by = "gate-run m4.5 --only-s42"
 informational = true
 
@@ -661,6 +709,7 @@ comparator = ">="
 unit = "GB/s per cell (recover_replay_bytes ÷ recover_replay_us on the slowest cell, per-replicate median)"
 tier = "linux-reference-box"
 source = "s39d:replay_gbps_per_cell_arm"
+reader = "gate-run m4.5 --only-s39d"
 measured_by = "gate-run m4.5 --only-s39d"
 informational = true
 
@@ -672,6 +721,7 @@ comparator = ">="
 unit = "GB/s per cell (same statistic, baseline arm)"
 tier = "linux-reference-box"
 source = "s39d:replay_gbps_per_cell_base"
+reader = "gate-run m4.5 --only-s39d"
 measured_by = "gate-run m4.5 --only-s39d"
 informational = true
 
@@ -687,6 +737,7 @@ comparator = ">="
 unit = "x (B ÷ A ops/s, per-replicate median)"
 tier = "linux-reference-box"
 source = "s37:shadow_ops_x_c256"
+reader = "gate-run m4.5 --only-s37 --s37-shadow"
 measured_by = "gate-run m4.5 --only-s37 --s37-shadow"
 informational = true
 
@@ -698,6 +749,7 @@ comparator = "<="
 unit = "x (B ÷ A p50, per-replicate median)"
 tier = "linux-reference-box"
 source = "s37:shadow_p50_x_c256"
+reader = "gate-run m4.5 --only-s37 --s37-shadow"
 measured_by = "gate-run m4.5 --only-s37 --s37-shadow"
 informational = true
 
@@ -709,6 +761,7 @@ comparator = "<="
 unit = "share (every fallback reason summed ÷ SETs, arm B, per-replicate median)"
 tier = "linux-reference-box"
 source = "s37:shadow_fallback_share_b_c256"
+reader = "gate-run m4.5 --only-s37 --s37-shadow"
 measured_by = "gate-run m4.5 --only-s37 --s37-shadow"
 informational = true
 
@@ -733,6 +786,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries"
 tier = "any"
 source = "idxmem:fixed8_random"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -743,6 +797,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries"
 tier = "any"
 source = "idxmem:fixed8_key"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -753,6 +808,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries"
 tier = "any"
 source = "idxmem:var16_random"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -763,6 +819,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries"
 tier = "any"
 source = "idxmem:var16_key"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -773,6 +830,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries"
 tier = "any"
 source = "idxmem:len9"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -783,6 +841,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries"
 tier = "any"
 source = "idxmem:len12"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -793,6 +852,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries"
 tier = "any"
 source = "idxmem:len13"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -803,6 +863,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries"
 tier = "any"
 source = "idxmem:len16"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -813,6 +874,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries"
 tier = "any"
 source = "idxmem:len21"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -823,6 +885,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries"
 tier = "any"
 source = "idxmem:len24"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -833,6 +896,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries"
 tier = "any"
 source = "idxmem:len29"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -843,6 +907,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries"
 tier = "any"
 source = "idxmem:len48"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -853,6 +918,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries"
 tier = "any"
 source = "idxmem:len56"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -863,6 +929,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries"
 tier = "any"
 source = "idxmem:len73"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -873,6 +940,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries"
 tier = "any"
 source = "idxmem:len137"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -883,6 +951,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries"
 tier = "any"
 source = "idxmem:len416"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -893,6 +962,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries (or the heap's capacity)"
 tier = "any"
 source = "idxmem:len521"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -903,6 +973,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries (or the heap's capacity)"
 tier = "any"
 source = "idxmem:len925"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -913,6 +984,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries (or the heap's capacity)"
 tier = "any"
 source = "idxmem:len957"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -923,6 +995,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries (or the heap's capacity)"
 tier = "any"
 source = "idxmem:len1017"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -933,6 +1006,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries"
 tier = "any"
 source = "idxmem:shared137x64"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -943,6 +1017,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries (or the heap's capacity)"
 tier = "any"
 source = "idxmem:shared957x256"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -953,6 +1028,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries (or the heap's capacity)"
 tier = "any"
 source = "idxmem:shared1017x1000"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -963,6 +1039,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries"
 tier = "any"
 source = "idxmem:docs73x64_random"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -973,6 +1050,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries"
 tier = "any"
 source = "idxmem:docs73x64_arrival"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -983,6 +1061,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries (or the heap's capacity)"
 tier = "any"
 source = "idxmem:docs1017x64_random"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -993,6 +1072,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries (or the heap's capacity)"
 tier = "any"
 source = "idxmem:docs1017x64_arrival"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -1003,6 +1083,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries (or the heap's capacity)"
 tier = "any"
 source = "idxmem:mixed"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 
 [[gate]]
@@ -1013,6 +1094,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries"
 tier = "any"
 source = "idxmem:docs73x64_random_ascending"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 informational = true
 
@@ -1024,6 +1106,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries"
 tier = "any"
 source = "idxmem:docs73x64_arrival_ascending"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 informational = true
 
@@ -1035,6 +1118,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries (or the heap's capacity)"
 tier = "any"
 source = "idxmem:docs1017x64_random_ascending"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 informational = true
 
@@ -1046,6 +1130,7 @@ comparator = "<="
 unit = "B of overhead an entry at 10M entries (or the heap's capacity)"
 tier = "any"
 source = "idxmem:docs1017x64_arrival_ascending"
+reader = "gate-run m4.5 --index-memory"
 measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
 informational = true
 
@@ -1070,6 +1155,7 @@ comparator = "<="
 unit = "ns of a cell a pair, all in"
 tier = "linux-reference-box"
 source = "index-rows:idx_pair_ns_1"
+reader = "gate-run m4.5 --only-s17 --parts writes"
 measured_by = "gate-run m4.5 --only-s17, median of replicates"
 
 [[gate]]
@@ -1080,6 +1166,7 @@ comparator = "<="
 unit = "ns of a cell a pair, all in"
 tier = "linux-reference-box"
 source = "index-rows:idx_pair_ns_4"
+reader = "gate-run m4.5 --only-s17 --parts writes"
 measured_by = "gate-run m4.5 --only-s17, median of replicates"
 
 # What a statement costs over the wire, on one node of eight cells that holds
@@ -1100,6 +1187,7 @@ comparator = "<="
 unit = "x (p50 ratio at 10^4 requests/s, one driver)"
 tier = "linux-reference-box"
 source = "index-rows:ql_point_p50_x"
+reader = "gate-run m4.5 --only-s17 --parts queries"
 measured_by = "gate-run m4.5 --only-s17, median of replicates"
 
 [[gate]]
@@ -1110,6 +1198,7 @@ comparator = "<"
 unit = "ms (from the slot a request was due at)"
 tier = "linux-reference-box"
 source = "index-rows:ql_point_p99_ms"
+reader = "gate-run m4.5 --only-s17 --parts queries"
 measured_by = "gate-run m4.5 --only-s17, median of replicates"
 
 [[gate]]
@@ -1120,6 +1209,7 @@ comparator = ">="
 unit = "statements/s completed of 5.25 x 10^5 offered"
 tier = "linux-reference-box"
 source = "index-rows:ql_point_rate"
+reader = "gate-run m4.5 --only-s17 --parts queries"
 measured_by = "gate-run m4.5 --only-s17, median of replicates"
 
 [[gate]]
@@ -1130,6 +1220,7 @@ comparator = ">="
 unit = "statements/s completed of 25,200 offered"
 tier = "linux-reference-box"
 source = "index-rows:ql_equality_rate"
+reader = "gate-run m4.5 --only-s17 --parts queries"
 measured_by = "gate-run m4.5 --only-s17, median of replicates"
 
 [[gate]]
@@ -1140,6 +1231,7 @@ comparator = ">="
 unit = "pages/s completed of 6,060 offered"
 tier = "linux-reference-box"
 source = "index-rows:ql_pages_c8"
+reader = "gate-run m4.5 --only-s17 --parts queries"
 measured_by = "gate-run m4.5 --only-s17, median of replicates"
 
 [[gate]]
@@ -1150,6 +1242,7 @@ comparator = "<="
 unit = "ms (from the slot a page was due at)"
 tier = "linux-reference-box"
 source = "index-rows:ql_page_p99_c8_ms"
+reader = "gate-run m4.5 --only-s17 --parts queries"
 measured_by = "gate-run m4.5 --only-s17, median of replicates"
 
 [[gate]]
@@ -1160,6 +1253,7 @@ comparator = "<="
 unit = "ms (from the slot a page was due at)"
 tier = "linux-reference-box"
 source = "index-rows:ql_page_p99_c1_ms"
+reader = "gate-run m4.5 --only-s17 --parts one-cell"
 measured_by = "gate-run m4.5 --only-s17, median of replicates"
 
 # Building an index over a populated namespace: 8 x 10^6 documents of 200 B on
@@ -1177,6 +1271,7 @@ comparator = ">="
 unit = "entries/s a cell"
 tier = "linux-reference-box"
 source = "index-rows:idx_backfill_rate"
+reader = "gate-run m4.5 --only-s17 --parts backfill"
 measured_by = "gate-run m4.5 --only-s17, median of builds"
 
 [[gate]]
@@ -1187,6 +1282,7 @@ comparator = "<"
 unit = "ms (from the slot a request was due at)"
 tier = "linux-reference-box"
 source = "index-rows:idx_backfill_fg_p999_ms"
+reader = "gate-run m4.5 --only-s17 --parts backfill"
 measured_by = "gate-run m4.5 --only-s17, every build pooled"
 
 # The boot of a node that holds the corpus on its log: 10^7 documents of 1 KiB
@@ -1204,4 +1300,5 @@ comparator = "<"
 unit = "s (from the spawn until every cell serves)"
 tier = "linux-reference-box"
 source = "index-rows:idx_recovery_boot_s"
+reader = "gate-run m4.5 --only-s17 --parts boot"
 measured_by = "gate-run m4.5 --only-s17 --parts boot, median of boots"

@@ -178,14 +178,14 @@ fn each_row_reads_the_leg_of_its_own_load() {
     };
     let legs = [own(Row::LoadM0), own(Row::LoadExpiry), own(Row::Load)];
     let rest_plant = plant(Row::Rest, &leg(MIB, 0));
-    let mut m = Measurements::new();
+    let mut m = Measurements::owing(crate::gates::Reader::ALL);
     publish_all(&mut m, &gates(), &legs, &rest_plant);
     assert!(m.failures().is_empty(), "{:?}", m.failures());
     for (row, of) in [(Row::Load, 0.5), (Row::LoadExpiry, 1.0), (Row::LoadM0, 1.5)] {
         assert_eq!(m.measured(row.key()), Some(of / 189.0 * 100.0), "{row:?}");
     }
     assert_eq!(m.measured(Row::Rest.key()), Some(1.0 / 74.0 * 100.0));
-    let mut short = Measurements::new();
+    let mut short = Measurements::owing(crate::gates::Reader::ALL);
     publish_all(&mut short, &gates(), &legs[1..], &rest_plant);
     assert_eq!(short.measured(Row::LoadM0.key()), None);
 }
@@ -193,7 +193,7 @@ fn each_row_reads_the_leg_of_its_own_load() {
 /// What a run prints for a value, a loss of none, a spread and a dead plant.
 #[test]
 fn a_row_is_set_or_fails_the_run() {
-    let mut m = Measurements::new();
+    let mut m = Measurements::owing(crate::gates::Reader::ALL);
     publish(&mut m, Row::Load, Ok(Checked { value_pct: 0.4, detail: "d".into() }));
     publish(&mut m, Row::Rest, Ok(Checked { value_pct: -2.0, detail: "d".into() }));
     assert_eq!(m.measured(Row::Load.key()), Some(0.4));
@@ -218,7 +218,7 @@ fn a_host_that_proves_nothing_fails_a_binding_run() {
     let huge = admit(EMPTY_NODE_CELLS, Err(always()));
     assert_eq!(huge, Err(Withheld::Unproven(always().to_string())));
     let failed = |why: Withheld, reference_box: bool| {
-        let mut m = Measurements::new();
+        let mut m = Measurements::owing(crate::gates::Reader::ALL);
         withhold(&mut m, why, reference_box);
         assert_eq!(m.failures().len() + m.notes.len(), 1, "it is told once");
         !m.failures().is_empty()
@@ -235,7 +235,7 @@ fn a_run_that_reads_nothing_sets_nothing() {
     let absent = &crate::node::NodeFile::for_test("/nonexistent/infinityd");
     let builds = Builds { base: absent, tip: absent, cells: EMPTY_NODE_CELLS, server_extra: &[] };
     let read = |host: Result<Host, NoVerdictReason>| {
-        let mut m = Measurements::new();
+        let mut m = Measurements::owing(crate::gates::Reader::ALL);
         run_on(&mut m, &gates(), &builds, true, host);
         assert!(Row::ALL.iter().all(|row| m.measured(row.key()).is_none()), "{:?}", m.failures());
         m

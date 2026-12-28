@@ -216,11 +216,20 @@ inf-bench gate-run m4.5 --only-s17 --smoke    # every leg, small, no verdict; th
 
 A cell takes every second CPU from 0, so its sibling idles, and each part binds
 the generator to the CPUs past its node: from CPU 8 beside four cells or one,
-from CPU 16 beside eight. A box with none left refuses the part. The gates of
-the milestone's other rows stay unmeasured and keep the exit nonzero, as for
-every `--only-*` row, so the exit says nothing of these rows: they passed when
-each has an `index-rows-verdict:` line that ends in `PASS`. A session's own
-faults are lines of the same name.
+from CPU 16 beside eight. A box with none left refuses the part. A run
+owes the rows of the parts it ran, and no others (below): each has an
+`index-rows-verdict:` line, and a session's own faults are lines of the same
+name.
+
+### Whose row is it
+
+Each row of `docs/milestones/*-gates.toml` names its one `reader`: the command
+that sets it (`gate-run m2 --only-everysec`), or the tool where no verb here
+does. A run declares the commands it covers and ends 1 for a row of theirs that
+it did not measure. Another command's row is printed `not this verb's (...)` and
+moves no exit, unless a carrier flag gave the run its value. So exit 0 is this
+run's and never the milestone's. A row with no reader, or an unknown one, stops
+the file's parse.
 
 ### `zipfian`
 

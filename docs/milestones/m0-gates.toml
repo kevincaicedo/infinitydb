@@ -15,8 +15,11 @@
 #                 "ab:<metric>"       interleaved A/B replicates (--ab), ratio A/B
 #                 "external:<what>"   gate-campaign tooling (memtier, flamegraph, smem);
 #                                     unmeasured until supplied by the owning tooling.
+#   reader      — the one command that sets the source (`gate-run m0`), or the tool where no
+#                 verb of inf-bench does. A run owes its own rows and no others; a row with
+#                 no reader, or an unknown one, stops the parse (ADR-0132 A1).
 #   informational — tripwire row that does not block the verdict (still reported).
-# Missing/non-finite selected STOP measurements fail in every tier (ADR-0132).
+# A missing or non-finite value of a row that the run owes fails it in every tier (ADR-0132).
 
 schema = 1
 milestone = "m0"
@@ -29,6 +32,7 @@ comparator = ">="
 unit = "ops/s"
 tier = "linux-reference-box"
 source = "loadgen:ops_per_sec"
+reader = "gate-run m0"
 measured_by = "memtier P=16, 8 cells, 3-5 replicates, A/B vs Redis same box; native loadgen cross-check"
 
 [[gate]]
@@ -39,6 +43,7 @@ comparator = ">="
 unit = "x Redis"
 tier = "linux-reference-box"
 source = "ab:ops_per_sec_ratio"
+reader = "gate-run m0"
 measured_by = "memtier P=1, 512 conns, interleaved A/B replicates"
 
 [[gate]]
@@ -49,6 +54,7 @@ comparator = ">="
 unit = "sqes/submit"
 tier = "any"
 source = "tripwire:sqes_per_submit"
+reader = "gate-run m0"
 measured_by = "tripwire counter scraped via INFO tripwires in the same runs (report-enforced; L3)"
 
 [[gate]]
@@ -59,6 +65,7 @@ comparator = "<"
 unit = "us"
 tier = "linux-reference-box"
 source = "external:fabric_token_histogram"
+reader = "gate-run m0"
 measured_by = "in-process lifetime histogram around the fabric token round trip, stamped with the loop-cached clock: each of its two stamps can be off by up to one loop step, which nothing bounds below the 2 us threshold, so a reading below the threshold does not show the gate met"
 
 # Amended by ADR-0006 (2026-06-12): the STOP gate is comparator-anchored
@@ -72,6 +79,7 @@ comparator = ">="
 unit = "x Dragonfly"
 tier = "linux-reference-box"
 source = "external:comparator_ab"
+reader = "gate-run m0"
 measured_by = "interleaved A/B vs dragonfly --proactor_threads=<cells>, same box/workload, persistence off (ADR-0006); comparator version recorded"
 
 [[gate]]
@@ -82,6 +90,7 @@ comparator = "<="
 unit = "% vs all-local"
 tier = "linux-reference-box"
 source = "external:slotmap_ab"
+reader = "gate-run m0"
 measured_by = "same workload with slot map forcing 100% local vs natural placement (ADR-0006: informational tripwire, owned by M1-S17 coalescing)"
 informational = true
 
@@ -93,6 +102,7 @@ comparator = "<"
 unit = "us"
 tier = "linux-reference-box"
 source = "loadgen:p999_us"
+reader = "gate-run m0"
 measured_by = "memtier latency histogram, pressure row; native loadgen p999 cross-check"
 
 [[gate]]
@@ -103,6 +113,7 @@ comparator = "<="
 unit = "x Redis"
 tier = "linux-reference-box"
 source = "external:rss_attribution"
+reader = "gate-run m0"
 measured_by = "attribution report + smem-style RSS, same dataset loaded in both engines"
 
 [[gate]]
@@ -113,6 +124,7 @@ comparator = "<"
 unit = "us"
 tier = "linux-reference-box"
 source = "tripwire:loop_iter_p999_us"
+reader = "gate-run m0"
 measured_by = "maximum cell/window p99.9 from fresh INFO loophist bucket deltas around M0 load replicates (ADR-0136)"
 
 [[gate]]
@@ -123,5 +135,6 @@ comparator = "<"
 unit = "%"
 tier = "linux-reference-box"
 source = "external:flamegraph"
+reader = "perf record"
 measured_by = "flamegraph attached to the gate campaign (informational tripwire)"
 informational = true

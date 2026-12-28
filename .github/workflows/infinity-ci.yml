@@ -239,22 +239,14 @@ jobs:
       # gated on `query`.
       - name: documents server without the query engine, clippy
         run: cargo clippy -p inf-server --no-default-features --features doc -- -D warnings
-      - name: slim libraries
-        run: cargo build -p inf-server -p inf-store --no-default-features
+      # Zero symbols of an engine a build is made without: first on planted
+      # libraries, then on both slim builds.
       - name: slim symbols exclude document and query engines
-        shell: bash
-        run: |
-          mkdir -p .artifacts/slim-build
-          nm -C --defined-only target/debug/libinf_server.rlib target/debug/libinf_store.rlib > .artifacts/slim-build/symbols.txt
-          cargo tree -p inf-server -p inf-store --no-default-features -e normal,build > .artifacts/slim-build/dependencies.txt
-          grep -q 'inf_server::' .artifacts/slim-build/symbols.txt
-          grep -q 'inf_store::' .artifacts/slim-build/symbols.txt
-          if grep -E 'inf_(doc|query)::|inf-(doc|query) v' .artifacts/slim-build/{symbols,dependencies}.txt; then
-            echo '::error::slim libraries include a document or query engine'
-            exit 1
-          fi
+        run: ./scripts/check-slim-symbols.sh
       - name: slim tests
         run: cargo nextest run --no-fail-fast -p inf-server -p inf-store --no-default-features
+      - name: documents server without the query engine, tests
+        run: cargo nextest run --no-fail-fast -p inf-server --no-default-features --features doc
       - name: slim doctests
         run: cargo test --doc -p inf-server -p inf-store --no-default-features
 

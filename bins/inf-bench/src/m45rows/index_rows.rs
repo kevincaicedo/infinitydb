@@ -55,7 +55,7 @@ use crate::gaterun::{
     CLOCK_TICKS_PER_S, EnvGate, Measurements, ProcSample, ServerGuard, attributed_bytes, median,
     spawn_serving, sum_field,
 };
-use crate::gates::Gate;
+use crate::gates::{Gate, Reader};
 use crate::index_corpus::{
     Corpus, DOCUMENT_BYTES, FIELDS, Field, INDEXED, RowHeader, SEED, WriteClass, WriteMix,
     WriteStream,
@@ -1358,6 +1358,17 @@ impl Part {
                 })
             })
             .collect()
+    }
+
+    /// The command that reads this part's rows alone (ADR-0132 A1).
+    pub(super) const fn reader(self) -> Reader {
+        match self {
+            Part::Writes => Reader::IndexWrites,
+            Part::Backfill => Reader::IndexBackfill,
+            Part::Queries => Reader::IndexQueries,
+            Part::OneCell => Reader::IndexOneCell,
+            Part::Boot => Reader::IndexBoot,
+        }
     }
 
     /// The cells of the widest node `parts` start: the CPUs a run judges.
