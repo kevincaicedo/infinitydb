@@ -6,13 +6,17 @@
 
 use std::io;
 
-/// The most the kernel takes as a soft limit where it takes less than the
-/// hard one it reports: macOS refuses more than its `OPEN_MAX`, which `libc`
-/// does not name (`sys/syslimits.h`).
+/// The soft limit the kernel takes under a hard one of `max`: macOS refuses
+/// more than its `OPEN_MAX`, which `libc` does not name (`sys/syslimits.h`).
 #[cfg(target_os = "macos")]
-const SOFT_MAX: libc::rlim_t = 10_240;
+fn highest_soft(max: libc::rlim_t) -> libc::rlim_t {
+    const OPEN_MAX: libc::rlim_t = 10_240;
+    max.min(OPEN_MAX)
+}
 #[cfg(not(target_os = "macos"))]
-const SOFT_MAX: libc::rlim_t = libc::rlim_t::MAX;
+fn highest_soft(max: libc::rlim_t) -> libc::rlim_t {
+    max
+}
 
 /// The process's limit as it was found and as it stands.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -35,7 +39,7 @@ pub fn raise_open_files() -> io::Result<OpenFiles> {
         return Err(io::Error::last_os_error());
     }
     let found = limit.rlim_cur;
-    let hard = limit.rlim_max.min(SOFT_MAX);
+    let hard = highest_soft(limit.rlim_max);
     // Canary: the node keeps the soft limit it was started with.
     if hard <= found || cfg!(inf_canary_open_limit_unraised) {
         return Ok(OpenFiles { found, now: found });
