@@ -51,6 +51,8 @@ or review hold the rest:
   pass-through  a harness passing its own running target directory: review
   config        a cargo config file below the checkout, read only by a call
                 from under it, or a line that writes or names one: review
+  other         no setting of a checkout's build: another program's flag of the
+                same spelling, or a name read or set inside an image: review
   comment       a comment that states the rule: the text starts with # or //
 
 Usage: python3 -I scripts/target_dirs.py [<checkout> [<table>]] (default: the
@@ -76,7 +78,7 @@ SKIPPED = ["*.md", "scripts/target-root.sh", "scripts/check-scripts-selftest.sh"
 PATHSPECS = ["."] + [f":(exclude){path}" for path in SKIPPED]
 CONFIGS = [":(glob)**/.cargo/config", ":(glob)**/.cargo/config.toml"]
 KINDS = ["export", "root", "kept", "per-run", "fresh", "triple", "pass-through", "config",
-         "comment"]
+         "other", "comment"]
 TOKEN = "target-dirs census"
 
 
