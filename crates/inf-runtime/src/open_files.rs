@@ -7,9 +7,10 @@
 use std::io;
 
 /// The most the kernel takes as a soft limit where it takes less than the
-/// hard one it reports: macOS refuses more than its `OPEN_MAX`.
+/// hard one it reports: macOS refuses more than its `OPEN_MAX`, which `libc`
+/// does not name (`sys/syslimits.h`).
 #[cfg(target_os = "macos")]
-const SOFT_MAX: libc::rlim_t = libc::OPEN_MAX as libc::rlim_t;
+const SOFT_MAX: libc::rlim_t = 10_240;
 #[cfg(not(target_os = "macos"))]
 const SOFT_MAX: libc::rlim_t = libc::rlim_t::MAX;
 
