@@ -283,17 +283,6 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             environment.reasons.join("\n  - ")
         ));
     }
-    if engines.contains(&EngineKind::InfinityDb) {
-        let elsewhere = docker || attach.contains_key(&EngineKind::InfinityDb);
-        let node = if elsewhere {
-            node::Node::elsewhere(reference_box)?
-        } else {
-            let judges = env::built_binaries("inf-bench");
-            node::Node::started(lp.infinityd.clone(), &judges, reference_box)?
-        };
-        lp.infinityd = node.path;
-        environment.node = Some(node.label);
-    }
     if !docker
         && attach.is_empty()
         && lp.durability != engine::Durability::None
@@ -315,6 +304,17 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         docker,
         engines.iter().any(|kind| attach.contains_key(kind)),
     )?;
+    if engines.contains(&EngineKind::InfinityDb) {
+        let elsewhere = docker || attach.contains_key(&EngineKind::InfinityDb);
+        let node = if elsewhere {
+            node::Node::elsewhere(reference_box)?
+        } else {
+            let judges = env::built_binaries("inf-bench");
+            node::Node::started(lp.infinityd.clone(), &judges, reference_box)?
+        };
+        lp.infinityd = node.path;
+        environment.node = Some(node.label);
+    }
     let pin_start = placement.map(|placement| placement.server.start());
     let lp = LoadParams { load_cpus: placement.map(|placement| placement.load), ..lp };
 
