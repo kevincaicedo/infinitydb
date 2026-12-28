@@ -630,7 +630,19 @@ impl LiveSet {
         self.past = Some((id, live.max(self.past_bytes())));
     }
 
-    /// The live bytes of the file taken past the budget, 0 behind its landing.
+    /// The bytes of the files that the landing under way gives up.
+    pub(crate) fn retiring_bytes(&self) -> u64 {
+        self.files.iter().filter(|file| file.retiring).map(|file| file.data_len).sum()
+    }
+
+    /// Every file that a landing gave up has left the disk: what was taken past
+    /// the budget stands above it no more, unless its file waits for a landing yet.
+    pub(crate) fn note_unlinked(&mut self) {
+        let files = &self.files;
+        self.past = self.past.filter(|(id, _)| files.binary_search_by_key(id, |f| f.id).is_ok());
+    }
+
+    /// The live bytes of the file taken past the budget, 0 once it has left the disk.
     #[must_use]
     pub(crate) fn past_bytes(&self) -> u64 {
         self.past.map_or(0, |(_, live)| live)
@@ -719,7 +731,10 @@ impl LiveSet {
             }
             !file.retiring
         });
-        self.past = self.past.filter(|(id, _)| !ids.contains(id));
+        // The planted canary has the file's bytes off the disk at its landing.
+        if cfg!(inf_canary_landing_ends_the_file) {
+            self.note_unlinked();
+        }
         ids
     }
 

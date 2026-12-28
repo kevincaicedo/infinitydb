@@ -374,6 +374,9 @@ rows=(
   "inf_canary_walk_unbounded crate-test inf-store test:index_alias alias_group_of_eight_serves_and_of_nine_degrades"
   # D9: the group budget is kept by the callback, not the traversal.
   "inf_canary_walk_callback_cap crate-test inf-store lib the_long_chain_state_loads_exactly_the_group_budget"
+  # ADR-0266 D2: a file that a landing gives up is on the disk until its unlink. Planted, the sums
+  # have it gone at the landing, and a rewrite of the turns between is refused.
+  "inf_canary_landing_ends_the_file crate-test inf-store lib no_room_of_the_rewrites_is_lost_between_a_landing_and_the_unlink READ TWICE"
   # D12: the participating set is filled lazily, per evaluated index.
   "inf_canary_lazy_participation crate-test inf-store test:index_alias a_flooding_create_is_refused_and_a_trip_degrades_every_participating_index"
   # ADR-0250 D2: the loader skips the maintenance-rules compare.

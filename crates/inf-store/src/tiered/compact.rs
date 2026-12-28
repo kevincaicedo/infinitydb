@@ -562,7 +562,18 @@ impl TieredTable {
             origins.retain(|&(_, stamp)| stamp >= landed);
             !origins.is_empty()
         });
+        let room =
+            |table: &TieredTable| table.disk_sums(table.disk_admit.used).room_for_rewrites(false);
+        let before = cfg!(debug_assertions).then(|| room(self));
+        self.disk_admit.note_given_up(self.live.retiring_bytes());
         let ids = self.live.commit_retirement();
+        // Whatever the sums read of a file, a landing takes no part of it off one
+        // before the other.
+        debug_assert!(
+            before.is_none_or(|before| room(self) >= before)
+                || cfg!(inf_canary_landing_ends_the_file),
+            "a landing took room from the rewrites"
+        );
         debug_assert!(
             self.compact.is_none_or(|cur| !ids.contains(&cur.file_id)),
             "retire_scan already abandoned a retiring candidate's cursor"
@@ -1449,6 +1460,40 @@ pub(super) mod tests {
         }
         assert_eq!((turns.turn(), turns.table.disk_waiting_bytes()), (None, 0));
         assert_eq!(turns.table.compact_idle_pressure(), 1, "nothing dead is left: the alarm");
+    }
+
+    /// A landing gives an emptied file up, and its bytes leave the disk at its unlink,
+    /// some turns later. The rewrites' room falls at neither step, whichever half of
+    /// their line binds (ADR-0266 D2): what a copy and its source both hold, or the disk's
+    /// top beside a file taken past the budget. New settings between two turns read the
+    /// same.
+    #[test]
+    fn no_room_of_the_rewrites_is_lost_between_a_landing_and_the_unlink() {
+        // A file of 40 records, half of them dead, by the budget in records.
+        for (what, budget, past) in [("a copy that fits", 64, 0), ("one past the budget", 52, 20)] {
+            let mut turns = Turns::of(40, &[20]);
+            let (record, len) = (turns.record(), 40 * turns.record());
+            turns.used.used = len;
+            turns.table.set_disk_budget(budget * record);
+            assert_eq!(turns.turn(), Some(0), "VACUOUS: {what}: no copy");
+            assert_eq!(turns.table.live.past_bytes(), past * record, "VACUOUS: {what}");
+            let room = |table: &TieredTable| {
+                table.disk_admit.headroom.expect("a budget") + table.disk_admit.rewrites_further
+            };
+            turns.table.refresh_disk_admission(turns.used);
+            let copied = room(&turns.table);
+            assert_eq!(turns.land(1), [0]);
+            turns.table.set_disk_budget(budget * record);
+            let landed = room(&turns.table);
+            turns.used.unlinking = len;
+            turns.table.refresh_disk_admission(turns.used);
+            let unlinking = room(&turns.table);
+            turns.used = TierFileBytes::standing(turns.used.used - len);
+            turns.table.refresh_disk_admission(turns.used);
+            let rooms = [copied, landed, unlinking, room(&turns.table)];
+            assert!(rooms.is_sorted(), "READ TWICE: {what}: the file on its way out: {rooms:?}");
+            assert_eq!(turns.table.live.past_bytes(), 0, "{what}: the file has left the disk");
+        }
     }
 
     /// A file that a scan left for a record at its cap of origins waits for a

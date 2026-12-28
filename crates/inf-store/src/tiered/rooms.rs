@@ -40,11 +40,12 @@ pub(super) struct DiskSums {
     pub room: u64,
     /// The bytes on the disk and those that no file holds yet.
     pub gross: u64,
-    /// Those that a copy and its source both hold until a landing.
+    /// Those on their way out: what a copy and its source both hold until a landing
+    /// gives the source up, and then all of the source until its unlink is done.
     pub coming: u64,
     /// The dead bytes of the mutable region.
     pub region_dead: u64,
-    /// The live bytes of the file taken past the budget, till its landing.
+    /// The live bytes of the file taken past the budget, till it has left the disk.
     pub past: u64,
     /// What the scan under way may still copy.
     pub left_to_copy: u64,
@@ -116,11 +117,14 @@ impl TieredTable {
         } else {
             self.live.filed_end()
         };
+        // The planted canary has the source off the disk at its landing.
+        let given_up =
+            if cfg!(inf_canary_landing_ends_the_file) { 0 } else { self.disk_admit.given_up() };
         DiskSums {
             budget: self.disk_budget_bytes,
             room: self.disk_rewrite_room(),
             gross: used.saturating_add(self.space.tail().to_raw() - filed),
-            coming: self.live.coming_bytes(),
+            coming: self.live.coming_bytes().saturating_add(given_up),
             region_dead: self.region_dead,
             past: self.live.past_bytes(),
             left_to_copy: self.compact.map_or(0, |cur| self.live.left_to_copy(cur.file())),

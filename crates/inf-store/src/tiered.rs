@@ -320,14 +320,26 @@ impl DiskAdmission {
         (!fits).then_some(DiskFullCause::Budget { used: self.used, budget })
     }
 
-    /// The bytes that a landing already gave up and the disk still holds.
+    /// The bytes that a landing already gave up and the disk still holds, as the
+    /// picker reads them.
     fn unlinking(&self) -> u64 {
         // The planted canary counts none: beside a file whose unlink is out,
         // one more is taken past the budget.
-        if cfg!(inf_canary_pick_forgets_unlinks) {
-            return 0;
-        }
+        if cfg!(inf_canary_pick_forgets_unlinks) { 0 } else { self.given_up() }
+    }
+
+    /// Those bytes as the sums read them, in the same count as the `used` they are
+    /// part of.
+    fn given_up(&self) -> u64 {
         self.last_tier_bytes.map_or(0, |bytes| bytes.unlinking)
+    }
+
+    /// A landing gives up files of `bytes`: they are on their way out from this
+    /// step on, whoever asks before the cell counts them.
+    fn note_given_up(&mut self, bytes: u64) {
+        if let Some(counted) = &mut self.last_tier_bytes {
+            counted.unlinking += bytes;
+        }
     }
 
     /// Whether compaction works for a refused write: a new byte, or the longest
@@ -945,6 +957,9 @@ impl TieredTable {
     /// [`disk_pressure`](Self::disk_pressure) poll already rides.
     pub fn refresh_disk_admission(&mut self, bytes: TierFileBytes) {
         self.disk_admit.last_tier_bytes = Some(bytes);
+        if bytes.unlinking == 0 {
+            self.live.note_unlinked();
+        }
         self.recompute_disk_admission(bytes.used);
     }
 
