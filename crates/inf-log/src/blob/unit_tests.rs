@@ -81,6 +81,17 @@ fn a_units_table_is_the_decisions() {
     assert!(closing(Name::Durable).end().is_err());
 }
 
+/// A plan is of a length an extent file can have.
+#[test]
+fn a_plan_of_a_length_no_extent_has_is_refused() {
+    for len in [0, u64::MAX] {
+        let refused = ExtentPlan::new(NS, ExtentId(3), len).expect_err("no such extent");
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput, "{len}");
+    }
+    let plan = plan();
+    assert_eq!((plan.ns(), plan.extent_id(), plan.data_len()), (NS, ExtentId(3), 9_000));
+}
+
 /// What one unit's kernel, directory and command know, none of it read from the
 /// unit.
 #[derive(Default)]
@@ -90,7 +101,10 @@ struct World {
     write: Option<Batch>,
     barrier: bool,
     close: bool,
-    fd_open: bool,
+    /// The descriptor open, of a number no walk beside this one has.
+    fd: Option<RawFd>,
+    /// The extent's own id, the same.
+    id: u64,
     bytes_durable: bool,
     /// Whether the descriptor had come when the directory's sync in flight was
     /// pushed; `None` with none in flight.
@@ -110,23 +124,26 @@ impl World {
 
     /// Does what the unit asks, as its owner will.
     fn take(&mut self, state: UnitState, effect: UnitEffect) -> UnitState {
-        let close = |world: &mut World| {
-            assert!(world.fd_open, "a close of no descriptor");
+        let close = |world: &mut World, fd: RawFd| {
+            assert_eq!(world.fd, Some(fd), "a close of no descriptor of its own");
             assert_eq!(world.ops_out(), 0, "a close beside an operation");
             world.close = true;
         };
         match effect {
             UnitEffect::Nothing => state,
-            UnitEffect::Write { .. } => state,
-            UnitEffect::Close { .. } => {
-                close(self);
+            UnitEffect::Write { fd } => {
+                assert_eq!(self.fd, Some(fd), "a write to no descriptor of its own");
+                state
+            }
+            UnitEffect::Close { fd } => {
+                close(self, fd);
                 state
             }
             UnitEffect::Publish => {
                 assert!(self.bytes_durable, "a receipt before its bytes' barrier");
                 assert!(self.name_durable, "a receipt before its name's sync");
                 let (free, extent) = state.end().expect("published at the receipt");
-                assert_eq!(extent.extent_id(), ExtentId(3));
+                assert_eq!(extent.extent_id(), ExtentId(self.id));
                 self.receipts += 1;
                 self.answers += 1;
                 free
@@ -135,19 +152,19 @@ impl World {
                 self.answers += 1;
                 state
             }
-            UnitEffect::RefuseAndClose { .. } => {
+            UnitEffect::RefuseAndClose { fd } => {
                 self.answers += 1;
-                close(self);
+                close(self, fd);
                 state
             }
             UnitEffect::RefuseAndThrow(id) => {
-                assert_eq!(id, ExtentId(3));
+                assert_eq!(id, ExtentId(self.id));
                 self.answers += 1;
                 self.thrown += 1;
                 state
             }
             UnitEffect::Throw(id) => {
-                assert_eq!(id, ExtentId(3));
+                assert_eq!(id, ExtentId(self.id));
                 self.thrown += 1;
                 state
             }
@@ -172,15 +189,17 @@ fn a_unit_ends_once_with_nothing_out_in_every_order() {
         };
         // One seed in two injects no fault, so receipts are common.
         let faulty = draw(2) == 0;
-        let mut world = World { batches_left: draw(4) as u32, create: true, ..World::default() };
-        let mut unit = UnitState::Free.open(plan()).expect("free");
+        let batches_left = draw(4) as u32;
+        let mut world = World { batches_left, create: true, id: seed + 1, ..World::default() };
+        let extent = ExtentPlan::new(NS, ExtentId(world.id), 9_000).expect("a legal length");
+        let mut unit = UnitState::Free.open(extent).expect("free");
         for step in 0.. {
             assert!(step < 200, "seed {seed}: a unit that never ends: {unit:?}");
             let fails = faulty && draw(8) == 0;
             let ended = if fails { Err(()) } else { Ok(()) };
             let (next, effect) = match draw(4) {
                 0 if world.sync.is_none() => {
-                    world.sync = Some(world.fd_open || world.bytes_durable);
+                    world.sync = Some(world.fd.is_some() || world.bytes_durable);
                     (unit.sync_pushed(), UnitEffect::Nothing)
                 }
                 1 if world.sync.is_some() => {
@@ -197,8 +216,9 @@ fn a_unit_ends_once_with_nothing_out_in_every_order() {
                     if fails {
                         unit.create_failed().expect("a create was out")
                     } else {
-                        world.fd_open = true;
-                        unit.opened(FD).expect("a create was out")
+                        let fd = FD + (seed % 1_000) as RawFd;
+                        world.fd = Some(fd);
+                        unit.opened(fd).expect("a create was out")
                     }
                 }
                 _ if world.barrier => {
@@ -214,7 +234,7 @@ fn a_unit_ends_once_with_nothing_out_in_every_order() {
                 }
                 _ if world.close => {
                     world.close = false;
-                    world.fd_open = false;
+                    world.fd = None;
                     unit.close_ended().expect("a close was out")
                 }
                 _ => {
@@ -241,7 +261,7 @@ fn a_unit_ends_once_with_nothing_out_in_every_order() {
             }
         }
         assert_eq!(world.ops_out(), 0, "seed {seed}: an operation out at the end");
-        assert!(!world.fd_open, "seed {seed}: a descriptor open at the end");
+        assert_eq!(world.fd, None, "seed {seed}: a descriptor open at the end");
         assert_eq!(world.answers, 1, "seed {seed}: a command answered once");
         assert_eq!(world.receipts + world.thrown, 1, "seed {seed}: published or thrown away");
         receipts += world.receipts;
