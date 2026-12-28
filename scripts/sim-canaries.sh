@@ -1078,10 +1078,10 @@ rows=(
   # returned grant admits is flushed beside the dropped owner's files, so a
   # 65th directory holds open files under one shard.
   "inf_canary_grant_return_at_drop m4-ns-lifetimes LIFETIMES:"
-  # ADR-0148 D3: the terminal step ignores the extent readers' holds and the
-  # extent fence: a held extent read and barrier keep the dropped
-  # namespace's directory open while its successor flushes.
-  "inf_canary_lifetime_holds_ignored m4-ns-lifetimes LIFETIMES:"
+  # ADR-0148 D3: the terminal step ignores every hold on the owner, a
+  # directory sync's among them: its position is granted again with that sync
+  # owed, and the attach refuses it before a 65th directory is open.
+  "inf_canary_lifetime_holds_ignored m4-ns-lifetimes attach-over-a-sync"
   # ADR-0148 D3: a dropped namespace's owner closes its handles at the drop,
   # whatever the cold reads queued on its files: a read held at the device
   # across the DROP is then submitted on a closed descriptor.
@@ -3310,7 +3310,7 @@ ordered_rows=(
   # on. Planted, any dead byte has a whole file copied, and the copies push the hot keys below the
   # mutable region: each write to one then needs bytes.
   "inf_canary_refusal_takes_thin_files crate-test inf-store test:tiered_room_need a_remembered_refusal_copies_no_file_of_which_less_than_an_eighth_is_dead A FILE FOR A FEW BYTES"
-  "inf_canary_refusal_takes_thin_files crate-test inf-sim lib a_refused_write_beside_a_few_dead_bytes_leaves_the_hot_keys_in_place HOT KEYS REFUSED"
+  "inf_canary_refusal_takes_thin_files crate-test inf-sim lib a_refused_write_beside_a_few_dead_bytes_leaves_the_hot_keys_in_place a file was copied for a few dead bytes"
   # ADR-0266 D2: the mutable region's dead bytes stand against no new key. Planted, they count as
   # bytes to come, and a client that takes its last batch back stays refused.
   "inf_canary_region_dead_counted crate-test inf-store test:tiered_disk_rooms a_budget_below_the_region_is_whole_again_once_its_keys_are_deleted FULL FOR GOOD"
