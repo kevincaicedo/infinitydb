@@ -136,6 +136,31 @@ fn a_directorys_sync_names_the_units_opened_before_its_push() {
     }
 }
 
+/// Every directory that owes a sync has it pushed in one pass, and its end is
+/// the units' of its own namespace.
+#[test]
+fn one_pass_pushes_each_owed_sync_and_its_end_names_the_units_under_it() {
+    let mut rig = Rig::new();
+    rig.attach();
+    let first = rig.pos;
+    let (_, writer) = GrantDirectory::new(DirectoryPayload::try_new().expect("allocates"));
+    rig.pos = writer.positions().nth(9).expect("sixty-four positions");
+    rig.attach();
+    let extent = ExtentPlan::new(NS, ExtentId(1), 100).expect("legal");
+    let unit = rig.extents.units.open(extent).expect("a free unit");
+    let ended = |rig: &mut Rig, event| rig.extents.units.ended(unit, event).expect("it was out");
+    assert_eq!(ended(&mut rig, UnitEvent::Opened { fd: 9 }), UnitEffect::Write { fd: 9 });
+    let pushed = rig.issued();
+    let slots: Vec<_> = pushed.iter().map(|(_, token)| token.slot() as usize).collect();
+    assert_eq!(slots, [first.index(), rig.pos.index()], "both in one pass");
+    rig.extents.synced(pushed[0].1);
+    let state = &mut rig.extents.units.units[unit.slot() as usize].state;
+    *state = mem::replace(state, UnitState::Free).push_write(Batch::Last).expect("owed");
+    assert_eq!(ended(&mut rig, UnitEvent::Write(Ok(()))), UnitEffect::Nothing);
+    assert_eq!(ended(&mut rig, UnitEvent::Barrier(Ok(()))), UnitEffect::Close { fd: 9 });
+    assert_eq!(ended(&mut rig, UnitEvent::Closed), UnitEffect::Publish, "its name is durable");
+}
+
 /// Sixteen are out at most, and a completion of another use ends nothing.
 #[test]
 fn a_seventeenth_unit_is_refused_and_a_stale_token_ends_nothing() {
