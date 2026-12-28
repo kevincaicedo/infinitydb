@@ -21,10 +21,11 @@ const SECOND: u64 = 1_000_000_000;
 /// below the region: nothing else in the files is dead as the first write is refused.
 fn filled() -> (Rig, usize, usize) {
     let (mut rig, user) = room(Some(64 << 20), &[b"DISK-BUDGET", b"6mb"]);
-    let (mut keys, mut refused, mut few) = (0, 0, 0);
+    let (mut keys, mut refused, mut few, mut marked) = (0, 0, 0, false);
     while refused < 20 {
-        if refused == 0 {
+        if refused == 0 && keys > 0 {
             few = dead(&rig);
+            marked = table(&rig, |table| table.disk_pressure(table.disk_admission_used()));
         }
         let answer = rig.call(user, &[b"SET", &key(keys), &VALUE]);
         if answer == OK {
@@ -39,7 +40,6 @@ fn filled() -> (Rig, usize, usize) {
         assert!(keys < 32 << 10, "VACUOUS: the disk takes every write");
     }
     assert!(0 < few && few < FEW, "VACUOUS: {few} dead bytes");
-    let marked = table(&rig, |table| table.disk_pressure(table.disk_admission_used()));
     assert!(!marked, "VACUOUS: above 7/8 of the budget on the disk");
     (rig, user, keys)
 }
