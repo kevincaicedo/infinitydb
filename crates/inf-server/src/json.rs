@@ -724,7 +724,7 @@ fn get_one<'a>(
         return Ok(reply.null()?);
     };
     let evaluation = program.eval(read.root, &limits, reply.meter())?;
-    let Some(tree) = path_reply(&program, &evaluation) else {
+    let Some(tree) = path_reply(program.is_legacy(), &evaluation) else {
         return Err(ReplyError::PathMissing(path).into());
     };
     reply.reply_tree(&tree, &args.opts)
@@ -752,11 +752,20 @@ fn get_many<'a>(
     let Some(read) = read_doc(store, key, now)? else {
         return Ok(reply.null()?);
     };
-    let mut members: Vec<(&[u8], Reply<'_>)> = Vec::with_capacity(paths.len());
+    let mut evaluations = Vec::with_capacity(paths.len());
     for (at, &path) in paths.iter().enumerate() {
         let program = programs.argument(at);
         let evaluation = program.eval(read.root, &limits, reply.meter())?;
-        let Some(tree) = path_reply(program, &evaluation) else {
+        let (is_legacy, is_empty) = (program.is_legacy(), evaluation.is_empty());
+        evaluations.push((path, is_legacy, evaluation));
+        if is_legacy && is_empty {
+            // Its refusal, below, stands before any a later path would meet.
+            break;
+        }
+    }
+    let mut members: Vec<(&[u8], Reply<'_>)> = Vec::with_capacity(evaluations.len());
+    for (path, is_legacy, evaluation) in &evaluations {
+        let Some(tree) = path_reply(*is_legacy, evaluation) else {
             return Err(ReplyError::PathMissing(path).into());
         };
         members.push((path, tree));
@@ -793,11 +802,10 @@ fn open_stream(
 
 /// One path's reply subtree: `$` mode wraps every match in an array;
 /// legacy answers the first match (reads — ADR-0041 D7), and none has none.
-fn path_reply<'a>(program: &JsonPath, evaluation: &Evaluation<'a>) -> Option<Reply<'a>> {
-    let mut values = evaluation.values().iter().copied().map(Reply::Value);
-    match program.is_legacy() {
-        true => values.next(),
-        false => Some(Reply::Array(values.collect())),
+fn path_reply<'a>(is_legacy: bool, evaluation: &'a Evaluation<'_>) -> Option<Reply<'a>> {
+    match is_legacy {
+        true => evaluation.values().first().copied().map(Reply::Value),
+        false => Some(Reply::Matches(evaluation.values())),
     }
 }
 
@@ -836,9 +844,9 @@ fn mget_build(
         // (RedisJSON MGET semantics); legacy paths answer the first
         // match, `$` paths the full match array ("[]" when none). A null
         // is content, not a refusal.
-        let element = match store.json_get(argv.arg(i), now) {
+        let evaluation = match store.json_get(argv.arg(i), now) {
             Ok(Some(read)) => match program.eval(read.root, &limits, reply.meter()) {
-                Ok(evaluation) => path_reply(program, &evaluation),
+                Ok(evaluation) => Some(evaluation),
                 // The cell's keys share one meter: its end is the command's
                 // (ADR-0217 D6), never one key's null; so is a filter test's
                 // fuel stop (ADR-0246 D4).
@@ -851,6 +859,7 @@ fn mget_build(
             },
             Ok(None) | Err(_) => None,
         };
+        let element = evaluation.as_ref().and_then(|kept| path_reply(program.is_legacy(), kept));
         match element {
             Some(tree) => reply.reply_tree(&tree, &SerializeOpts::default())?,
             None => reply.null()?,

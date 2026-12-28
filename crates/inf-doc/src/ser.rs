@@ -279,6 +279,9 @@ fn charged(
 pub enum Reply<'a> {
     Value(MatchValue<'a>),
     Array(Vec<Reply<'a>>),
+    /// An array of the match set its evaluation holds, lent: no list of
+    /// replies is made to wrap it.
+    Matches(&'a [MatchValue<'a>]),
     /// Keys are raw path text; escaped like any JSON string.
     Object(Vec<(&'a [u8], Reply<'a>)>),
 }
@@ -308,7 +311,9 @@ fn reply_text(
 ) -> Result<u64, ReplyTooLarge> {
     match reply {
         Reply::Value(value) => reply_value(value.raw(), opts, out, limit),
-        Reply::Array(_) | Reply::Object(_) => reply_walk(reply, opts, out, limit),
+        Reply::Array(_) | Reply::Matches(_) | Reply::Object(_) => {
+            reply_walk(reply, opts, out, limit)
+        }
     }
 }
 
@@ -343,7 +348,15 @@ pub fn serialize_canonical_into(doc: &TapeDoc<'_>, out: &mut Vec<u8>) {
 /// One open wrapper container of a [`Reply`] tree.
 enum Wrap<'a, 'r> {
     Arr { items: &'r [Reply<'a>], at: usize },
+    Matches { items: &'r [MatchValue<'a>], at: usize },
     Obj { items: &'r [(&'a [u8], Reply<'a>)], at: usize },
+}
+
+/// What the walk writes next: a reply of the tree, or a value of a lent
+/// match set.
+enum Next<'a, 'r> {
+    Reply(&'r Reply<'a>),
+    Match(&'r MatchValue<'a>),
 }
 
 /// The walker of the reply wrapper: a borrowed Rust tree, whose brackets,
@@ -366,21 +379,25 @@ fn reply_walk(
     let compact_mode = opts.is_compact();
     let mut stack: Vec<Wrap<'_, '_>> = Vec::new();
     let mut emitter = Emitter::new();
-    let mut next: Option<&Reply<'_>> = Some(reply);
+    let mut next: Option<Next<'_, '_>> = Some(Next::Reply(reply));
     loop {
         check::<true>(out, limit)?;
         if let Some(r) = next.take() {
             match r {
-                Reply::Value(v) => {
+                Next::Reply(Reply::Value(v)) | Next::Match(v) => {
                     let depth = stack.len();
                     let value = v.raw();
                     value_text::<true>(&mut emitter, value, opts, compact_mode, depth, out, limit)?;
                 }
-                Reply::Array(items) => {
+                Next::Reply(Reply::Array(items)) => {
                     out.push(b'[');
                     stack.push(Wrap::Arr { items, at: 0 });
                 }
-                Reply::Object(items) => {
+                Next::Reply(Reply::Matches(items)) => {
+                    out.push(b'[');
+                    stack.push(Wrap::Matches { items, at: 0 });
+                }
+                Next::Reply(Reply::Object(items)) => {
                     out.push(b'{');
                     stack.push(Wrap::Obj { items, at: 0 });
                 }
@@ -393,6 +410,7 @@ fn reply_walk(
         };
         let (count, at, closer) = match frame {
             Wrap::Arr { items, at } => (items.len(), at, b']'),
+            Wrap::Matches { items, at } => (items.len(), at, b']'),
             Wrap::Obj { items, at } => (items.len(), at, b'}'),
         };
         if *at == count {
@@ -412,7 +430,8 @@ fn reply_walk(
             break_whole::<true>(opts, depth, out, limit)?;
         }
         next = Some(match frame {
-            Wrap::Arr { items, .. } => &items[index],
+            Wrap::Arr { items, .. } => Next::Reply(&items[index]),
+            Wrap::Matches { items, .. } => Next::Match(&items[index]),
             Wrap::Obj { items, .. } => {
                 let (key, item) = &items[index];
                 string_whole::<true>(out, key, limit)?;
@@ -420,7 +439,7 @@ fn reply_walk(
                 if !compact_mode {
                     space_whole::<true>(opts, out, limit)?;
                 }
-                item
+                Next::Reply(item)
             }
         });
     }
