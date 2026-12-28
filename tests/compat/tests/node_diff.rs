@@ -1116,8 +1116,10 @@ fn tiered_namespace_argument_errors_match_redis() {
 /// clock: a second key, whose deadline is an hour past the last of the
 /// others, stands before and after each `PTTL` + `GET` pair, and what is
 /// left of it is the millisecond its server is in. A pair is judged where
-/// both sides say the deadline, or the first says later; between, a tick
-/// passed inside the pair, and it says nothing of either.
+/// both sides say one millisecond; else a tick passed inside it, and it says
+/// nothing of either. Three milliseconds are judged, and each has to be met:
+/// the one before the deadline, the deadline's own and the one after, so an
+/// expiry early or late by one is red by the answer itself.
 #[test]
 fn deadline_millisecond_read_matches_redis() {
     let Some((_node_guard, mut node)) = infinityd(1, scratch_base()) else {
@@ -1127,16 +1129,19 @@ fn deadline_millisecond_read_matches_redis() {
     let (_oracle_guard, mut oracle) = oracle();
     // Redis's active expiry, and no read of it, takes a key within its
     // deadline millisecond when its cycle comes then; ours keeps to the one
-    // rule and stays on. The setting ends with the oracle's run.
-    let off = ["DEBUG", "SET-ACTIVE-EXPIRE", "0"];
-    assert_eq!(cmd(&mut oracle, &mut Vec::new(), &off), b"+OK\r\n");
+    // rule and stays on. It is on again after: an oracle may be another
+    // test's next.
+    let active = |oracle: &mut TcpStream, on: &str| {
+        assert_eq!(cmd(oracle, &mut Vec::new(), &["DEBUG", "SET-ACTIVE-EXPIRE", on]), b"+OK\r\n");
+    };
+    active(&mut oracle, "0");
     const KEYS: u64 = 8;
     const STEP_MS: u64 = 60;
     /// From a key's deadline to the clock key's, less the key's own step.
     const FAR_MS: u64 = 3_600_000;
-    /// (`true` in the deadline's own millisecond, `false` past it; the reply
-    /// of `PTTL`; the reply of `GET`), each once.
-    type Said = BTreeSet<(bool, i64, Vec<u8>)>;
+    /// (the millisecond, counted from the deadline's own; the reply of
+    /// `PTTL`; the reply of `GET`), each once.
+    type Said = BTreeSet<(i64, i64, Vec<u8>)>;
     #[allow(clippy::disallowed_methods)] // wall-clock deadlines on the test thread, not cell code
     fn sample(stream: &mut TcpStream, who: &str, said: &mut Said) {
         let mut buf = Vec::new();
@@ -1176,12 +1181,12 @@ fn deadline_millisecond_read_matches_redis() {
                 let (before, pttl) = (int(), int());
                 let get = read_frames(stream, &mut buf, 1);
                 let after = parse_int_reply(&read_frames(stream, &mut buf, 1)).expect("PTTL reply");
-                if before < at_deadline {
-                    said.insert((false, pttl, get));
+                let past = at_deadline - before;
+                if past > 1 {
                     break;
                 }
-                if before == at_deadline && after == at_deadline {
-                    said.insert((true, pttl, get));
+                if past >= -1 && before == after {
+                    said.insert((past, pttl, get));
                 }
             }
         }
@@ -1193,19 +1198,26 @@ fn deadline_millisecond_read_matches_redis() {
         let mut said = Said::new();
         loop {
             sample(stream, who, &mut said);
-            if said.iter().any(|(at, ..)| *at) {
+            if (-1..=1).all(|ms| said.iter().any(|(at, ..)| *at == ms)) {
                 return said;
             }
-            deadline
-                .check(|| format!("VACUOUS: {who}: no pair ran within the deadline millisecond"));
+            deadline.check(|| {
+                format!(
+                    "VACUOUS: {who}: no pair ran within one of the three milliseconds: {said:?}"
+                )
+            });
         }
     };
-    let served = Said::from([(true, 0, b"$1\r\nv\r\n".to_vec()), (false, -2, b"$-1\r\n".to_vec())]);
-    assert_eq!(reached(&mut oracle, "redis"), served, "redis serves the value at PTTL 0 alone");
+    let value = b"$1\r\nv\r\n";
+    let served =
+        Said::from([(-1, 1, value.to_vec()), (0, 0, value.to_vec()), (1, -2, b"$-1\r\n".to_vec())]);
+    let said = reached(&mut oracle, "redis");
+    active(&mut oracle, "1");
+    assert_eq!(said, served, "redis serves the value to PTTL 0 and no later");
     assert_eq!(
         reached(&mut node, "node"),
         served,
-        "node serves the value at PTTL 0 alone, as redis"
+        "node serves the value to PTTL 0 and no later, as redis"
     );
 }
 
