@@ -81,6 +81,7 @@ pub use build_error::PlaneBuildError;
 #[path = "cache_boot_tests.rs"]
 mod cache_boot_tests;
 mod cell_loop;
+mod completion;
 mod conn;
 mod conns_sim;
 mod credit;

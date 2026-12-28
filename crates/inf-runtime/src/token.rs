@@ -62,6 +62,16 @@ pub enum TokenClass {
     /// A directory's full sync (ADR-0255 D7). Never enters the WAL commit
     /// ledger: it makes names durable, and no frame.
     DirSync = 17,
+    /// A write of one extent's bytes (ADR-0261 D1 — routing-only: the op is an
+    /// ordinary `LogWrite`). Its slot is the extent's unit, as in the next two.
+    ExtentWrite = 18,
+    /// The barrier linked to an extent's last write (ADR-0261 D1). Never enters
+    /// the WAL commit ledger: the extent's unit waits for it, and no frame.
+    ExtentSync = 19,
+    /// The close of an extent's descriptor (ADR-0261 D1 — routing-only: the op
+    /// is an ordinary `Close`). Not `TierClose`, whose slot is a tier handle's:
+    /// a unit's number is one of the same integers.
+    ExtentClose = 20,
 }
 
 impl TokenClass {
@@ -85,6 +95,9 @@ impl TokenClass {
             15 => Some(TokenClass::TierClose),
             16 => Some(TokenClass::TierCreate),
             17 => Some(TokenClass::DirSync),
+            18 => Some(TokenClass::ExtentWrite),
+            19 => Some(TokenClass::ExtentSync),
+            20 => Some(TokenClass::ExtentClose),
             _ => None,
         }
     }
@@ -169,6 +182,9 @@ mod tests {
             TokenClass::TierClose,
             TokenClass::TierCreate,
             TokenClass::DirSync,
+            TokenClass::ExtentWrite,
+            TokenClass::ExtentSync,
+            TokenClass::ExtentClose,
         ] {
             for (slot, generation) in
                 [(0, 0), (1, u32::MAX), (MAX_SLOT, 7u32), (0xAB_CDEF, 0xDEAD_BEEF)]
@@ -191,7 +207,7 @@ mod tests {
     #[test]
     fn unknown_class_byte_is_rejected() {
         assert_eq!(CompletionToken::from_u64(u64::MAX), None);
-        let past_the_last = (TokenClass::DirSync as u64 + 1) << (SLOT_BITS + GEN_BITS);
+        let past_the_last = (TokenClass::ExtentClose as u64 + 1) << (SLOT_BITS + GEN_BITS);
         assert_eq!(CompletionToken::from_u64(past_the_last), None);
     }
 }
