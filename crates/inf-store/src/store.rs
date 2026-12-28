@@ -677,10 +677,11 @@ impl CellStore {
     }
 
     /// Prefetch the index probe path for a pre-hashed key (PARSE→hash→
-    /// prefetch→EXECUTE pipeline, L3/L4).
+    /// prefetch→EXECUTE pipeline, L3/L4), and its expiry schedule's.
     #[inline]
     pub fn prefetch(&self, key_hash: u64) {
         self.index.prefetch(key_hash);
+        self.index.schedule().prefetch(key_hash);
     }
 
     /// Unverified-probe record prefetch — §7.3 phase 2 as a standalone step
@@ -691,6 +692,7 @@ impl CellStore {
     /// nothing but the wasted lines.
     #[inline]
     pub fn probe_prefetch(&self, key_hash: u64) {
+        self.index.schedule().prefetch_node(key_hash);
         if let Some(addr) = self.index.find(key_hash, |_| true) {
             let head = self.arena.bytes(addr, HEADER_LEN).as_ptr();
             inf_simd::prefetch_read(head);

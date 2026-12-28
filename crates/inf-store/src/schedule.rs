@@ -168,6 +168,23 @@ impl ExpirySchedule {
         self.check_census();
     }
 
+    /// The batch's first pass (L3): the lines a placement of `hash` or its
+    /// removal looks it up on. One compare where no record has a deadline.
+    #[inline]
+    pub(crate) fn prefetch(&self, hash: u64) {
+        if self.ttl_live > 0 {
+            self.wheel.prefetch(hash);
+        }
+    }
+
+    /// The batch's second pass: `hash`'s node.
+    #[inline]
+    pub(crate) fn prefetch_node(&self, hash: u64) {
+        if self.ttl_live > 0 {
+            self.wheel.prefetch_node(hash);
+        }
+    }
+
     pub(crate) fn ttl_live(&self) -> u64 {
         self.ttl_live
     }
@@ -480,7 +497,32 @@ impl ExpirySchedule {
 /// compiles the checks away.
 #[cfg(all(test, debug_assertions))]
 mod tests {
+    use inf_foundation::CellId;
+    use inf_foundation::bounded::CapCensus;
+    use inf_foundation::time::Nanos;
+
     use super::*;
+    use crate::wheel::lines_asked;
+    use crate::{Keyspace, SetExpire, SetOptions, StoreConfig};
+
+    /// A store's two passes over a batch ask for a key's schedule while some
+    /// record has a deadline, and for nothing of it while none has.
+    #[test]
+    fn a_batch_asks_for_the_schedule_while_a_record_has_a_deadline() {
+        let mut ks = Keyspace::new(StoreConfig::default(), &CapCensus::new(CellId(0)).0);
+        let mut store = ks.db_mut(0);
+        let plain = SetOptions::default();
+        let timed = SetOptions { expire: SetExpire::At(Nanos(9_000_000_000)), ..plain };
+        for (options, lines) in [(plain, 0), (timed, 1), (plain, 0)] {
+            store.set(b"k", b"v", options, Nanos(0)).expect("set");
+            let hash = store.hash_key(b"k");
+            _ = lines_asked();
+            store.prefetch(hash);
+            assert_eq!(lines_asked(), lines, "the entry's line");
+            store.probe_prefetch(hash);
+            assert_eq!(lines_asked(), lines, "the node");
+        }
+    }
 
     fn fire_with_least(least_deadline_ms: u64) -> impl FnMut(u64) -> Fire {
         move |_| Fire {
