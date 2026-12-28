@@ -301,13 +301,24 @@ group_copies() {
 # The copies of whole directories: one helper a kind, and nothing else in the gates' scripts
 # copies a directory (copy_forms). Every script and Python file of scripts/ is read, the
 # self-test and its lib among them, so a plant below spells its verb through a variable. The
-# release's three are not: images and tarballs are what they pack and unpack, and those are
-# made of a commit's archive, which holds no ignored file (ADR-0254 D2).
-copy_scope=()
+# release's three pack and unpack images and tarballs, made of a commit's archive, which holds
+# no ignored file (ADR-0254 D2): in those a copy is refused where it names a checkout.
+copy_scope=() release_scope=()
 for f in "$SCRIPT_DIR"/*.sh "$SCRIPT_DIR"/*.py; do
-    case ${f##*/} in image-gates.sh | release-build.sh | release-publish.sh) continue ;; esac
-    copy_scope+=("$f")
+    case ${f##*/} in
+        image-gates.sh | release-build.sh | release-publish.sh) release_scope+=("$f") ;;
+        *) copy_scope+=("$f") ;;
+    esac
 done
+checkout_copies() { # <file>…
+    copy_forms "$@" >"$work/copy-release" || true
+    ! grep -E '[$][{]?(root|source|PWD)\b' "$work/copy-release"
+}
+expect green "copies: the release's scripts copy no checkout" checkout_copies "${release_scope[@]}"
+cp "$SCRIPT_DIR/release-build.sh" "$work/copy-of-checkout.sh"
+printf '%s\n' 'c''p -R "$source" "$tmp/files"' >>"$work/copy-of-checkout.sh"
+expect_red_because "copies: a checkout copied by the release's build is refused (canary)" \
+    "copy-of-checkout.sh:[0-9]*: a recursive" checkout_copies "$work/copy-of-checkout.sh"
 expect green "copies: no script of the gates copies a directory but through its helper" \
     copy_forms "${copy_scope[@]}"
 expect_output "copies: the scan reads every script of the gates" \
@@ -8090,26 +8101,44 @@ def host_words(file, jobs, readers):
     return met
 
 
+RELEASE_FILE = "infinity-release.yml"
+# The rights by which a token changes what a user gets, and the one job that holds each
+# (ADR-0254 D3).
+PUBLIC = {"packages", "contents"}
+PUBLISHERS = {(RELEASE_FILE, "publish"): {"packages"}, (RELEASE_FILE, "release"): {"contents"}}
+
+
 def may_write(file, holder, indent, otherwise):
-    """Whether a `permissions:` lets the token write; one that is absent leaves it as `otherwise`."""
+    """The rights a `permissions:` lets the token write; one that is absent leaves `otherwise`."""
     if "permissions" not in holder:
         return otherwise
     value, under = holder["permissions"]
-    return "write" in value or any(
-        "write" in right for right, _ in entries(file, under, indent).values())
+    if "write" in value:
+        return PUBLIC
+    return {name for name, (right, _) in entries(file, under, indent).items() if "write" in right}
 
 
 def pins(file, top, jobs):
-    """Each action beside a token that may write, and each of the release, is named by its commit.
+    """The two rights to publish are with their two jobs. Beside a token that may write, and in
+    the release, each action is named by its commit. The release pastes no `${{ }}` into a shell
+    and restores no cache, which another workflow's run may have written.
 
     A workflow with no `permissions:` has the repository's default, which may write.
     """
-    writes = may_write(file, top, 2, True)
+    writes = may_write(file, top, 2, PUBLIC)
     for job, (_, lines) in jobs.items():
         keys = entries(file, lines, 4)
-        if not may_write(file, keys, 6, writes) and file != "infinity-release.yml":
+        held = may_write(file, keys, 6, writes)
+        if held & PUBLIC != PUBLISHERS.get((file, job), set()):
+            red(f"{file}:{lines[0][0]}: {job}: its token may write {sorted(held & PUBLIC)}, not "
+                f"{sorted(PUBLISHERS.get((file, job), set()))}")
+        if not held and file != RELEASE_FILE:
             continue
         pinned_jobs.add((file, job))
+        for n, step in steps_of(file, keys.get("steps", ("", []))[1]):
+            value, under = step.get("run", ("", []))
+            if file == RELEASE_FILE and any("${{" in text for text in [value, *(line for _, line in under)]):
+                red(f"{file}:{n}: {job}: a `${{{{ }}}}` is pasted into this shell; `env:` hands it")
         used = [(n, step["uses"][0]) for n, step in
                 steps_of(file, keys.get("steps", ("", []))[1]) if "uses" in step]
         used += [(lines[0][0], keys["uses"][0])] if "uses" in keys else []
@@ -8117,6 +8146,8 @@ def pins(file, top, jobs):
             if not re.search(r"@[0-9a-f]{40}$", action):
                 red(f"{file}:{n}: {job}: `{action}` is not pinned by its commit, and the token may "
                     "write, or a release is made here")
+            if file == RELEASE_FILE and "cache" in action:
+                red(f"{file}:{n}: {job}: `{action}`: a release restores no cache")
 
 
 recipe = []
@@ -8376,6 +8407,16 @@ tw "a job that gains a right to write" "infinity-ci.yml:[0-9]*: loom: .actions/c
     "$TW_CI" $'\n  loom:\n' $'\n  loom:\n    permissions:\n      issues: write\n'
 tw "a workflow that states no right" "infinity-bench-weekly.yml:[0-9]*: pressure-rows: .actions/checkout@v4. is not" \
     .github/workflows/infinity-bench-weekly.yml $'permissions:\n  contents: read\n' ''
+# The right to publish, outside the job that holds it.
+tw "the right to push at the release's head" "infinity-release.yml:[0-9]*: build: its token may write ..packages" \
+    "$TW_RELEASE" $'permissions:\n  contents: read\n\nenv:' $'permissions:\n  contents: read\n  packages: write\n\nenv:'
+tw "the right to push in CI" "infinity-ci.yml:[0-9]*: loom: its token may write ..packages.., not ..$" \
+    "$TW_CI" $'\n  loom:\n' $'\n  loom:\n    permissions:\n      packages: write\n'
+tw "a tag's name pasted into the release's shell" "infinity-release.yml:[0-9]*: meta: a .* is pasted into this shell" \
+    "$TW_RELEASE" 'version=$GITHUB_REF_NAME' 'version=${{ github.ref_name }}'
+tw "a cache under the release's build" "infinity-release.yml:[0-9]*: build: .*: a release restores no cache" \
+    "$TW_RELEASE" $'      - name: build the files, the tarball' \
+    $'      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6\n      - name: build the files, the tarball'
 # A form the reader does not parse, and an empty scope.
 tw "an on: list" "infinity-ci.yml: an .on:. this reader does not parse" \
     "$TW_CI" $'on:\n  push:\n    branches: [main]\n  pull_request:\n' $'on: [push, pull_request]\n'
@@ -13396,6 +13437,10 @@ expect_red_because "target-dirs: an export row outside the justfile is red" "the
 td_tree scripts/a.sh 'x --config y'
 td_row scripts/a.sh maybe 1 'x --config y'
 expect_red_because "target-dirs: a row of an unknown kind is red" "the kind 'maybe' is not one of" td "$TD_DIR"
+td_tree scripts/a.sh 'cargo build --target-dir y'
+td_row scripts/a.sh other 1 'cargo build --target-dir y'
+expect_red_because "target-dirs: a build's own directory is no other row" \
+    "an other row's text names --target or CARGO_HOME alone" td "$TD_DIR"
 td_tree scripts/a.sh 'x --config y' 'x --config y'
 td_row scripts/a.sh triple 1 'x --config y'
 expect_red_because "target-dirs: a row whose count is below its lines is red" \
