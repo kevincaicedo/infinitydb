@@ -78,6 +78,23 @@ fn an_extents_close_ends_an_entry_after_its_push() {
     assert!(cold.reap().is_empty(), "it ends once");
 }
 
+/// Two extents closed in one entry each end in the next, in their order.
+#[test]
+fn two_extents_closed_in_one_entry_both_end_in_the_next() {
+    let mut cold = Cold::new(Some(device()), Plant::None);
+    let fds = [cold.create(BLOB), cold.open(BLOB)];
+    for (fd, slot) in fds.into_iter().zip(4..) {
+        cold.push_close(fd, TokenClass::ExtentClose, slot);
+    }
+    assert!(cold.reap().is_empty());
+    assert_eq!(cold.disk.driver_descriptors(), 2, "both are out");
+    let ended = cold.reap();
+    assert!(ended.iter().all(|done| matches!(done.result, CompletionResult::Closed)));
+    let slots: Vec<_> = ended.iter().map(|done| done.token.slot()).collect();
+    assert_eq!(slots, [4, 5]);
+    assert_eq!(cold.disk.driver_descriptors(), 0);
+}
+
 /// A directory's sync answers when its device has ended it, and no name is
 /// proved an instant before.
 #[test]
