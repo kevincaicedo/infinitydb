@@ -45,7 +45,7 @@
 
 use std::cell::Cell;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -59,7 +59,7 @@ use inf_foundation::grants::{
 use inf_foundation::time::Nanos;
 use inf_log::blob::ExtentId;
 use inf_log::flush::PendingSealView;
-use inf_log::fs::{SegmentFile, SegmentFs};
+use inf_log::fs::{SegmentDir, SegmentFile, SegmentFs};
 use inf_log::limits::{TIER_GROUP_BYTES_MAX, TIER_GROUP_OPS_MAX};
 use inf_log::{
     NsId, OpState, TierBarrier, TierDrive, TierFileMeta, TierFlush, TierFlushConfig,
@@ -74,6 +74,7 @@ use inf_store::{CompactionWork, Keyspace, LandingOwed, LogicalAddr, TierSpec, Ti
 use crate::ckpt::{DiskNeed, RETRY_BACKOFF_SLICES};
 use crate::control::RetireWake;
 use crate::durable::ack_class::AckClasses;
+use crate::durable::extents::{Attached, DirSyncOut};
 use crate::limits::{TIER_ISSUE_OPS_PER_TURN, TIER_PLANS_PER_TURN};
 use crate::tier_retire::{CellPart, TransportPhase};
 
@@ -90,6 +91,8 @@ pub use walk::TierQuiescence;
 /// `errno` values the completion handler classifies (ADR-0084 D4).
 const ENOSPC: i32 = 28;
 const EIO: i32 = 5;
+/// No descriptor is left to this process: what a refused attach tells.
+const EMFILE: i32 = 24;
 
 /// Whether a write's `errno` says its device or its quota has no room: the
 /// one class the admission latch reads (ADR-0063 D4).
@@ -186,6 +189,10 @@ pub(crate) struct TierNs<F: SegmentFs> {
     extent_fence: Cell<u64>,
     /// Namespace directory (teardown unlink root).
     pub dir: PathBuf,
+    /// `cold/`'s handle, from the attach to the owner's end (ADR-0261 D4): a
+    /// create's and a directory sync's descriptor.
+    #[allow(dead_code, reason = "held for its descriptor, which the attach's syncs name")]
+    cold: SegmentDir<F::File>,
     /// The grant position the namespace holds (ADR-0148 D2), which is its
     /// completion-token lane (ADR-0084 D3): the lane is reused only by the
     /// position's next grant, whose round sequence continues this one's.
@@ -401,6 +408,11 @@ impl<F: SegmentFs> TierNs<F> {
     /// Whether this namespace's round holds a group it may offer.
     fn has_ready_group(&self) -> bool {
         self.round.as_ref().is_some_and(|r| r.has_ready_group(&self.flush))
+    }
+
+    /// The namespace's grant position.
+    pub(crate) fn pos(&self) -> GrantPos {
+        self.pos
     }
 
     /// Records a blob `SET`'s extent barrier, registered in the commit
@@ -655,12 +667,37 @@ pub(crate) struct TierRetireStats {
     pub(crate) stale: u64,
 }
 
+/// A refusal for want of a descriptor names the limit and the need: no other
+/// line says what a tiered namespace holds open.
+fn no_descriptor_told(err: std::io::Error) -> std::io::Error {
+    if err.raw_os_error() != Some(EMFILE) {
+        return err;
+    }
+    let need = "a tiered namespace holds one on each cell, and three while it is created or the \
+                node starts";
+    std::io::Error::new(err.kind(), format!("{err}: raise the open-file limit (ulimit -n): {need}"))
+}
+
+/// The directories of a namespace to be attached, made and open.
+pub(crate) struct NsDirs<F: SegmentFs> {
+    shard: SegmentDir<F::File>,
+    ns: SegmentDir<F::File>,
+    cold: SegmentDir<F::File>,
+}
+
 /// A child owner's hold on a tiered namespace's lifetime (ADR-0148 D3): a
 /// clone of a token the owner holds, so its drop borrows nothing. A blob
 /// `GET`'s extent reader carries one across its awaits; a dropped
 /// namespace's owner is not freed, nor its receipt published, while any is
 /// outstanding.
 pub(crate) struct LifetimeHold(#[allow(dead_code, reason = "held for its drop")] Rc<()>);
+
+impl LifetimeHold {
+    /// A hold of the owner whose token is `owner`.
+    pub(crate) fn of(owner: &Rc<()>) -> LifetimeHold {
+        LifetimeHold(Rc::clone(owner))
+    }
+}
 
 /// Why a cell refused to install a tiered namespace's owner (ADR-0148 D2).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -955,7 +992,7 @@ impl<F: SegmentFs> TierCell<F> {
     ) -> std::io::Result<(inf_log::blob::ExtentReader<F::File>, LifetimeHold)> {
         let t = self.ns(ns).ok_or_else(|| std::io::Error::other("namespace dropped"))?;
         let reader = inf_log::blob::open_extent(&self.fs, &t.dir, ExtentId(extent_id), t.io_mode)?;
-        Ok((reader, LifetimeHold(Rc::clone(&t.holds))))
+        Ok((reader, LifetimeHold::of(&t.holds)))
     }
 
     /// The owning cell index (extent headers carry it).
@@ -1203,11 +1240,38 @@ impl<F: SegmentFs + Clone> TierCell<F> {
         }
     }
 
+    /// Makes the directories of the namespace `permit` admitted and opens the
+    /// three its attach syncs (ADR-0261 D4): the shard's, which names `ns-N`,
+    /// `ns-N`, which names `cold`, and `cold/`. Both are made here once, before
+    /// the owner: a refusal leaves at most an empty directory, which the next
+    /// attach of the id finds.
+    ///
+    /// # Errors
+    /// A directory that cannot be made, or no descriptor for one.
+    pub(crate) fn make_dirs(&self, permit: &InstallPermit) -> std::io::Result<NsDirs<F>> {
+        let ns_dir = self.ns_dir(permit.ns);
+        let cold = ns_dir.join("cold");
+        self.fs.create_dir_all(&cold)?;
+        let open = |dir: &Path| self.fs.open_dir(dir).map_err(no_descriptor_told);
+        Ok(NsDirs { shard: open(&self.shard_dir)?, ns: open(&ns_dir)?, cold: open(&cold)? })
+    }
+
+    fn ns_dir(&self, ns: NsId) -> PathBuf {
+        self.shard_dir.join(format!("ns-{}", ns.0))
+    }
+
     /// Installs the owner `permit` admitted: its pipeline on the position's
-    /// lane, its round sequence carried.
-    pub fn install(&mut self, permit: InstallPermit, spec: &TierSpec) {
-        let owner = self.build(&permit, spec);
+    /// lane, its round sequence carried. Returns the syncs its directories are
+    /// owed, the durable cell's to push.
+    pub(crate) fn install(
+        &mut self,
+        permit: InstallPermit,
+        spec: &TierSpec,
+        dirs: NsDirs<F>,
+    ) -> Attached<F::File> {
+        let (owner, owed) = self.build(&permit, spec, dirs);
         self.place(owner);
+        owed
     }
 
     /// Places `owner` at its position, Vacant since its admission in this
@@ -1234,7 +1298,12 @@ impl<F: SegmentFs + Clone> TierCell<F> {
     /// engine at the cell's first install, then the namespace's flush
     /// pipeline in its position's slot of the cell's fixed table, boxed once
     /// here (its one allocation).
-    fn build(&mut self, permit: &InstallPermit, spec: &TierSpec) -> Box<TierNs<F>> {
+    fn build(
+        &mut self,
+        permit: &InstallPermit,
+        spec: &TierSpec,
+        dirs: NsDirs<F>,
+    ) -> (Box<TierNs<F>>, Attached<F::File>) {
         let ns = permit.ns;
         if self.cold.is_none() {
             let qd = usize::from(spec.cold_read_qd);
@@ -1245,7 +1314,7 @@ impl<F: SegmentFs + Clone> TierCell<F> {
                 &self.census,
             ));
         }
-        let dir = self.shard_dir.join(format!("ns-{}", ns.0));
+        let dir = self.ns_dir(ns);
         let mut flush = TierFlush::new(
             self.fs.clone(),
             TierFlushConfig {
@@ -1270,7 +1339,17 @@ impl<F: SegmentFs + Clone> TierCell<F> {
         // shows.
         let epoch_marks = EpochMarks::new(&self.census)
             .unwrap_or_else(|refused| panic!("tiered namespace reclaim marks refused: {refused}"));
-        Box::new(TierNs {
+        let holds = Rc::new(());
+        let NsDirs { shard, ns: ns_dir, cold } = dirs;
+        // Canary: the attach's syncs hold another owner's token.
+        let held = if cfg!(inf_canary_dir_sync_no_hold) { &Rc::new(()) } else { &holds };
+        let owed = Attached {
+            pos: permit.pos,
+            shard,
+            ns: ns_dir,
+            out: DirSyncOut { ns, cold: cold.dir_fd(), hold: LifetimeHold::of(held) },
+        };
+        let owner = Box::new(TierNs {
             ns,
             flush,
             files: Vec::new(),
@@ -1281,26 +1360,29 @@ impl<F: SegmentFs + Clone> TierCell<F> {
             stall_waiters: WaitList::unit(&self.nodes),
             epoch_marks,
             compact_inflight: false,
-            holds: Rc::new(()),
+            holds,
             extent_fence: Cell::new(0),
             dir,
+            cold,
             pos: permit.pos,
             round_seq: permit.round_seq,
             round: None,
-        })
+        });
+        (owner, owed)
     }
 
     /// Installs a recovered namespace's owner at the position `permit`
     /// admitted (boot, ADR-0057 D6, ADR-0148 D5): the recovered pipeline and
     /// the boot-opened handles, before the cell serves.
-    pub fn install_recovered(
+    pub(crate) fn install_recovered(
         &mut self,
         permit: InstallPermit,
         spec: &TierSpec,
+        dirs: NsDirs<F>,
         flush: TierFlush<F>,
         files: Vec<(u32, F::File)>,
-    ) {
-        let mut owner = self.build(&permit, spec);
+    ) -> Attached<F::File> {
+        let (mut owner, owed) = self.build(&permit, spec, dirs);
         owner.flush = flush;
         // Recovery built the pipeline on the seam (boot, pre-serving);
         // its flush work from here rides the driver (ADR-0084 D1).
@@ -1313,6 +1395,7 @@ impl<F: SegmentFs + Clone> TierCell<F> {
             "a recovered pipeline holds no failed create's file"
         );
         self.place(owner);
+        owed
     }
 
     /// The MAINTAIN drivers for one namespace, bounded per slice: the

@@ -333,15 +333,21 @@ impl Arena {
 > `CompletionResult` gains `TierOpened { fd }`, the end of an open and of a
 > create alike: the token's class tells them apart, and the consumer ends
 > the descriptor with one `Close`. A `DirSync` ends in `Synced`. A failure is
-> `Error { errno }`, classified by its consumer. `TokenClass` gains four
+> `Error { errno }`, classified by its consumer. `TokenClass` gains seven
 > routing-only classes: `TierOpen = 14`, `TierClose = 15`,
-> `TierCreate = 16`, `DirSync = 17`. That last class is the extents' alone: a
+> `TierCreate = 16`, `DirSync = 17`, `ExtentWrite = 18` (an extent's
+> `LogWrite`), `ExtentSync = 19` (its last write's linked barrier) and
+> `ExtentClose = 20` (its `Close`). `TierCreate`, `DirSync` and the last three
+> are the extents' alone: a
 > `DirSync` of the log, a checkpoint, a root or a flush round carries its
 > asker's class (`Fsync`, `ManifestSync`, `TierFlushSync`; ADR-0261 D1) and is
-> charged in it. In the device's budget an extent's `DirSync` is
-> `BlobWrite`'s, one operation and no byte, charged at its push and never put
-> off; the other three are offered to no class (ADR-0261 D3). Token layout
-> unchanged. `StableName` joins `StableBytes` as the
+> charged in it. A token's slot is the extent's unit, 0 to 15, or for a
+> `DirSync` the namespace's position on the cell, 0 to 63. In the device's
+> budget `ExtentWrite`, `ExtentSync` and `DirSync` are `BlobWrite`'s: the bytes
+> a write carries and one operation each, charged at the push and never put
+> off; the other four are offered to no class (ADR-0261 D3). The plane routes
+> a completion by one exhaustive match over the class in each result that more
+> than one class ends in. Token layout unchanged. `StableName` joins `StableBytes` as the
 > stable name of a file relative to its directory; `TierIoMode` lives in
 > `inf-foundation`, and `inf-log` exports it still.
 >

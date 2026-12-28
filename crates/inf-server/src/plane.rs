@@ -81,6 +81,7 @@ pub use build_error::PlaneBuildError;
 #[path = "cache_boot_tests.rs"]
 mod cache_boot_tests;
 mod cell_loop;
+mod completion;
 mod conn;
 mod conns_sim;
 mod credit;
@@ -1491,7 +1492,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                     rt.ns.0
                 ))
             })?;
-            tier.install_recovered(permit, &spec, rt.flush, rt.files);
+            let dirs = tier.make_dirs(&permit).map_err(|err| {
+                let what = format!("tiered namespace {}'s directory", rt.ns.0);
+                std::io::Error::new(err.kind(), format!("{what}: {err}"))
+            })?;
+            let owed = tier.install_recovered(permit, &spec, dirs, rt.flush, rt.files);
+            if let Some(cell) = self.shared.durable.borrow_mut().as_mut() {
+                cell.extents.attach(owed);
+            }
         }
         Ok(())
     }
@@ -1773,6 +1781,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                     });
                 }
             });
+            cell.issue_dir_syncs(|op| cx.push(op));
         }
         if let Some(cold) = cold {
             // ADR-0178 D2, ADR-0088 D5: maintain-class reads consult the durable

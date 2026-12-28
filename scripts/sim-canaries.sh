@@ -1332,6 +1332,9 @@ ordered_rows=(
   # Planted, each attach table's first install makes one such call: both read 1.
   "inf_canary_attach_defect_once m45-backfill attach-defects:1"
   "inf_canary_attach_defect_once m45-backfill idx_attach_defects:1"
+  # An attach syncs the three directories its files rest on (ADR-0261 D4). Planted, `cold/` alone:
+  # a cut takes `ns-N`, and an acknowledged value with it.
+  "inf_canary_attach_names_unsynced crate-test inf-sim/dst lib boot_order::attach::a_new_namespaces_first_extent_outlives_a_cut_of_the_unsynced_names acknowledged: true"
   "inf_canary_backfill_one_index crate-test inf-store test:index_maint_meter a_later_index_that_passes_the_ceiling_parks_its_own_build the walking index measured alone"
   "inf_canary_backfill_one_index crate-test inf-store test:index_maint_meter a_later_index_that_passes_the_entry_cap_parks_its_own_build the walking index measured alone"
   "inf_canary_backfill_one_index crate-test inf-store test:index_maint_schedule a_schedule_keeps_every_index_state_judged passes its converged indexes together"
@@ -1841,6 +1844,14 @@ ordered_rows=(
   # `fsync(2)` promises a directory's entry for a full sync alone (ADR-0261 D1). Planted, a
   # directory's sync asks for its data, as a file's does.
   "inf_canary_dir_sync_data_only crate-test inf-runtime/uring lib a_directorys_sync_is_a_full_one a directory's sync asks for its names"
+  # A directory's failed sync stops the node (ADR-0084 D4). Planted, it proves the names.
+  "inf_canary_dir_sync_error_swallowed crate-test inf-sim/dst lib boot_order::attach::a_failed_sync_of_a_new_namespaces_directory_stops_the_node the node ran on over a failed directory sync"
+  # A directory's sync holds its namespace's position (ADR-0261 D4). Planted, it holds none.
+  "inf_canary_dir_sync_no_hold crate-test inf-server lib a_directorys_sync_holds_the_drain HANDED ON UNDER A DIRECTORY'S SYNC"
+  # A directory has one sync in the driver at a time (ADR-0261 D4). Planted, a second goes beside.
+  "inf_canary_dir_sync_twice crate-test inf-server lib an_attach_syncs_three_directories_one_at_a_time_and_holds_its_namespace one sync a turn"
+  # A directory's sync is charged at its push (ADR-0261 D3). Planted, it is not.
+  "inf_canary_dir_sync_unmetered crate-test inf-sim/dst lib boot_order::attach::an_attach_syncs_its_three_directories_once_and_charges_each UNMETERED"
   # A write the disk budget refused asks compaction for its bytes until they fit (ADR-0063 D2).
   # Planted, the refusal is forgotten at the next refresh, which leaves a few bytes to admit: the
   # table is refused for good beside its dead bytes.
@@ -1944,6 +1955,14 @@ ordered_rows=(
   # derivation (ADR-0238 D2), read at a peer's leg arm. Planted, it renders the decoded access
   # re-encoded with its residual dropped.
   "inf_canary_explain_from_ast crate-test inf-server lib explain_is_what_a_leg_runs range: EXPLAIN is not the program a leg ran"
+  # The simulated ring ends an extent's close one entry after its push (ADR-0261 D5). Planted, in
+  # the same one.
+  "inf_canary_extent_close_same_entry crate-test inf-sim/dst test:tier_ops an_extents_close_ends_an_entry_after_its_push an extent's close ended in its own entry"
+  # A name is proved by a sync pushed after it was made (ADR-0261 D5). Planted, by any.
+  "inf_canary_extent_name_any_sync crate-test inf-log lib a_unit_ends_once_with_nothing_out_in_every_order a receipt before its name's sync"
+  # A write and its linked barrier are both reaped before the close (ADR-0261 D5). Planted, a
+  # failed write closes the descriptor its barrier names.
+  "inf_canary_extent_pair_reaped_half crate-test inf-log lib a_unit_ends_once_with_nothing_out_in_every_order a close beside an operation"
   # A replayed reference finds its extent's parked death by id (ADR-0220 D20: registering takes
   # the id off the queues). Planted, it walks every parked death, k²/2 looks for k overwrites.
   "inf_canary_extent_park_walk crate-test inf-store lib a_revival_finds_its_parked_death_without_a_walk a revival walked the parked deaths"
@@ -1951,6 +1970,8 @@ ordered_rows=(
   # at the old address, whose death frees an extent a live key names: the harness's own look at
   # each reclaimed extent, before its file goes. Four seeds, since one in eight or so moves no blob.
   "inf_canary_extent_ref_stays m4-recovery model-live --sweep 4 --seed 0x4"
+  # A unit is free once its close ended (ADR-0261 D5). Planted, it is at the close's push.
+  "inf_canary_extent_unit_free_at_close crate-test inf-log lib a_unit_ends_once_with_nothing_out_in_every_order a close was out"
   # A negative `f64` sorts below a smaller one (ADR-0074 D2). Planted, its key keeps its
   # magnitude's order, and every oracle that shares the encoder agrees with the tree.
   "inf_canary_f64_key_order m45-index-equiv equiv-tree: --sweep 96 --seed 0xD5EE0000"
@@ -2001,6 +2022,9 @@ ordered_rows=(
   # its hook took both trees' entries. Planted, the holders' run alone: the building tree
   # keeps none of the key's entries after a SET of the same value.
   "inf_canary_forget_one_range crate-test inf-store test:index_maint_meter the_gate_s_eviction_of_a_written_key_forgets_both_runs the evicted key's entry stays"
+  # A frame that may name an extent waits for its directory's names (ADR-0261 D4). Planted, for
+  # the extent's own barrier alone.
+  "inf_canary_frame_before_attach_syncs crate-test inf-sim/dst lib boot_order::attach::a_first_extents_answer_waits_for_its_directorys_names ANSWERED BEFORE ITS DIRECTORY'S NAMES"
   # A data directory on overlayfs is refused before any lock (ADR-0222 D6). Planted, it passes.
   "inf_canary_fs_check_skipped crate-test inf-server lib overlayfs_alone_is_refused_of_the_file_systems overlayfs is refused"
   # A full device refuses a write in place too: the next boot appends it (ADR-0063 D1's deviation).
@@ -4215,6 +4239,8 @@ ordered_rows=(
   # A drain that never ends is ended by the node itself, at its stated deadline and naming the
   # wait (P1 of ADR-0240), long before the test's own bound. Planted, cell 0 never drains.
   "inf_canary_stop_never_drains crate-test infinityd test:graceful_stop sigterm_drains_and_exits_zero stop drain timed out after 150000 ms"
+  # A stop waits for a directory's sync in the driver (ADR-0261 D6). Planted, it looks at none.
+  "inf_canary_stop_skips_extents crate-test inf-sim/dst lib boot_order::attach::a_stop_waits_for_a_directorys_sync STOPPED OVER A DIRECTORY'S SYNC"
   # The stop's mark ends every parser (ADR-0196 A1.1). Planted, it reaches active slots alone,
   # and a SET held past the stop runs.
   "inf_canary_stop_skips_peer_reader crate-test inf-server lib stop_ends_every_reader set-after-stop"
@@ -4379,6 +4405,9 @@ ordered_rows=(
   # ADR-0236 A2.1: a commit seals no file that begins at the walk's watermark, so its dead bytes are
   # not the landing's: a need seals it (ADR-0257 D4). Planted, a checkpoint is asked for it for good.
   "inf_canary_unclaimed_file_asked crate-test inf-store test:tiered_room_need a_refused_write_seals_the_open_file_that_no_commit_seals FOR NOTHING"
+  # A checkpoint's unit lists tier files, and waits for the names above them (ADR-0261 D4).
+  # Planted, it is staged while one is owed: a cut leaves a node that does not start.
+  "inf_canary_unit_before_attach_syncs crate-test inf-sim/dst lib boot_order::attach::a_checkpoints_unit_waits_for_the_names_above_its_tier_files A UNIT OVER A DIRECTORY A CUT MAY TAKE"
   # ADR-0156 D3: only a consumed `Unlinked` or `AlreadyAbsent` drops a file's
   # owner. Planted, the cell drops it at any result, so a failed unlink is
   # never retried, and the dropped namespace's file is on the disk once
