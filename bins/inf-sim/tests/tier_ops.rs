@@ -55,6 +55,46 @@ fn a_create_lands_at_its_end_and_a_sync_sent_before_covers_nothing_of_it() {
     assert_eq!(cold.cuts_that_keep(BLOB_NAME), EVERY_CUT);
 }
 
+/// An extent's close is out for a turn at least: its descriptor is the disk's
+/// until the entry after its push, where any other close ends in its own.
+#[test]
+fn an_extents_close_ends_an_entry_after_its_push() {
+    let mut cold = Cold::new(Some(device()), Plant::None);
+    let fd = cold.create(BLOB);
+    let sealed = cold.open(BLOB);
+    cold.push_close(fd, TokenClass::ExtentClose, 4);
+    cold.push_close(sealed, TokenClass::TierClose, 4);
+    let ended = cold.reap();
+    let extents = ended.iter().filter(|done| done.token.class() == TokenClass::ExtentClose);
+    assert_eq!(extents.count(), 0, "an extent's close ended in its own entry");
+    let (class, _, result) = only(ended);
+    assert_eq!(class, TokenClass::TierClose);
+    assert!(matches!(result, CompletionResult::Closed), "{result:?}");
+    assert_eq!(cold.disk.driver_descriptors(), 1, "the extent's descriptor is out");
+    let (class, slot, result) = only(cold.reap());
+    assert_eq!((class, slot), (TokenClass::ExtentClose, 4));
+    assert!(matches!(result, CompletionResult::Closed), "{result:?}");
+    assert_eq!(cold.disk.driver_descriptors(), 0);
+    assert!(cold.reap().is_empty(), "it ends once");
+}
+
+/// Two extents closed in one entry each end in the next, in their order.
+#[test]
+fn two_extents_closed_in_one_entry_both_end_in_the_next() {
+    let mut cold = Cold::new(Some(device()), Plant::None);
+    let fds = [cold.create(BLOB), cold.open(BLOB)];
+    for (fd, slot) in fds.into_iter().zip(4..) {
+        cold.push_close(fd, TokenClass::ExtentClose, slot);
+    }
+    assert!(cold.reap().is_empty());
+    assert_eq!(cold.disk.driver_descriptors(), 2, "both are out");
+    let ended = cold.reap();
+    assert!(ended.iter().all(|done| matches!(done.result, CompletionResult::Closed)));
+    let slots: Vec<_> = ended.iter().map(|done| done.token.slot()).collect();
+    assert_eq!(slots, [4, 5]);
+    assert_eq!(cold.disk.driver_descriptors(), 0);
+}
+
 /// A directory's sync answers when its device has ended it, and no name is
 /// proved an instant before.
 #[test]

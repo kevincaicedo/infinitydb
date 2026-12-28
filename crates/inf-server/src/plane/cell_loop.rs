@@ -904,7 +904,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// into `Draining` with its queue and its `Peer` parser; the client
     /// leaves `CLIENT LIST` for good and `active`; the local registries are
     /// not touched (the drain's end drops them); the pump is woken.
-    fn on_closed(&mut self, cx: &mut LoopCx<'_>, key: ConnKey) {
+    pub(super) fn on_closed(&mut self, cx: &mut LoopCx<'_>, key: ConnKey) {
         let takes = self.shared.inbox_takes.get();
         // The move into `Draining` is the slab's, which counts it, so
         // `draining <= live` holds (ADR-0123 A1).
@@ -1015,208 +1015,17 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                     let _ = cx.executor.wake(pump);
                 }
             }
-            // Its slot is no connection's, and would name whichever has it.
-            CompletionResult::Closed if c.token.class() == TokenClass::TierClose => {
-                unreachable!("no op of the plane closes a tier file")
-            }
-            CompletionResult::Closed => self.on_closed(cx, Self::key_of(c.token)),
+            CompletionResult::Closed => self.on_close_ended(cx, c.token),
             CompletionResult::Error { buf, errno } => {
                 if let Some(buf) = buf {
                     cx.pool.release(buf);
                 }
-                // Tier-flush op failures (M4.5-S31, ADR-0084 D4) are the
-                // round's to classify at the next MAINTAIN — ENOSPC
-                // latches admission and retries; a failed barrier is
-                // fatal there (fail-stop). Never connection housekeeping.
-                if matches!(c.token.class(), TokenClass::TierFlushWrite | TokenClass::TierFlushSync)
-                {
-                    let mut tier = self.shared.tier.borrow_mut();
-                    let tier = tier.as_mut().expect("tier-flush completion implies tier state");
-                    tier.on_flush_completion(c.token, Some(errno));
-                    return;
-                }
-                // Log-op failures are fail-stop territory, never
-                // connection housekeeping. A zero-fill write failing is
-                // the same class: the device refused a log write.
-                if matches!(
-                    c.token.class(),
-                    TokenClass::LogWrite | TokenClass::Fsync | TokenClass::ZeroFillWrite
-                ) {
-                    let mut durable = self.shared.durable.borrow_mut();
-                    let cell = durable.as_mut().expect("log completion without durable plane");
-                    // `-> !`: the empty match pins the divergence here, so
-                    // the housekeeping tail below is unreachable by
-                    // construction (L13 style row) — a log token never
-                    // reaches the connection arms.
-                    match cell.on_log_error(c.token, errno) {}
-                }
-                // Checkpoint-op failures abort the checkpoint, never the
-                // process (ADR-0221 D10: the old checkpoint + log stay valid);
-                // the token is not a connection.
-                if matches!(c.token.class(), TokenClass::CkptWrite | TokenClass::CkptSync) {
-                    let mut durable = self.shared.durable.borrow_mut();
-                    let cell = durable.as_mut().expect("ckpt completion without durable plane");
-                    cell.on_ckpt_error(errno);
-                    return;
-                }
-                // MANIFEST-swap barrier failure: old recovery unit kept
-                // (M2-S11, the checkpoint-abort class — ADR-0221 D15).
-                if c.token.class() == TokenClass::ManifestSync {
-                    let mut durable = self.shared.durable.borrow_mut();
-                    let cell = durable.as_mut().expect("manifest completion without durable plane");
-                    cell.on_manifest_error(errno);
-                    return;
-                }
-                // Cold-read failure (M4-S26): custody must release —
-                // waiters observe the typed errno and the command layer
-                // answers a typed error, never a crash (operating error).
-                // The receipt is recorded here; the next turn's
-                // `before_execute` delivers its members (ADR-0181 R1).
-                if c.token.class() == TokenClass::TierRead {
-                    let tier = self.shared.tier.borrow();
-                    let cold = tier
-                        .as_ref()
-                        .and_then(|t| t.cold.as_ref())
-                        .expect("TierRead completion implies a live cold-read engine");
-                    record_cold_receipt(cold, c.token, Err(errno), cx.now.as_micros());
-                    return;
-                }
-                // Accept-path failures belong to the listener, never to a
-                // connection: count them. The driver delivers one only when
-                // it parks the arm, on an exhaustion or a broken-listener
-                // errno (`classify_accept_errno`); a transient one never
-                // surfaces. The accept-retry owner re-arms the listener a
-                // retry window later, the only way back for a broken one
-                // (ADR-0118 D2). Armed only from Idle: failures inside a
-                // window coalesce into its one arm.
-                if c.token.class() == TokenClass::Accept {
-                    self.shared.accept_errors.set(self.shared.accept_errors.get() + 1);
-                    // Canary: the failure re-arms the listener at once, the
-                    // spin into a persistent failure the window prevents.
-                    #[cfg(inf_canary_accept_retry_at_once)]
-                    cx.push(IoOp::AcceptArm {
-                        listener: self.listener,
-                        token: CompletionToken::new(TokenClass::Accept, CONN_SLOT_CAP, 0),
-                    });
-                    let owner = &self.accept_retry;
-                    #[cfg(not(inf_canary_accept_retry_late))]
-                    let deadline = cx.now.saturating_add(ACCEPT_RETRY);
-                    // Canary: the retry falls due 2 ms past its window.
-                    #[cfg(inf_canary_accept_retry_late)]
-                    let deadline =
-                        cx.now.saturating_add(ACCEPT_RETRY).saturating_add(Nanos::from_millis(2));
-                    let mut timers = cx.timers();
-                    if timers.phase(owner) == OwnerPhase::Idle {
-                        timers
-                            .arm(owner, deadline)
-                            .expect("the accept retry arms from Idle inside the clock's range");
-                    }
-                    return;
-                }
-                // The reserved slot is a refused accept (ADR-0123 D1): a
-                // failed refusal send still closes its fd; nothing else
-                // rides that slot.
-                if c.token.slot() == CONN_SLOT_CAP {
-                    if c.token.class() == TokenClass::Send {
-                        self.close_refused(cx, c.token);
-                    }
-                    return;
-                }
-                // Only connection classes reach housekeeping — a class
-                // this arm does not know must not tear down whichever
-                // connection shares its slot/generation.
-                if !matches!(
-                    c.token.class(),
-                    TokenClass::Recv | TokenClass::Send | TokenClass::Close
-                ) {
-                    return;
-                }
-                // `close(2)` releases the descriptor whatever it returns, so
-                // a `Close`-class error is the op's terminal completion, as
-                // `Closed` is; a receive or send error is the peer gone.
-                let key = Self::key_of(c.token);
-                if c.token.class() == TokenClass::Close {
-                    self.on_closed(cx, key);
-                } else {
-                    self.peer_gone(cx, key);
-                }
+                self.on_op_error(cx, c.token, errno);
             }
-            // Log + checkpoint file ops: routed by token
-            // class into the durable cell — lease release on a write's
-            // terminal completion; watermark advance + gated-ack wakes on
-            // a log Synced; checkpoint progress on the ckpt classes.
-            CompletionResult::LogWritten => {
-                // Tier-flush writes (M4.5-S31): a round-counter update in
-                // the tier plane — never the WAL frame lease's custody.
-                if c.token.class() == TokenClass::TierFlushWrite {
-                    let mut tier = self.shared.tier.borrow_mut();
-                    let tier = tier.as_mut().expect("tier-flush completion implies tier state");
-                    tier.on_flush_completion(c.token, None);
-                    return;
-                }
-                let mut durable = self.shared.durable.borrow_mut();
-                let cell = durable.as_mut().expect("LogWritten without durable plane");
-                match c.token.class() {
-                    TokenClass::CkptWrite => cell.on_ckpt_written(),
-                    // ADR-0086 D4: a zero slice landed on the next
-                    // segment — the rotor's cursor, never the frame lease.
-                    TokenClass::ZeroFillWrite => cell.on_zero_fill_written(),
-                    TokenClass::Accept
-                    | TokenClass::Recv
-                    | TokenClass::Send
-                    | TokenClass::Close
-                    | TokenClass::Wake
-                    | TokenClass::LogWrite
-                    | TokenClass::Fsync
-                    | TokenClass::CkptSync
-                    | TokenClass::ManifestSync
-                    | TokenClass::TierRead
-                    | TokenClass::TierFlushWrite
-                    | TokenClass::TierFlushSync
-                    | TokenClass::TierOpen
-                    | TokenClass::TierClose
-                    | TokenClass::TierCreate
-                    | TokenClass::DirSync => cell.on_log_written(cx, c.token),
-                }
-            }
-            CompletionResult::Synced => {
-                // Tier-flush barriers (M4.5-S31): recorded here, applied
-                // at MAINTAIN — flush watermarks never ride the WAL
-                // commit ledger (ADR-0084 D1).
-                if c.token.class() == TokenClass::TierFlushSync {
-                    let mut tier = self.shared.tier.borrow_mut();
-                    let tier = tier.as_mut().expect("tier-flush completion implies tier state");
-                    tier.on_flush_completion(c.token, None);
-                    return;
-                }
-                let mut durable = self.shared.durable.borrow_mut();
-                let cell = durable.as_mut().expect("Synced without durable plane");
-                if c.token.class() == TokenClass::CkptSync {
-                    cell.on_ckpt_synced();
-                } else if let Some(landed) = crate::ckpt::Landed::of(&c) {
-                    cell.on_manifest_synced(landed);
-                } else if c.token.class() == TokenClass::DirSync {
-                    // Its slot is no ticket of the WAL's commit ledger.
-                    unreachable!("no op of the plane is a directory's own sync")
-                } else {
-                    cell.on_synced(cx, c.token);
-                }
-            }
-            CompletionResult::TierRead => {
-                // M4-S26: route into the custody table — this iteration's
-                // `before_execute` delivers its members, so their futures
-                // run in this iteration's EXECUTE slice (ADR-0181 R1, R2).
-                let tier = self.shared.tier.borrow();
-                let cold = tier
-                    .as_ref()
-                    .and_then(|t| t.cold.as_ref())
-                    .expect("TierRead completion implies a live cold-read engine");
-                record_cold_receipt(cold, c.token, Ok(()), cx.now.as_micros());
-            }
-            // The descriptor would have no owner to close it.
-            CompletionResult::TierOpened { .. } => {
-                unreachable!("no op of the plane opens a tier file")
-            }
+            CompletionResult::LogWritten => self.on_written(cx, c.token),
+            CompletionResult::Synced => self.on_barrier(cx, &c),
+            CompletionResult::TierRead => self.on_cold_receipt(cx, c.token, Ok(())),
+            CompletionResult::TierOpened { .. } => Self::on_tier_opened(c.token),
         }
     }
 
@@ -2459,20 +2268,6 @@ fn publish_durable_stats(node: &NodeInfo, stats: crate::durable::DurableStats) {
     node.recycle_waits_satisfied.set(stats.recycle_waits_satisfied);
     node.recycle_waits_expired.set(stats.recycle_waits_expired);
     node.recycle_wait_active_bytes_max.set(stats.recycle_wait_active_bytes_max);
-}
-
-/// Records a cold-read receipt the dispatch decided (ADR-0181 R1). A foreign
-/// receipt is the host's to count; the dispatch has nothing more to do with
-/// either answer.
-fn record_cold_receipt(
-    cold: &inf_runtime::ColdReads,
-    token: inf_runtime::CompletionToken,
-    result: Result<(), i32>,
-    now_us: u64,
-) {
-    match cold.record_completion(token, result, now_us) {
-        inf_runtime::ColdReceipt::Recorded | inf_runtime::ColdReceipt::Foreign => {}
-    }
 }
 
 /// A drain with no event: a MAINTAIN slice's, a turn's, the iteration's

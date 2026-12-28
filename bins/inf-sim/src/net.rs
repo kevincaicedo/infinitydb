@@ -664,6 +664,10 @@ pub struct SimDriver {
     /// order: each is submitted at the first driver entry after its hold
     /// lifts, ahead of that entry's own ops.
     held_reads: Vec<IoOp>,
+    /// The closes of an extent's descriptor the last entry carried: each ends
+    /// at the next one, since a ring may answer a close a turn after its push
+    /// and the unit is out until then (ADR-0261 D5).
+    closing: Vec<(RawFd, CompletionToken)>,
     /// The fds of the writes and syncs the last `submit_and_reap` carried
     /// from the loop: the device's reading of a park's own submit. One
     /// list, cleared at each submit, its capacity the largest submit's.
@@ -878,6 +882,7 @@ impl SimDriver {
             pending_syncs: Vec::new(),
             held_ops: Vec::new(),
             held_reads: Vec::new(),
+            closing: Vec::new(),
             submitted_io: Vec::new(),
             ops: Vec::new(),
             stats: SubmitStats::default(),
@@ -1348,6 +1353,16 @@ fn plain_write(
     }
 }
 
+/// A close's end. A file's descriptor is the disk's; a socket's has no table to
+/// be closed in twice.
+fn close_file(disk: Option<&SimDisk>, fd: RawFd) -> CompletionResult {
+    let disk = disk.filter(|disk| disk.is_file_fd(fd));
+    match disk.map(|disk| disk.driver_close(fd)) {
+        None | Some(Ok(())) => CompletionResult::Closed,
+        Some(Err(err)) => CompletionResult::Error { errno: write_errno(&err), buf: None },
+    }
+}
+
 /// A `DirSync`'s end against the disk. `Plant::FsyncLies` applies, as to every
 /// barrier: a `Synced` that covered nothing.
 fn dir_sync(disk: &SimDisk, plant: Plant, dir: DirFd, sent: SyncMark) -> CompletionResult {
@@ -1766,6 +1781,10 @@ impl BackendDriver for SimDriver {
             }
         }
 
+        for (fd, token) in self.closing.drain(..) {
+            out.push(Completion { token, result: close_file(self.disk.as_ref(), fd) });
+        }
+
         if !net.held_sends.is_empty() {
             net.release_held_sends(pool, out);
         }
@@ -1833,6 +1852,13 @@ impl BackendDriver for SimDriver {
                         };
                     out.push(Completion { token, result });
                 }
+                // Canary: an extent's close ends in the entry that pushed it.
+                IoOp::Close { fd, token }
+                    if token.class() == TokenClass::ExtentClose
+                        && !cfg!(inf_canary_extent_close_same_entry) =>
+                {
+                    self.closing.push((fd, token));
+                }
                 IoOp::Close { fd, token } => {
                     if let Some(conn) = net.conns.get_mut(&fd) {
                         conn.server_closed = true;
@@ -1845,15 +1871,7 @@ impl BackendDriver for SimDriver {
                             out.push(Completion { token, result });
                         }
                     }
-                    // A file's descriptor is the disk's; a socket's has no
-                    // table to be closed in twice.
-                    let disk = self.disk.as_ref().filter(|disk| disk.is_file_fd(fd));
-                    let result = match disk.map(|disk| disk.driver_close(fd)) {
-                        None | Some(Ok(())) => CompletionResult::Closed,
-                        Some(Err(err)) => {
-                            CompletionResult::Error { errno: write_errno(&err), buf: None }
-                        }
-                    };
+                    let result = close_file(self.disk.as_ref(), fd);
                     out.push(Completion { token, result });
                     // An fd returned: an exhaustion-parked arm resumes
                     // (the driver contract's own resume path); a broken

@@ -1593,6 +1593,8 @@ pub(super) enum CreateRefused {
     Store(inf_store::NsError),
     /// The directory names no grant this cell can install it at.
     Grant(crate::tier_cell::InstallRefused),
+    /// Its directory could not be made or opened (`EMFILE` for one).
+    Directory(std::io::Error),
 }
 
 impl From<inf_store::NsError> for CreateRefused {
@@ -1614,6 +1616,9 @@ impl CreateRefused {
             CreateRefused::Grant(crate::tier_cell::InstallRefused::Occupied) => {
                 w.error("ERR internal: the namespace's grant position holds an owner on this cell");
             }
+            CreateRefused::Directory(err) => {
+                w.error(&format!("ERR the namespace's directory cannot be made or opened: {err}"));
+            }
         }
     }
 }
@@ -1625,6 +1630,9 @@ impl CreateRefused {
 /// `ns_create`: the grant admitted first (it moves nothing), the store's
 /// fallible reservation next, the pipeline last. A grant the directory
 /// does not name, or a position this cell holds, refuses before any effect.
+/// The namespace's own directories are made and opened between the admission
+/// and the reservation (ADR-0261 D4), and refuse with at most an empty one
+/// left; their syncs are the durable cell's from here.
 pub(super) fn apply_create<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     spec: inf_store::NsSpec,
@@ -1632,13 +1640,21 @@ pub(super) fn apply_create<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
     let Some(tier) = spec.tier else {
         return Ok(shared.store.borrow_mut().ns_create(spec, &shared.census)?);
     };
-    let permit = match shared.tier.borrow_mut().as_mut() {
-        Some(cell) => cell.admit_install(spec.id).map_err(CreateRefused::Grant)?,
+    let (permit, dirs) = match shared.tier.borrow_mut().as_mut() {
+        Some(cell) => {
+            let permit = cell.admit_install(spec.id).map_err(CreateRefused::Grant)?;
+            let dirs = cell.make_dirs(&permit).map_err(CreateRefused::Directory)?;
+            (permit, dirs)
+        }
         None => return Err(CreateRefused::Grant(crate::tier_cell::InstallRefused::NotDeclared)),
     };
     shared.store.borrow_mut().ns_create(spec, &shared.census)?;
     if let Some(cell) = shared.tier.borrow_mut().as_mut() {
-        cell.install(permit, &tier);
+        let owed = cell.install(permit, &tier, dirs);
+        // No durable plane, no syncs: such a cell promises no name.
+        if let Some(durable) = shared.durable.borrow_mut().as_mut() {
+            durable.extents.attach(owed);
+        }
     }
     Ok(())
 }

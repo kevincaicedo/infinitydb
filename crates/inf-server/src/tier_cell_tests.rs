@@ -129,6 +129,12 @@ impl<F: SegmentFs + Clone> TierCell<F> {
     /// tiered `CREATE` does, and installs its owner; returns its index in
     /// the Live order. `None` when every position is held.
     pub(crate) fn try_create_ns(&mut self, ns: NsId, spec: &TierSpec) -> Option<usize> {
+        drop(self.try_attach_ns(ns, spec)?);
+        self.live().position(|t| t.ns == ns)
+    }
+
+    /// The same, with the syncs its attach owes.
+    fn try_attach_ns(&mut self, ns: NsId, spec: &TierSpec) -> Option<Attached<F::File>> {
         let grants = self.grants.as_mut().expect("a standalone cell's grants");
         let directory = Arc::clone(&grants.directory);
         let vacant = grants
@@ -141,8 +147,8 @@ impl<F: SegmentFs + Clone> TierCell<F> {
         grants.writer.as_mut().expect("a standalone writer").stage_declared(vacant, ns.0);
         let _published = grants.writer.as_mut().expect("a standalone writer").publish();
         let permit = self.admit_install(ns).expect("a Declared grant at a Vacant position");
-        self.install(permit, spec);
-        self.live().position(|t| t.ns == ns)
+        let dirs = self.make_dirs(&permit).expect("a directory of its own");
+        Some(self.install(permit, spec, dirs))
     }
 
     /// Takes `lender`'s directory and transport part, or gives them back: a
@@ -1498,6 +1504,23 @@ fn a_held_extent_read_or_an_unsettled_barrier_holds_the_drain() {
     assert_eq!(cell.receipt_for(0), 0, "no receipt while held");
     cell.retire_walk(Nanos(0), |_| true, |fence| fence <= 7);
     assert_eq!(cell.draining(), (0, 0), "both ended: drained");
+    assert_eq!(cell.receipt_for(0), 16);
+}
+
+/// A dropped namespace holds its position while a sync its attach owes is owed
+/// or in the driver (ADR-0261 D4): the position is given to nobody, and
+/// `cold/`'s descriptor stays open under the sync that names it.
+#[test]
+fn a_directorys_sync_holds_the_drain() {
+    let mut cell = TierCell::standalone(MemFs::new(), 0, PathBuf::from("/shard-0"), census());
+    let owed = cell.try_attach_ns(NsId(16), &spec()).expect("a Vacant position");
+    cell.drop_ns(NsId(16));
+    cell.retire_walk(Nanos(0), |_| true, |_| true);
+    assert_eq!(cell.draining(), (1, 0), "HANDED ON UNDER A DIRECTORY'S SYNC");
+    assert_eq!(cell.receipt_for(0), 0, "no receipt while held");
+    drop(owed);
+    cell.retire_walk(Nanos(0), |_| true, |_| true);
+    assert_eq!(cell.draining(), (0, 0), "its last sync ended: drained");
     assert_eq!(cell.receipt_for(0), 16);
 }
 
