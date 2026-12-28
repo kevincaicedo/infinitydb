@@ -207,19 +207,6 @@ impl PathProgram {
         Some(self.classed_steps())
     }
 
-    /// The program's one-value read, where it names at most one value, its
-    /// class read off the bytes at this call: for an owner that evaluates a
-    /// program once. One that keeps its program keeps a [`ClassedPath`].
-    #[inline]
-    #[must_use]
-    pub fn single(&self) -> Option<SinglePath<'_>> {
-        // The plant: no path is classed as one value, so each is evaluated.
-        if cfg!(inf_canary_class_is_general) {
-            return None;
-        }
-        self.simple_steps().map(|steps| SinglePath { steps })
-    }
-
     /// The steps of a program that [`simple_steps`](PathProgram::simple_steps)
     /// found simple, now or when its [`ClassedPath`] was made.
     #[inline]
@@ -265,8 +252,7 @@ impl ClassedPath {
     }
 }
 
-/// A program that names at most one value ([`ClassedPath::single`],
-/// [`PathProgram::single`]).
+/// A program that names at most one value ([`ClassedPath::single`]).
 pub struct SinglePath<'a> {
     pub(super) steps: SimpleSteps<'a>,
 }

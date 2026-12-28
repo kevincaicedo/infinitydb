@@ -108,8 +108,8 @@ pub use path::{
 pub use ser::{
     Check, CheckStep, Emit, EmitError, EmitSink, EmitStep, LentEmit, LentMeasureStep, Measure,
     MeasureStep, OwnedEmit, Reply, ReplyTooLarge, SerializeOpts, SerializeStop, StepBudget,
-    serialize_canonical_into, serialize_into, serialize_into_bounded, serialize_match_into_bounded,
-    serialize_number_text, serialize_reply_into_bounded,
+    serialize_canonical_into, serialize_into, serialize_into_bounded, serialize_number_text,
+    serialize_reply_into_bounded,
 };
 #[cfg(any(test, fuzzing))]
 pub use ser::{SlicedStep, measure_sliced, serialize_sliced};

@@ -723,21 +723,8 @@ fn get_one<'a>(
     let Some(read) = read_doc(store, key, now)? else {
         return Ok(reply.null()?);
     };
-    // A path of one value is read where it stands; any other is evaluated.
-    let tree = match program.single(&limits) {
-        Some(single) => {
-            let value = single.read(read.root, reply.meter())?;
-            if !program.is_legacy() {
-                return reply.match_array(value, &args.opts);
-            }
-            value.map(Reply::Value)
-        }
-        None => {
-            let evaluation = program.eval(read.root, &limits, reply.meter())?;
-            path_reply(&program, evaluation)
-        }
-    };
-    let Some(tree) = tree else {
+    let evaluation = program.eval(read.root, &limits, reply.meter())?;
+    let Some(tree) = path_reply(&program, evaluation) else {
         return Err(ReplyError::PathMissing(path).into());
     };
     reply.reply_tree(&tree, &args.opts)

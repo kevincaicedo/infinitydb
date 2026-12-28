@@ -21,8 +21,7 @@ use crate::path::EntryMeter;
 use crate::ser::{
     CheckStep, Emit, EmitError, EmitStep, LentEmit, LentMeasureStep, Measure, MeasureStep,
     OwnedEmit, Reply, SerializeOpts, SerializeStop, SlicedStep, StepBudget, measure_sliced,
-    serialize_into, serialize_into_bounded, serialize_match_into_bounded,
-    serialize_reply_into_bounded, serialize_sliced,
+    serialize_into, serialize_into_bounded, serialize_reply_into_bounded, serialize_sliced,
 };
 use crate::ser_frozen as frozen;
 use crate::tape::{self, TAG_ARR, TAG_NULL, TAG_OBJ, TAG_STR24, TapeDoc};
@@ -412,45 +411,6 @@ fn hold_reply(value: MatchValue<'_>) {
             assert!(refused.is_err(), "a reply one byte over its budget was served");
         }
     }
-}
-
-/// A match array of one value or none is the reply walk's array of it: at
-/// every budget and at every meter the bytes left behind, the verdict and
-/// the spend are one, so no caller can tell which wrote its reply.
-#[test]
-fn a_match_array_agrees_with_the_reply_walk_at_every_budget_and_meter() {
-    let hold = |value: Option<MatchValue<'_>>, opts: &SerializeOpts<'_>, limit, entries| {
-        let tree = Reply::Array(value.into_iter().map(Reply::Value).collect());
-        let (mut got, mut want) = (b"before".to_vec(), b"before".to_vec());
-        let (mut meter, mut spent) =
-            (EntryMeter::with_limit(entries), EntryMeter::with_limit(entries));
-        let verdict = serialize_match_into_bounded(value, opts, &mut got, limit, &mut meter);
-        let walked = serialize_reply_into_bounded(&tree, opts, &mut want, limit, &mut spent);
-        assert_eq!(verdict, walked, "the verdict at limit {limit} and {entries} entries");
-        assert!(got == want, "the bytes at limit {limit} and {entries} entries");
-        assert_eq!(meter.left(), spent.left(), "the spend at limit {limit}, {entries} entries");
-        (verdict.is_ok(), got.len())
-    };
-    let (mut served, mut refused) = (0, 0);
-    for idoc in corpus() {
-        for value in [Some(root(&idoc)), None] {
-            for opts in [COMPACT, FORMATTED] {
-                let (whole, end) = hold(value, &opts, usize::MAX, u64::MAX);
-                assert!(whole, "a reply of no budget is served");
-                // Each edge of a small reply, and both ends of a large one.
-                let edges = (0..=(end + 1).min(80)).chain(end.saturating_sub(24)..=end + 1);
-                for limit in edges {
-                    let (ok, _) = hold(value, &opts, limit, u64::MAX);
-                    *(if ok { &mut served } else { &mut refused }) += 1;
-                }
-                let blocks = (end as u64).div_ceil(64);
-                for entries in (0..=2).chain(blocks.saturating_sub(1)..=blocks + 1) {
-                    hold(value, &opts, usize::MAX, entries);
-                }
-            }
-        }
-    }
-    assert!(served > 0 && refused > 0, "both verdicts were met");
 }
 
 /// `JSON.GET`'s path row: the reply walker's bytes are the frozen walker's

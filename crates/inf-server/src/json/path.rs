@@ -8,7 +8,7 @@ use inf_doc::apply::{ApplyError, ApplyOp, ApplyOutcome, apply};
 use inf_doc::cursor::MatchValue;
 use inf_doc::limits::DocLimits;
 use inf_doc::path::{
-    CompiledPath, EntryMeter, EvalLimits, Evaluation, FilteredError, PathProgram, SinglePath, eval,
+    CompiledPath, EntryMeter, EvalLimits, Evaluation, FilteredError, PathProgram, eval,
 };
 
 use super::reply::ReplyError;
@@ -59,12 +59,6 @@ impl JsonPath {
             JsonPath::Plain(program) => Some(program),
             JsonPath::Filtered(_) => None,
         }
-    }
-
-    /// The path's one-value read, where it names at most one value and
-    /// `limits` admits a match: [`Self::eval`]'s value, charge and stop.
-    pub(super) fn single(&self, limits: &EvalLimits) -> Option<SinglePath<'_>> {
-        self.plain().filter(|_| limits.max_matches > 0)?.single()
     }
 
     pub(super) fn log(&self) -> EditLog<'_> {
