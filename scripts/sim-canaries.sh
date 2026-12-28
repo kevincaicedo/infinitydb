@@ -2103,7 +2103,7 @@ ordered_rows=(
   # A subscriber counts as a receiver until the server reads its end of stream (ADR-0196 A1.2).
   # Planted, an end of stream does not end the count, so a half-closed one is counted.
   "inf_canary_half_closed_counted crate-test inf-server lib half_closed_subscriber_not_counted count-after-eof"
-  # A submitting turn's entries made only to reap are no submits of the L3 ratio (ADR-0007 A1.2).
+  # A submitting turn's entries made only to reap are no submits of the L3 ratio (ADR-0276 D1).
   # Planted, they count, and a turn of one submit reads 32 SQEs a submit for its 128.
   "inf_canary_harvest_counted crate-test inf-runtime test:reactor a_turns_harvests_are_no_submits one submit, and four entries that reaped"
   # A key's hash tag is found by words of eight bytes. Planted, a `{` in a word's last byte is
@@ -3958,7 +3958,7 @@ ordered_rows=(
   # over what it never reaped, and a cell's first turn leaves completions on the kernel's list.
   "inf_canary_ring_enters_unreaped crate-test inf-runtime/uring test:driver_conformance a_cells_first_turn_leaves_no_completion_on_the_kernels_list enters that left completions on the kernel's list"
   # A turn enters again only to reap what the kernel's cut left, within a bound of its own
-  # (ADR-0007 A1.1). Planted: an empty buffer group does not end those entries; none is made, which
+  # (ADR-0276 D2). Planted: an empty buffer group does not end those entries; none is made, which
   # the wire sees as submits too; the turn's own sends and buffer give-backs count, with the ring's
   # flag up or against the bound; the bounds are not read. On a kernel under 6.13, which cuts no
   # entry, the tests say `VACUOUS uncut-kernel` and no plant is caught.
@@ -3968,7 +3968,7 @@ ordered_rows=(
   "inf_canary_ring_harvest_own crate-test inf-runtime/uring test:driver_conformance a_turns_own_sends_open_no_harvest a turn's own requests opened a harvest"
   "inf_canary_ring_harvest_own crate-test inf-runtime/uring test:driver_conformance a_turn_with_replies_to_send_takes_every_receive the turn's own sends spent its allowance"
   "inf_canary_ring_harvest_unbounded crate-test inf-runtime/uring test:driver_conformance a_turn_ends_at_its_bound_and_loses_nothing receives of at most 531"
-  "inf_canary_ring_harvest_unbounded crate-test inf-runtime/uring test:driver_conformance a_turn_of_long_receives_ends_at_its_bytes full buffers of at most 51"
+  "inf_canary_ring_harvest_unbounded crate-test inf-runtime/uring test:driver_conformance a_turn_of_long_receives_ends_at_its_bytes full buffers of at most 35"
   # ADR-0157 D3: an endpoint touches nothing after its release. Planted, the producer's drop
   # writes a slot, or reads the header's `mask`, after its decrement; the model whose owner
   # retires before the fixture's thread join reports that access as a causality violation.

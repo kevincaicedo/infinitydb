@@ -1026,7 +1026,7 @@ fn armed_streams(
 
 /// One turn takes every receive that is ready, each once: 100 sockets, on every
 /// backend. A kernel from 6.13 on finishes 20 of them in one enter, so the ring
-/// enters again (ADR-0007 A1); a backend that takes fewer than are ready leaves
+/// enters again (ADR-0276 D2); a backend that takes fewer than are ready leaves
 /// the rest of a cell's requests to as many turns.
 #[test]
 fn a_turn_delivers_every_receive_that_is_ready() {
@@ -1761,7 +1761,7 @@ mod full_submission_queue {
     }
 }
 
-/// What bounds a turn that enters again only to reap (ADR-0007 A1), on the product's ring. The
+/// What bounds a turn that enters again only to reap (ADR-0276 D2), on the product's ring. The
 /// oracle is each test's own list of what it sent. A kernel that cuts no enter brings everything
 /// in the turn's own, so a bound is judged where a harvest ran, and the count and the order
 /// everywhere.
@@ -2009,8 +2009,9 @@ mod harvest {
     #[test]
     fn a_turn_with_replies_to_send_takes_every_receive() {
         const READY: u32 = 256;
+        const { assert!((READY as usize) < HARVEST_BYTES_MAX, "the bytes would end the turn") };
         let Some((mut turns, mut peers)) = Turns::armed(BUFFERS, READY) else { return };
-        write_each(&mut peers, b"first");
+        write_each(&mut peers, b"1");
         turns.turn();
         let first = turns.slots();
         let first = turns.take_the_rest(first, READY);
@@ -2023,7 +2024,7 @@ mod harvest {
             turns.driver.push(IoOp::Send { fd, buf, len: 5, token: send_token(slot) });
             readers.push(reader);
         }
-        write_each(&mut peers, b"again");
+        write_each(&mut peers, b"2");
         let stats = turns.turn();
         let sent = turns.out.iter().filter(|c| matches!(c.result, CompletionResult::Sent { .. }));
         assert_eq!(sent.count(), READY as usize, "every reply left with the turn: {stats:?}");

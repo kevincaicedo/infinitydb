@@ -583,7 +583,7 @@ pub struct Capabilities {                  // boot-logged feature probe
     /// kqueue dev tier is false — gate tooling rejects it mechanically.
     pub performance_tier: bool,
 }
-// `harvests`: of `syscalls`, the entries past the call's own made only to reap (ADR-0007 A1);
+// `harvests`: of `syscalls`, the entries past the call's own made only to reap (ADR-0276 D2);
 // kqueue and the simulator's driver answer 0.
 pub struct SubmitStats { pub syscalls: u64, pub sqes: u64, pub cqes: u64, pub harvests: u64 }
 

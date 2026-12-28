@@ -63,7 +63,7 @@ fn m0_smoke_oracle_green() {
     assert_shadow_covered(&report, "m0-smoke");
 }
 
-/// ADR-0007 A1.1: 600 clients of one cell meet a turn of 512 receives, and
+/// ADR-0276 D2: 600 clients of one cell meet a turn of 512 receives, and
 /// the same clients with a hundred commands between them cannot, though 500
 /// of them hang up at once: that run says so, and is no pass.
 #[test]

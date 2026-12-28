@@ -449,7 +449,7 @@ impl Scenario {
     }
 
     /// Whether each cell has as many clients as a turn takes completions
-    /// (ADR-0007 A1.1): such a run must meet a turn that wide.
+    /// (ADR-0276 D2): such a run must meet a turn that wide.
     fn owes_a_wide_turn(&self) -> bool {
         self.connections / usize::from(self.cells) >= HARVEST_COMPLETIONS_MAX
     }
@@ -460,7 +460,7 @@ impl Scenario {
         if self.owes_a_wide_turn() { 4_096 } else { 128 }
     }
 
-    /// The widest turn a cell takes (ADR-0007 A1.1): 600 clients on one cell,
+    /// The widest turn a cell takes (ADR-0276 D2): 600 clients on one cell,
     /// so that one driver entry hands the loop 512 receives and more, where
     /// every other scenario has 64 connections a cell at most. The run is
     /// `VACUOUS` unless a turn was that wide.

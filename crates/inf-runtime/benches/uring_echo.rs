@@ -218,7 +218,7 @@ mod imp {
         let elapsed = window_start.elapsed().as_secs_f64();
         let frames = bytes / FRAME;
         let frames_per_sec = frames as f64 / elapsed;
-        // An entry made only to reap is no submit (ADR-0007 A1.2).
+        // An entry made only to reap is no submit (ADR-0276 D1).
         let sqes_per_submit = sqes as f64 / (syscalls - harvests).max(1) as f64;
         // Every entry reaps, as the loop's own tripwire counts it.
         let cqes_per_reap = cqes as f64 / syscalls.max(1) as f64;
