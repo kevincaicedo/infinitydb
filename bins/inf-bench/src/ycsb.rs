@@ -1639,11 +1639,9 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
         let blob = writeamp::blob_disposition(&scrape)?;
         m.row_write_amp(&format!("{} · blob: {}", disposition.render(), blob.render()));
         // Cold-read gate source (tiered rows only, worst loaded row).
-        if tiered_live {
-            if let Some(p99) = cold_read_p99_ms(&scrape) {
-                let worst = m.values.get("ycsb:cold_read_p99_ms").copied().unwrap_or(0.0);
-                m.set("ycsb:cold_read_p99_ms", worst.max(p99));
-            }
+        if tiered_live && let Some(p99) = cold_read_p99_ms(&scrape) {
+            let worst = m.values.get("ycsb:cold_read_p99_ms").copied().unwrap_or(0.0);
+            m.set("ycsb:cold_read_p99_ms", worst.max(p99));
         }
         // §19 saturation disposition: once per run at the shared config
         // (the mixed-audit probe shape), on the first zipfian row.
