@@ -65,7 +65,7 @@ use crate::store::{
 use crate::tiered::TieredTable;
 use crate::tiered::need::NeedCounters;
 use crate::tiered::promote::PromotionCounters;
-use crate::tiered::replay::{DeleteReads, DemoteProgress, Placement, ReplayRefusal, ReplaySpill};
+use crate::tiered::replay::{BootIo, DemoteProgress, Placement, ReplayRefusal, ReplaySpill};
 use crate::tiered::shadow::ShadowCounters;
 use crate::wall::WallAnchor;
 use crate::wheel::ExpiryBudget;
@@ -1999,19 +1999,15 @@ impl Keyspace {
             LogRecordView::Delete { ns, key } => {
                 let Some(entry) = self.tiered_entry(ns, key)? else { return Ok(None) };
                 let machine = spill.replay_mut(ns);
-                let (_removed, reads) = entry
+                let (_removed, io) = entry
                     .table
                     .replay_delete_lent(machine, entry.markers, key, entry.hash)
                     .map_err(|refusal| ReplayError::Replay { ns, refusal })?;
                 self.pending_displace.clear();
                 // The planted canary answers a `DEL` that read as one that
                 // did not, so its walk asks nothing after the reads.
-                let priced = reads == DeleteReads::Read && !cfg!(inf_canary_recover_del_unasked);
-                Ok(Some(if priced {
-                    ApplyAnswer::ConsumedPriced(ReplayOutcome::Applied)
-                } else {
-                    ApplyAnswer::Consumed(ReplayOutcome::Applied)
-                }))
+                let io = if cfg!(inf_canary_recover_del_unasked) { BootIo::None } else { io };
+                Ok(Some(applied(io)))
             }
             LogRecordView::StringExtentRef { ns, key, extent_id, offset, len } => {
                 let Some(entry) = self.tiered_entry(ns, key)? else { return Ok(None) };
@@ -2045,9 +2041,9 @@ impl Keyspace {
     /// empties — or waiting for room with the register armed.
     fn placed(&mut self, ns: NsId, placement: Placement) -> ApplyAnswer {
         match placement {
-            Placement::Placed(_) => {
+            Placement::Placed(_addr, io) => {
                 self.pending_displace.clear();
-                ApplyAnswer::Consumed(ReplayOutcome::Applied)
+                applied(io)
             }
             Placement::NeedsRoom => ApplyAnswer::NeedsRoom(ns),
         }
@@ -2352,6 +2348,9 @@ pub struct DiskAdmissionTotals {
     /// `disk_used` at each table's last admission recompute (sum) — the
     /// enforced snapshots, not a live `statvfs`.
     pub used_bytes: u64,
+    /// Bytes of emptied tier files that a landing, and then their unlink,
+    /// gives back (sum).
+    pub waiting_bytes: u64,
 }
 
 /// A deterministic, layout-independent summary of live logical state
@@ -2428,6 +2427,15 @@ enum ApplyAnswer {
     Consumed(ReplayOutcome),
     ConsumedPriced(ReplayOutcome),
     NeedsRoom(NsId),
+}
+
+/// The answer of a tiered record the table took, priced where it did boot
+/// I/O of its own: its walk asks its budget before the next.
+fn applied(io: BootIo) -> ApplyAnswer {
+    match io {
+        BootIo::None => ApplyAnswer::Consumed(ReplayOutcome::Applied),
+        BootIo::Done => ApplyAnswer::ConsumedPriced(ReplayOutcome::Applied),
+    }
 }
 
 /// The advance token, made in one place: [`answer`](advance::answer), which

@@ -1348,33 +1348,58 @@ fn registering_at_the_cap_panics() {
     }
 }
 
-/// ADR-0093 A1 (verify/settle split): under a pinned walk the read
-/// verifies the ticket and the settle is deferred; after the walk the
-/// next round settles it **without a read**, and `len()` was exact
-/// throughout.
+/// A ticket settles under a checkpoint's walk (ADR-0260 D9): the twin's slot
+/// goes, its address chains and the winner's pin lifts, so no ticket holds the
+/// head as long as a walk, and the space's account is exact throughout. The
+/// file's own bytes are `tiered_replay`'s
+/// `a_ticket_settled_under_a_walk_is_counted_dead_once_over_a_boot`.
 #[test]
-fn a_verified_ticket_settles_without_a_read_after_the_walk() {
+fn a_ticket_settles_under_a_walk_and_lets_the_head_go() {
     let mut h = Harness::new();
     let a = cold_key(&mut h, b"k", b"v1");
     let (_, b) = h.shadow_set(b"k", b"v2");
-    h.table.begin_ckpt_walk(1);
-    assert_eq!(h.table.shadow_work(4).len(), 1, "the read is legal under a walk (A1)");
+    let watermark = h.table.begin_ckpt_walk(1);
+    assert!(h.table.shadow_pinned_bytes() > 0 && a < watermark, "VACUOUS: no pin, or no twin");
+    assert_eq!(h.table.shadow_work(4).len(), 1, "the read is legal under a walk");
     let hash = KeyHasher::default().hash(b"k");
     let image = h.tier[&a.to_raw()].clone();
-    assert_eq!(h.table.resolve_shadow(hash, a, &image), ShadowVerdict::Deferred);
-    let t = h.table.shadow_of_winner(b).expect("open");
-    assert_eq!(t.verified_len, Some(image.len() as u32));
-    assert_eq!(h.table.shadow_unverified(), 0);
-    assert_eq!(h.table.len(), 1, "exact: verified same-key");
-    assert!(h.table.contains_pair(hash, a), "not settled under the walk");
-    assert_eq!(h.table.shadow_counters().deferred_walk, 1);
-    h.table.end_ckpt_walk();
-    assert!(h.table.shadow_work(4).is_empty(), "settled, nothing to read");
-    assert_eq!(h.table.shadow_pending(), 0);
-    assert!(!h.table.contains_pair(hash, a));
-    let c = h.table.shadow_counters();
-    assert_eq!((c.settled_without_read, c.resolved_same_key, c.verified), (1, 1, 1));
+    let verdict = h.table.resolve_shadow(hash, a, &image);
+    assert_eq!(verdict, ShadowVerdict::SameKey, "a ticket waits for the walk");
+    assert_eq!((h.table.shadow_pending(), h.table.shadow_pinned_bytes()), (0, 0));
+    assert!(!h.table.contains_pair(hash, a) && h.table.contains_pair(hash, b));
     h.check_accounting();
+    h.table.end_ckpt_walk();
+    let c = h.table.shadow_counters();
+    assert_eq!((c.resolved_same_key, c.verified, c.deferred_walk), (1, 1, 1));
+    assert_eq!(h.table.take_displacement_origins(hash, b), vec![(a.to_raw(), 1)]);
+    h.check_accounting();
+}
+
+/// ADR-0093 A1 (verify/settle split): a ticket that `DBSIZE`'s drain verified
+/// settles at the next round **without a read**, under a walk too, and `len()`
+/// was exact throughout.
+#[test]
+fn a_verified_ticket_settles_without_a_read() {
+    for walked in [false, true] {
+        let mut h = Harness::new();
+        let a = cold_key(&mut h, b"k", b"v1");
+        let (_, b) = h.shadow_set(b"k", b"v2");
+        let hash = KeyHasher::default().hash(b"k");
+        let image = h.tier[&a.to_raw()].clone();
+        assert_eq!(h.table.verify_shadow(hash, a, &image), ShadowVerdict::SameKey);
+        let t = h.table.shadow_of_winner(b).expect("open");
+        assert_eq!(t.verified_len, Some(image.len() as u32));
+        assert_eq!((h.table.shadow_unverified(), h.table.len()), (0, 1), "exact: verified");
+        if walked {
+            h.table.begin_ckpt_walk(1);
+        }
+        assert!(h.table.shadow_work(4).is_empty(), "settled, nothing to read");
+        assert_eq!((h.table.shadow_pending(), h.table.len()), (0, 1), "walk {walked}");
+        assert!(!h.table.contains_pair(hash, a));
+        let c = h.table.shadow_counters();
+        assert_eq!((c.settled_without_read, c.resolved_same_key, c.verified), (1, 1, 1));
+        h.check_accounting();
+    }
 }
 
 /// ADR-0093 A6: the pinned-suffix peak folds on every tail advance
@@ -1438,14 +1463,13 @@ fn a_full_origin_list_defers_the_settle_until_the_winner_moves() {
     assert_eq!(t.take_displacement_origins(hash, winner).len(), 1);
 }
 
-/// F-L07-02 (full-codebase review, lane L07): verified tickets whose
-/// settle a walk deferred settle in the registry's order — oldest
-/// winner, then ascending cold address — never in a hash map's
-/// per-process order. Four same-key twins on one rebuilt winner, all
-/// verified under a pinned walk, then one settle round against
+/// Verified tickets settle in the registry's order — oldest winner, then
+/// ascending cold address — never in a hash map's per-process order. Four same-key twins on one
+/// rebuilt winner, all verified and none settled, then one round against
 /// `RELOC_ORIGIN_CAP` (3): the **highest** cold address is the one that
 /// meets the cap and the winner's origins chain ascending. Sixteen fresh
-/// tables = sixteen hash seeds; pre-fix the survivor varied across them.
+/// tables = sixteen hash seeds: by a hash map's order the survivor varies
+/// across them.
 #[test]
 fn deferred_settles_run_in_registry_order_not_hash_order() {
     let key = b"k".to_vec();
@@ -1461,12 +1485,10 @@ fn deferred_settles_run_in_registry_order_not_hash_order() {
         t.rebuild_shadow_tickets(no_settle).expect("one RAM sibling: four tickets");
         assert_eq!(t.shadow_pending(), 4);
         let image = record_image(&key, b"old");
-        t.begin_ckpt_walk(8);
         for twin in &twins {
-            assert_eq!(t.resolve_shadow(hash, *twin, &image), ShadowVerdict::Deferred, "{round}");
+            assert_eq!(t.verify_shadow(hash, *twin, &image), ShadowVerdict::SameKey, "{round}");
         }
-        assert_eq!(t.shadow_unverified(), 0);
-        t.end_ckpt_walk();
+        assert_eq!((t.shadow_unverified(), t.shadow_pending()), (0, 4));
         assert_eq!(t.shadow_settle_verified(), 3, "round {round}: three fit the origin cap");
         assert!(
             t.contains_pair(hash, twins[3]),

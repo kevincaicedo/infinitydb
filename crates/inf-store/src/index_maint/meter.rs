@@ -133,7 +133,7 @@ pub(crate) enum EvalStop {
     Scratch,
     /// A tree's node ids or heap chunks cannot hold the need.
     Ids,
-    /// The allocator refused a tree's chunk or page.
+    /// The allocator refused a tree's chunk or a table of them.
     Capacity,
 }
 
@@ -346,7 +346,7 @@ pub(crate) fn eval_keys(
     skips: Skips,
     mut sink: impl FnMut(&[u8]) -> Result<(), EvalStop>,
 ) -> Result<(), EvalStop> {
-    let (program, key_type, counters) = index.parts();
+    let (path, key_type, counters) = index.parts();
     meter.evaluate(|meter| {
         let mut take = |value: MatchValue<'_>, meter: &mut EntryMeter| {
             match match_key(key_type, value, key_buf, meter)? {
@@ -356,15 +356,15 @@ pub(crate) fn eval_keys(
             }
             Ok(())
         };
-        if let Some(path) = program.single() {
-            return match path.read(root, meter)? {
+        if let Some(single) = path.single() {
+            return match single.read(root, meter)? {
                 // The evaluator's order: the match is charged, then refused.
                 Some(_) if limits.max_matches == 0 => Err(EvalStop::MatchCap),
                 Some(value) => take(value, meter),
                 None => Ok(()),
             };
         }
-        let evaluation = eval(program, root, limits, meter)?;
+        let evaluation = eval(path.program(), root, limits, meter)?;
         evaluation.values().iter().try_for_each(|&value| take(value, meter))
     })
 }

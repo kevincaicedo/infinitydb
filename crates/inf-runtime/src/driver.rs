@@ -14,11 +14,12 @@
 //! is returned in its terminal completion. `BufferPool::reconcile()` must
 //! hold after any op storm.
 
+use std::ffi::{CStr, c_char};
 use std::io;
 use std::time::Duration;
 
 use inf_alloc::{AlignedPool, BufferId, BufferPool};
-use inf_foundation::FileOffset;
+use inf_foundation::{DirFd, FileOffset, TierIoMode};
 
 use crate::token::CompletionToken;
 
@@ -118,6 +119,49 @@ impl StableBytesMut {
     }
 }
 
+/// A file's name whose stability outlives the borrow it was made from: what an
+/// open or a create carries to the kernel, relative to its directory. The
+/// canonical stability proof is the asker's own slot, which holds the name's
+/// bytes and is not reused before the op's one completion (ADR-0242 D7).
+#[derive(Copy, Clone, Debug)]
+pub struct StableName {
+    ptr: *const c_char,
+    /// Bytes before the NUL.
+    len: usize,
+}
+
+impl StableName {
+    /// Capture `name` for a driver op that outlives this borrow.
+    ///
+    /// # Safety
+    /// The caller must guarantee the bytes, their NUL included, stay live, at
+    /// this address and unmodified until the op carrying them reaches its
+    /// **terminal** completion (`TierOpened` or `Error`), a cancelled asker
+    /// included.
+    #[must_use]
+    pub unsafe fn new(name: &CStr) -> StableName {
+        StableName { ptr: name.as_ptr(), len: name.count_bytes() }
+    }
+
+    /// The name's length, its NUL not counted.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The NUL-terminated name for the backend's call (see
+    /// [`StableBytes::as_ptr`]).
+    #[must_use]
+    pub fn as_ptr(&self) -> *const c_char {
+        self.ptr
+    }
+}
+
 /// The durability contract riding one [`IoOp::LogWrite`] (M4.5-S34,
 /// ADR-0086 D1). One frame, one barrier: the state "write-through *and* a
 /// linked fsync" is unrepresentable.
@@ -186,6 +230,9 @@ pub enum IoOp {
     /// never sent, the fd number may already be the next connection's
     /// (F-L11-01). Exactly one `Closed` per `Close`, whatever the kernel
     /// does with the number in between.
+    /// It reaches no operation of a file or of a directory, and `Closed`
+    /// waits for none: their consumer closes the descriptor after its last
+    /// one ended, for the kernel may look the number up late.
     Close { fd: RawFd, token: CompletionToken },
     /// Positional write of one sealed log frame (M2-S05, ADR-0013). Short
     /// writes are resubmitted internally: `LogWritten` means ALL bytes hit
@@ -224,6 +271,38 @@ pub enum IoOp {
     /// a short file is corruption, not a condition. The position is a
     /// `FileOffset`, like `LogWrite`'s (ADR-0167 D1).
     TierRead { fd: RawFd, offset: FileOffset, buf: StableBytesMut, token: CompletionToken },
+    /// Open a sealed tier file for reading: `name` in the directory open on
+    /// `dir`, in the file's `mode` (ADR-0242 D7). `TierOpened` hands over the
+    /// descriptor, which its consumer ends with one [`Close`](Self::Close);
+    /// `Error` hands over none. `Direct` asks for `O_DIRECT` and reports no
+    /// refusal the kernel kept to itself: that the mode is real is the
+    /// consumer's check (ADR-0054 D3). `dir` stays open until the completion.
+    /// A loop released with one in flight never reaps it: what it opens then
+    /// ends with the process.
+    TierOpen { dir: DirFd, name: StableName, mode: TierIoMode, token: CompletionToken },
+    /// Create a tier file that must not exist and open it to write and read
+    /// (ADR-0255 D7), its `dir`, `name` and `mode` as [`TierOpen`](Self::TierOpen)'s,
+    /// its answer and its descriptor's end too. Nothing it makes is durable:
+    /// the bytes wait for a barrier on the descriptor, the name for a
+    /// [`DirSync`](Self::DirSync) pushed after `TierOpened` was reaped. An
+    /// `Error` does not say that no name was left: a file system that refuses
+    /// `O_DIRECT` makes the name first, so whoever chose the name unlinks it.
+    TierCreate { dir: DirFd, name: StableName, mode: TierIoMode, token: CompletionToken },
+    /// Full sync of the directory open on `fd` (ADR-0255 D7): `Synced` makes
+    /// durable every name made in it whose completion was reaped before this
+    /// op was pushed, and says nothing of a later one. After an `Error` no
+    /// later sync proves a name that was not durable then (ADR-0255 D8).
+    /// The one operation that makes a name durable: `fsync(2)` promises an
+    /// entry for a full sync of its directory alone, and a [`DirFd`] fits no
+    /// [`Fdatasync`](Self::Fdatasync).
+    ///
+    /// ```compile_fail
+    /// use inf_foundation::DirFd;
+    /// use inf_runtime::{CompletionToken, IoOp, TokenClass};
+    /// let token = CompletionToken::new(TokenClass::Fsync, 0, 0);
+    /// let _ = IoOp::Fdatasync { fd: DirFd::new(3), token };
+    /// ```
+    DirSync { fd: DirFd, token: CompletionToken },
 }
 
 /// How every backend treats an `accept(2)` failure — one table, so the
@@ -311,6 +390,11 @@ pub enum CompletionResult {
     /// resumes, **re-resolves the address**, and only then deserializes —
     /// never a pre-suspension pointer (the M0 custody rule).
     TierRead,
+    /// A `TierOpen` or a `TierCreate` ended with this descriptor, which is the
+    /// consumer's: the token's class says which, and one `Close` ends it.
+    TierOpened {
+        fd: RawFd,
+    },
     Closed,
     /// Terminal failure. Any buffer the op still held ALWAYS comes back
     /// here, and only a `Send` holds one: a receive that fails returns its
@@ -428,4 +512,24 @@ pub trait BackendDriver {
 
     /// Batching stats for the most recent `submit_and_reap`.
     fn submit_stats(&self) -> SubmitStats;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A captured name counts its bytes without the NUL and points at them, the
+    /// NUL after them, as the kernel reads it; an empty one is empty.
+    #[test]
+    fn a_stable_name_points_at_its_bytes_and_their_nul() {
+        for (name, len) in [(c"blob-000001.iblob", 17), (c"a", 1), (c"", 0)] {
+            let owned = name.to_owned();
+            // SAFETY: `owned` outlives every use of `captured` below.
+            let captured = unsafe { StableName::new(&owned) };
+            assert_eq!(captured.len(), len);
+            assert_eq!(captured.is_empty(), len == 0);
+            // SAFETY: the pointer is `owned`'s, live and NUL-terminated.
+            assert_eq!(unsafe { CStr::from_ptr(captured.as_ptr()) }, name);
+        }
+    }
 }

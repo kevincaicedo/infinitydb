@@ -2,9 +2,9 @@
 //! the Memory section is a node fold when the node has a memory board, and
 //! says so in `memory_scope`; Tiering, Tripwires and Caps are cell-scope;
 //! Persistence is cell-scope except the values it renders from node state,
-//! among them `loading` and the `loading_*` fields, `ns_drop_tombstones` and
-//! the `recover_node_tier_` fields. A reader multiplies the cell-scope fields
-//! by cells before comparing to RSS.
+//! among them `loading` and the `loading_*` fields, `ns_drop_tombstones`, the
+//! `everysec_uncovered_age_` pair and the `recover_node_tier_` fields. A
+//! reader multiplies the cell-scope fields by cells before comparing to RSS.
 
 use super::*;
 use inf_foundation::bounded::{CapFill, CensusPhase};
@@ -359,12 +359,23 @@ fn persistence_section(text: &mut String, node: &NodeInfo, now: Nanos) {
     push(text, "aof_rewrite_in_progress:0");
     log_gauge_lines(text, node);
     fsync_gauge_lines(text, node);
+    everysec_age_lines(text, node, now);
     barrier_gauge_lines(text, node);
     io_budget_lines(text, node);
     recycle_gauge_lines(text, node);
     recover_gauge_lines(text, node);
     ckpt_gauge_lines(text, node);
     text.push_str("\r\n");
+}
+
+/// The age of the oldest `everysec` write no flush covers, and the greatest
+/// one had since the start (ADR-0263 D3): node scope, where the section's
+/// fsync lines are the answering cell's. Always there: 0 on a node with no
+/// `everysec` write.
+fn everysec_age_lines(text: &mut String, node: &NodeInfo, now: Nanos) {
+    let ages = node.everysec_ages(now);
+    push(text, &format!("everysec_uncovered_age_ms:{}", ages.oldest_ms));
+    push(text, &format!("everysec_uncovered_age_ms_max:{}", ages.max_ms));
 }
 
 /// ADR-0248 D12's two sums, scope first as `# Memory` and `# Keyspace` say
@@ -416,6 +427,12 @@ fn stats_section(
         push(text, &format!("path_cache_evictions:{}", cache.evictions()));
     }
     index_stat_lines(text, ks);
+    // The two builds a zero-index write is measured by name themselves.
+    if cfg!(inf_measure_no_index_guard) {
+        push(text, "index_guard:absent");
+    }
+    #[cfg(inf_canary_zero_index_tax)]
+    push(text, &format!("zero_index_taxed:{}", node.zero_index_tax.get()));
     push(text, &format!("pubsub_channels:{}", node.pubsub_channels.get()));
     push(text, &format!("pubsub_patterns:{}", node.pubsub_patterns.get()));
     // ADR-0248 D12 (cell scope; `pubsub_sum_lines` renders the sums).
@@ -1052,6 +1069,9 @@ fn ckpt_gauge_lines(text: &mut String, node: &NodeInfo) {
     push(text, &format!("ckpt_bound_splits:{}", node.ckpt_bound_splits.get()));
     push(text, &format!("ckpt_begins_unplaced:{}", node.ckpt_begins_unplaced.get()));
     push(text, &format!("ckpt_marker_reuses:{}", node.ckpt_marker_reuses.get()));
+    for (field, value) in node.ckpt_pressure.get().named() {
+        push(text, &format!("{field}:{value}"));
+    }
     // The footer's sync and the swap's wait for it (ADR-0221 D2, D6).
     push(text, &format!("ckpt_end_syncs:{}", node.ckpt_end_syncs.get()));
     push(text, &format!("ckpt_end_sync_ns_sum:{}", node.ckpt_end_sync_ns_sum.get()));
@@ -1335,6 +1355,16 @@ fn tiering_flush_lines(ks: &Keyspace, node: &NodeInfo, text: &mut String) {
     // ADR-0257 D1: tier files that stand for a record too long to move
     // under the settings in force. Same zero contract.
     push(text, &format!("tiering_long_kept:{}", ks.tiering_long_kept()));
+    // ADR-0257 D2: stored records given an extent for their length alone.
+    let long_to_extent = ks.tiering_extent_stats().long_to_extent;
+    push(text, &format!("tiering_long_to_extent:{long_to_extent}"));
+    // ADR-0058 A1.4: bytes read to count the dead ones of recovered files, the
+    // files passed over now and the scans that found another number of live
+    // records than slots. Same zero contract.
+    let measures = ks.tiering_measures();
+    push(text, &format!("tiering_measured_bytes:{}", measures.bytes));
+    push(text, &format!("tiering_measure_passed:{}", measures.passed));
+    push(text, &format!("tiering_measure_disagreed:{}", measures.disagreed));
 }
 
 /// `INFO` — the tiering promotion lines.
@@ -1494,6 +1524,7 @@ fn tiering_extent_lines(ks: &Keyspace, text: &mut String) {
     push(text, &format!("tiering_diskfull_refusals:{}", disk.refusals));
     push(text, &format!("tiering_compact_idle_pressure:{}", disk.compact_idle_pressure));
     push(text, &format!("tiering_disk_used_bytes:{}", disk.used_bytes));
+    push(text, &format!("tiering_disk_waiting_bytes:{}", disk.waiting_bytes));
 }
 
 /// `INFO` — the tiering namespace lines.
@@ -1502,6 +1533,7 @@ fn tiering_namespace_lines(ks: &Keyspace, text: &mut String) {
         let space = table.space();
         let report = space.report();
         let write = table.write_accounting();
+        let (low_files, low_bytes) = table.live_set().low_files();
         push(
             text,
             &format!(
@@ -1509,9 +1541,11 @@ fn tiering_namespace_lines(ks: &Keyspace, text: &mut String) {
                  budget_bytes={},disk_budget_bytes={},mutable_permille={},live_bytes={},\
                  dead_bytes={},user_bytes={},wal_bytes={},flush_bytes={},compaction_bytes={},\
                  write_amp_milli={},blob_user_bytes={},blob_bytes={},blob_write_amp_milli={},\
-                 blob_extents_live={},blob_disk_bytes={},disk_used_bytes={},disk_full={},\
+                 blob_extents_live={},blob_disk_bytes={},disk_used_bytes={},\
+                 disk_waiting_bytes={},disk_full={},\
                  diskfull_refusals={},compact_idle_pressure={},promotions={},\
-                 promoted_bytes={},shadow_pending={},shadow_pinned_bytes={},long_kept={}",
+                 promoted_bytes={},shadow_pending={},shadow_pinned_bytes={},long_kept={},\
+                 low_files={low_files},low_bytes={low_bytes}",
                 ns.0,
                 space.head().to_raw(),
                 space.flushed().to_raw(),
@@ -1534,6 +1568,7 @@ fn tiering_namespace_lines(ks: &Keyspace, text: &mut String) {
                 table.extent_stats().live,
                 table.extent_stats().disk_bytes,
                 table.disk_admission_used(),
+                table.disk_waiting_bytes(),
                 // M4-S21 (ADR-0063 D5): which admission leg is refusing.
                 match table.disk_full() {
                     None => "none",

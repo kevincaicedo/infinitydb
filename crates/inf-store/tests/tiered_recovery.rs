@@ -325,11 +325,9 @@ fn unified_recovery_round_trips_all_classes() {
         "the mutation mix attributed dead bytes into files"
     );
     for f in &live_files {
-        assert!(f.byte_exact && !f.recovered, "life-1 files are byte-exact by construction");
-        writer
-            .append_live_set(NS.0, f.id, f.data_len, f.dead_bytes, f.byte_exact)
-            .expect("live set");
+        assert!(f.is_byte_exact() && !f.recovered, "life-1 files are byte-exact by construction");
     }
+    write_live_set(&mut writer, NS, &rig.table);
     writer.finish().expect("finish ick");
     rig.table.end_ckpt_walk();
 
@@ -415,7 +413,8 @@ fn unified_recovery_round_trips_all_classes() {
     // replay-complete, every recovered file's slot count equals the
     // index's ground truth, and restored byte counters obey the
     // sound-direction rule (dead only ever under-counts).
-    assert_live_set_reconciled(ks.tiered_store_mut(NS).expect("materialized"), &tier_section);
+    let table = ks.tiered_store_mut(NS).expect("materialized");
+    assert_live_set_reconciled(table, &fs, &tier_section);
     let (flush, handles) = handed(finish_boot(&mut ks, &mut spill, NS));
     let table = take_table(&mut ks, NS);
     assert_eq!(handles.len(), flush.sealed().len(), "one held handle per sealed file (D5)");
@@ -476,7 +475,7 @@ fn unified_recovery_round_trips_all_classes() {
     recovered_rig.audit();
     let live_set = recovered_rig.table.live_set();
     assert!(
-        live_set.files().iter().any(|f| !f.recovered && f.byte_exact),
+        live_set.files().iter().any(|f| !f.recovered && f.is_byte_exact()),
         "this life's flush created byte-exact files"
     );
     let origin = recovered_rig.table.space().life_origin().to_raw();
@@ -488,10 +487,12 @@ fn unified_recovery_round_trips_all_classes() {
 /// Asserts the ADR-0058 D4 post-recovery contract: per recovered file,
 /// `live_count` equals the number of index slots naming its range
 /// (ground truth via a full pinned index walk — every pre-life slot
-/// enumerates as a ref below the new life's flushed watermark), and
-/// byte counters never over-count dead.
-fn assert_live_set_reconciled(table: &mut TieredTable, tier: &inf_log::TierNsManifest) {
-    let mut per_file_truth: BTreeMap<u32, u64> = BTreeMap::new();
+/// enumerates as a ref below the new life's flushed watermark), and its dead
+/// bytes are never more than the records those slots name leave, and just that
+/// where they are called exact (A1.3).
+fn assert_live_set_reconciled(table: &mut TieredTable, fs: &MemFs, tier: &inf_log::TierNsManifest) {
+    // Slots, and the bytes of the records they name.
+    let mut per_file_truth: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
     // A ground-truth enumeration, not a real publication — any monotone
     // id works; the boot id + 1 is what a first post-boot walk would use.
     let w = table.begin_ckpt_walk(2).to_raw();
@@ -510,7 +511,12 @@ fn assert_live_set_reconciled(table: &mut TieredTable, tier: &inf_log::TierNsMan
                 .iter()
                 .find(|f| addr >= f.base && addr < f.base + f.durable_len)
                 .expect("every pre-life slot names a manifested file");
-            *per_file_truth.entry(range.id).or_default() += 1;
+            let path = Path::new(SHARD).join("cold").join(inf_log::tier_file_name(range.id));
+            let head = read_tier(fs, &path, addr - range.base, TieredTable::RECORD_HEADER_LEN);
+            let len = TieredTable::record_len_from_header(&head.expect("a named record's header"));
+            let (slots, live) = per_file_truth.entry(range.id).or_default();
+            *slots += 1;
+            *live += len as u64;
         }
         if cursor == 0 {
             break;
@@ -519,15 +525,12 @@ fn assert_live_set_reconciled(table: &mut TieredTable, tier: &inf_log::TierNsMan
     table.end_ckpt_walk();
     for f in table.live_set().files() {
         assert!(f.recovered, "only manifested files exist before the new life flushes");
-        assert_eq!(
-            f.live_count,
-            per_file_truth.get(&f.id).copied().unwrap_or(0),
-            "file {} slot count reconciles with the index",
-            f.id
-        );
-        assert!(f.dead_bytes <= f.data_len, "dead never exceeds file bytes");
-        if f.byte_exact {
-            assert_eq!(f.dead_bytes, f.data_len, "recovered byte-exact means fully dead");
+        let (slots, live) = per_file_truth.get(&f.id).copied().unwrap_or_default();
+        assert_eq!(f.live_count, slots, "file {} slot count reconciles with the index", f.id);
+        let truth = f.data_len - live;
+        assert!(f.dead_bytes <= truth, "file {} over-counts: {} > {truth}", f.id, f.dead_bytes);
+        if f.is_byte_exact() {
+            assert_eq!(f.dead_bytes, truth, "file {} is called exact and is short", f.id);
         }
     }
 }
@@ -573,9 +576,7 @@ fn a_file_sealed_past_its_live_set_entry_restores_its_dead_bytes() {
     let [entry] = entries.as_slice() else { panic!("one file, active: {entries:?}") };
     assert!(entry.dead_bytes > 0, "the entry carries deaths");
     assert!(entry.base + entry.data_len >= w, "an entry ends at or above its walk's watermark");
-    writer
-        .append_live_set(NS.0, entry.id, entry.data_len, entry.dead_bytes, entry.byte_exact)
-        .expect("0x04");
+    write_live_set(&mut writer, NS, &rig.table);
     writer.finish().expect("finish ick");
     rig.table.end_ckpt_walk();
     // Between the entry and the commit's seal the pipeline files on.
@@ -625,7 +626,7 @@ fn a_file_sealed_past_its_live_set_entry_restores_its_dead_bytes() {
     let ick_path = Path::new(SHARD).join(inf_log::ckpt::ick_file_name(ckpt_id));
     load_checkpoint(&fs, &ick_path, &mut ks, &mut spill, NS).expect("hybrid load");
     replay_tail(&mut ks, &mut spill, &tail);
-    assert_live_set_reconciled(ks.tiered_store_mut(NS).expect("materialized"), &section);
+    assert_live_set_reconciled(ks.tiered_store_mut(NS).expect("materialized"), &fs, &section);
     let table = ks.tiered_store_mut(NS).expect("materialized");
     let restored = table.live_set().files().first().expect("the named file").clone();
     assert_eq!(restored.data_len, named.durable_len, "the file's own length");
@@ -634,7 +635,7 @@ fn a_file_sealed_past_its_live_set_entry_restores_its_dead_bytes() {
         entry.dead_bytes + past_entry,
         "the entry's deaths and every byte past the entry"
     );
-    assert!(!restored.byte_exact, "a lower bound: live records remain");
+    assert!(!restored.is_byte_exact(), "a lower bound: the file ran past its walk's watermark");
     // The oracle, by the index: what the slots name is live, the rest dead.
     let live: u64 = model
         .iter()
@@ -876,9 +877,7 @@ fn a_tail_of_three_windows_replays_into_the_recovered_table() {
     )
     .expect("create ick");
     write_checkpoint_two_pass(&rig, &mut writer, w);
-    for f in rig.table.live_set().files().to_vec() {
-        writer.append_live_set(NS.0, f.id, f.data_len, f.dead_bytes, f.byte_exact).expect("0x04");
-    }
+    write_live_set(&mut writer, NS, &rig.table);
     writer.finish().expect("finish ick");
     rig.table.end_ckpt_walk();
     let tier_section = commit_section(&mut rig.table, &mut rig.flush, NS);

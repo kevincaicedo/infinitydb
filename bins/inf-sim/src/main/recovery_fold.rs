@@ -15,6 +15,9 @@ pub(crate) struct RecoveryFold {
     flush_lag: u64,
     live_entries: u64,
     longer_files: u64,
+    exact_files: u64,
+    files_measured: u64,
+    chunks_under_walk: u64,
     relocations: u64,
     files_retired: u64,
     files_unlinked: u64,
@@ -86,6 +89,9 @@ impl Fold for RecoveryFold {
         self.flush_lag += report.flush_lag_lives;
         self.live_entries += report.live_entries_emitted;
         self.longer_files += report.longer_files_restored;
+        self.exact_files += report.exact_files_restored;
+        self.files_measured += report.files_measured;
+        self.chunks_under_walk += report.chunks_under_walk;
         self.relocations += report.relocations;
         self.files_retired += report.files_retired;
         self.files_unlinked += report.files_unlinked;
@@ -107,6 +113,9 @@ impl Fold for RecoveryFold {
             flush_lag,
             live_entries,
             longer_files,
+            exact_files,
+            files_measured,
+            chunks_under_walk,
             relocations,
             files_retired,
             files_unlinked,
@@ -134,7 +143,9 @@ impl Fold for RecoveryFold {
         format!(
             "refs={refs} images={images} cut_before_publish={cuts_before} \
              flush_lag_lives={flush_lag} live_set_entries={live_entries} \
-             longer_files_restored={longer_files} relocations={relocations} \
+             longer_files_restored={longer_files} exact_files_restored={exact_files} \
+             files_measured={files_measured} chunks_under_walk={chunks_under_walk} \
+             relocations={relocations} \
              files_retired={files_retired} files_unlinked={files_unlinked} \
              unlinks_boot_gc={boot_gc} blobs={blobs} blob_orphans={blob_orphans} \
              blob_reclaims={blob_reclaims} \
@@ -167,6 +178,9 @@ impl RecoveryFold {
             flush_lag,
             live_entries,
             longer_files,
+            exact_files,
+            files_measured,
+            chunks_under_walk,
             relocations,
             files_retired,
             files_unlinked,
@@ -194,8 +208,9 @@ impl RecoveryFold {
         format!(
             "{refs} refs, {images} images, \
              {cuts_before} cut-before-publish lives, {flush_lag} flush-lag lives, \
-             {live_entries} live-set entries ({longer_files} restored onto a longer file), \
-             {relocations} relocations, \
+             {live_entries} live-set entries ({longer_files} restored onto a longer file, \
+             {exact_files} exact beside live records), {files_measured} files measured \
+             ({chunks_under_walk} chunks back under a walk), {relocations} relocations, \
              {files_retired} retired, {files_unlinked} unlinked, \
              {boot_gc} left-to-boot-gc, {blobs} blobs, {blob_orphans} orphans-planted, \
              {blob_reclaims} blob-reclaims; shadow {shadow_opened} opened, \

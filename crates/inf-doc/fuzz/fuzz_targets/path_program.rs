@@ -33,8 +33,8 @@ use inf_doc::cursor::MatchValue;
 use inf_doc::limits::DEPTH_MAX;
 use inf_doc::model::{self, Value};
 use inf_doc::path::{
-    self, CompiledPath, EntryMeter, EvalError, EvalLimits, FilterIndex, FilterPath, FilterSegment,
-    FilterStop, FilterVerdict, NodeFilter, PathAst, PathProgram, Segment,
+    self, ClassedPath, CompiledPath, EntryMeter, EvalError, EvalLimits, FilterIndex, FilterPath,
+    FilterSegment, FilterStop, FilterVerdict, NodeFilter, PathAst, PathProgram, Segment,
 };
 
 #[path = "../oracles/path_walker.rs"]
@@ -152,7 +152,7 @@ fn exercise_unmetered(program: &PathProgram) {
     let values: Vec<Value> = read.values().iter().map(|&value| model::from_cursor(value)).collect();
     assert!(values.iter().eq(want.iter().copied()), "a read's values");
     // A path of one value has a direct read, which index maintenance takes.
-    if let Some(single) = program.single() {
+    if let Some(single) = ClassedPath::new(program.clone()).single() {
         let mut meter = EntryMeter::replay();
         let read = single.read(root, &mut meter).expect("fixture is far below the cap");
         assert_eq!(spent(&meter), walker.spent, "a one-value read's charges");
@@ -165,6 +165,7 @@ fn exercise_unmetered(program: &PathProgram) {
 /// which the unmetered arm compares.
 fn exercise_metered(program: &PathProgram) {
     let limits = EvalLimits::default();
+    let classed = ClassedPath::new(program.clone());
     for fixture in amplifying_docs() {
         let walker = Walker::run_within(program, &fixture.value, WALK_ENTRIES_MAX);
         let want =
@@ -175,7 +176,7 @@ fn exercise_metered(program: &PathProgram) {
         let read = (read.map(|read| read.len()), meter.left());
         let want = (want, WALK_ENTRIES_MAX - walker.spent);
         assert_eq!(read, want, "{}: a read's end and the entries left", fixture.name);
-        if let Some(single) = program.single() {
+        if let Some(single) = classed.single() {
             let mut meter = EntryMeter::with_limit(WALK_ENTRIES_MAX);
             let read = single.read(doc.root(), &mut meter);
             let read = (read.map(|value| usize::from(value.is_some())), meter.left());

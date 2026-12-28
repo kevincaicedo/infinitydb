@@ -8,7 +8,7 @@
 //! `cargo test -p inf-store --release --test ordered_storm -- --ignored`.
 //!
 //! It carries the crash-matrix row of `idx_backing_refuse` too: an insert
-//! whose chunk, directory page or heap heads the allocator refuses answers
+//! whose chunk, table or heap heads the allocator refuses answers
 //! `NoMemory` with its entries unchanged, against a twin tree never refused.
 
 #[path = "../../../tests/crash-matrix/receipt.rs"]
@@ -140,7 +140,7 @@ impl Accounts {
 #[derive(Debug, Default)]
 struct Refused {
     chunks: u64,
-    pages: u64,
+    tables: u64,
     heads: u64,
     /// Inserts whose draw grew the heap.
     heap_growths: u64,
@@ -157,7 +157,8 @@ fn full_scan<S: KeyScheme>(map: &OrderedMap<S>) -> Vec<(Vec<u8>, u64)> {
 
 /// Inserts the pair into twin trees. `probe` runs it with the point counting
 /// and never firing: its tries, and what they took. `subject` runs it refused
-/// at each of those tries in turn, then clean. Adds the tries to `refused`.
+/// at each of those tries in turn, some more than once, then clean. Adds the
+/// tries to `refused`.
 fn insert_refusing_each_try<S: KeyScheme>(
     (probe, subject): (&mut OrderedMap<S>, &mut OrderedMap<S>),
     model: &mut BTreeSet<(Vec<u8>, u64)>,
@@ -173,7 +174,7 @@ fn insert_refusing_each_try<S: KeyScheme>(
     let took = Accounts::of(probe);
     let entries: Vec<(Vec<u8>, u64)> =
         if tries == 0 { Vec::new() } else { model.iter().cloned().collect() };
-    let (mut nth, mut refusals) = (1, 0);
+    let (mut nth, mut refusals, mut left) = (1, 0, tries);
     loop {
         let before = Accounts::of(subject);
         fault::arm(IDX_BACKING_REFUSE, FaultSpec::Nth(nth));
@@ -190,21 +191,25 @@ fn insert_refusing_each_try<S: KeyScheme>(
         assert_eq!(full_scan(subject), entries, "try {nth}: the entries");
         let after = Accounts::of(subject);
         assert_eq!(after.backing.reserve_shorts, before.backing.reserve_shorts, "the counter");
-        // What an earlier try of the insert took stays, owned free, so the
-        // next call makes one try fewer before the one that follows.
+        // What an earlier growth of the insert took stays, owned free: a chunk
+        // or a table and its chunk, so the next call makes that many tries
+        // fewer, and each of them is refused from the first on.
         let kept = after != before;
         assert!(nth > 1 || !kept, "the refused first try kept: {before:?} to {after:?}");
         assert!(after.within(&took), "kept more than the insert takes: {after:?}");
-        nth += u64::from(!kept);
+        // The first refused call after a keep is the first of the tries left.
+        left -= if kept { nth - 1 } else { 0 };
+        nth = if kept { 1 } else { nth + 1 };
     }
-    assert_eq!(refusals, tries, "each try refused once");
+    assert_eq!(nth, left + 1, "each try left was refused, {refusals} refusals in all");
+    assert!(refusals >= tries, "{refusals} refusals of {tries} tries");
     assert_eq!(Accounts::of(subject), took, "every take returned, or spent by the insert");
     model.insert((key.to_vec(), raw));
     let chunks = took.chunks - from.chunks;
     let heads = u64::from(from.memory.heap_bytes == 0 && took.memory.heap_bytes > 0);
     refused.chunks += chunks;
     refused.heads += heads;
-    refused.pages += tries.checked_sub(chunks + heads).expect("a try takes one allocation");
+    refused.tables += tries.checked_sub(chunks + heads).expect("a try takes one allocation");
     refused.heap_growths += u64::from(took.memory.heap_bytes > from.memory.heap_bytes);
 }
 
@@ -224,23 +229,23 @@ fn fill_refusing_each_try<S: KeyScheme>(key_of: impl Fn(u64) -> Vec<u8>) -> Refu
 }
 
 /// `idx_backing_refuse` in the middle of an insert into an index tree: a
-/// node pool's chunk, a directory page, the heap's heads and a chunk of a
+/// node pool's chunk, a table of them, the heap's heads and a chunk of a
 /// draw that grows it. Each refusal is the typed `NoMemory` with the tree,
 /// its entries and its counter unchanged, and with nothing kept at the
 /// insert's first try; the insert then proceeds and ends equal to a twin
 /// never refused.
 #[test]
-fn a_refused_chunk_page_or_heads_rolls_the_insert_back() {
+fn a_refused_chunk_table_or_heads_rolls_the_insert_back() {
     let scrambled = |v: u64| v.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes();
     let fixed = fill_refusing_each_try::<Fixed8>(|v| scrambled(v).to_vec());
     // A suffix past a node's bytes: each insert draws a block.
     let var = fill_refusing_each_try::<VarKey>(|v| [&scrambled(v)[..], &[0x5A; 24]].concat());
-    // Leaf chunks 0 to 2 and the first internal one; the leaves' first page.
-    assert!(fixed.chunks >= 4 && fixed.pages >= 1, "VACUOUS: {fixed:?}");
+    // Leaf chunks 0 to 2 and the first internal one; a table of each pool.
+    assert!(fixed.chunks >= 4 && fixed.tables >= 2, "VACUOUS: {fixed:?}");
     assert_eq!((fixed.heads, fixed.heap_growths), (0, 0), "a `Fixed8` tree has no heap");
-    // The heads once; a chunk the heap's second draw past 4 KiB needs, with
-    // its page, beside the leaves' page.
-    assert!(var.heads == 1 && var.heap_growths >= 2 && var.pages >= 2, "VACUOUS: {var:?}");
+    // The heads once; a chunk the heap's second draw past 4 KiB needs; the
+    // heap's table beside the two pools'.
+    assert!(var.heads == 1 && var.heap_growths >= 2 && var.tables >= 3, "VACUOUS: {var:?}");
     eprintln!("idx_backing_refuse: refused {fixed:?} in `Fixed8`, {var:?} in `VarKey`");
     receipt::verified("idx_backing_refuse", "backing-refusal-rolls-back");
 }

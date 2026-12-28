@@ -33,6 +33,7 @@ use inf_log::fs::SegmentFs;
 use inf_log::{FrameRecordError, Lsn, NsId, ReadError, ReadStep, SegmentReader};
 use inf_store::{DemoteProgress, Keyspace, ReplaySpill, Replayed};
 
+use super::long_records::record_refused;
 use super::{
     BootFile, Phase, Recovery, StampVerdict, StepBudget, io_invalid, io_msg, replay_apply_failed,
 };
@@ -441,7 +442,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         }
         let answer = ks
             .apply_record(&view, self.now, self.anchor, &mut self.recovering_tiers)
-            .map_err(io_invalid)
+            .map_err(|error| record_refused(ks, &self.recovering_tiers, &self.shard_dir, error))
             .map_err(|error| replay_apply_failed(at, &error))?;
         let (token, priced) = match answer {
             Replayed::Consumed(token) => (token, false),

@@ -16,7 +16,7 @@ use inf_log::{LogGeometry, SegmentConfig, SegmentRotor, StagingConfig};
 use super::*;
 use crate::tier_cell::TierCell;
 
-const NS: NsId = NsId(16);
+pub(super) const NS: NsId = NsId(16);
 /// Cold reads one command may issue here before it counts as endless. The
 /// longest right answer takes three (a neighbour, the key, its blob), and a
 /// write that gives up after its 32 restarts takes 99.
@@ -24,16 +24,25 @@ const READS_MAX: usize = 128;
 const BLOB_BYTES: usize = 6_000;
 /// The rig's `BLOB-THRESHOLD`: `BLOB_BYTES` is a blob, `LONG_BYTES` under the
 /// second one is a record of two read windows.
-const BLOB_THRESHOLD: u32 = 4 << 10;
+pub(super) const BLOB_THRESHOLD: u32 = 4 << 10;
 const LONG_THRESHOLD: u32 = 32 << 10;
 const LONG_BYTES: usize = 20_000;
 
 /// Swaps the grants a rig's tier cell runs on for those it lent.
 type LendBack = Box<dyn FnMut(&mut TierCell<SimDisk>)>;
 
-struct Rig {
-    plane: ServerPlane<NoopObserver, SimDisk>,
-    disk: SimDisk,
+/// How a read's completion comes: its bytes as the disk has them, with a bit
+/// flipped in the first frame, or the device's error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Landed {
+    Whole,
+    Spoiled,
+    Failed,
+}
+
+pub(super) struct Rig {
+    pub(super) plane: ServerPlane<NoopObserver, SimDisk>,
+    pub(super) disk: SimDisk,
     /// Drops the lent grants' lane at the rig's end.
     lend_back: LendBack,
 }
@@ -48,7 +57,7 @@ impl Drop for Rig {
 
 impl Rig {
     /// One cell with one tiered namespace: durable, no reconciler running.
-    fn new(blob_threshold_bytes: u32) -> Rig {
+    pub(super) fn new(blob_threshold_bytes: u32) -> Rig {
         let spec = inf_store::TierSpec {
             blob_threshold_bytes,
             ..inf_store::TierSpec::for_budget(4 << 20)
@@ -118,7 +127,7 @@ impl Rig {
         Rig { plane, disk, lend_back: Box::new(move |tier| tier.swap_grants(&mut lender)) }
     }
 
-    fn table<R>(&self, read: impl FnOnce(&mut TieredTable) -> R) -> R {
+    pub(super) fn table<R>(&self, read: impl FnOnce(&mut TieredTable) -> R) -> R {
         let mut ks = self.plane.shared.store.borrow_mut();
         read(ks.tiered_store_mut(NS).expect("the tiered table"))
     }
@@ -128,7 +137,7 @@ impl Rig {
     }
 
     /// Seals and flushes every record written so far. All of them stay in RAM.
-    fn flush(&self) {
+    pub(super) fn flush(&self) {
         let end = self.tail();
         self.flush_to(end);
         // Only full frames are claimed durable while a file is open, and a
@@ -180,28 +189,32 @@ impl Rig {
             cold.drain(|op| ops.push(op));
             assert_eq!(ops.len(), 1, "the command waits on one cold read ({read} before it)");
             held(read);
-            let Some(IoOp::TierRead { fd, offset, buf, token }) = ops.pop() else {
-                panic!("a cold read drains as a tier read")
-            };
-            let mut bytes = vec![0u8; buf.len() as usize];
-            self.disk.driver_read_at(fd, offset, &mut bytes).expect("a sim read");
-            bytes[0] ^= u8::from(read == spoiled);
-            crate::log_bytes::landing::land_read(&buf, &bytes);
-            assert_eq!(
-                cold.record_completion(token, Ok(()), 0),
-                inf_runtime::ColdReceipt::Recorded
-            );
-            let mut turn = inf_runtime::ColdTurn::begin();
-            let _ = cold.deliver_ready(turn.delivery(), 0);
+            let landed = if read == spoiled { Landed::Spoiled } else { Landed::Whole };
+            self.land(&cold, ops.pop().expect("one read"), landed);
         }
         format!("no reply after {READS_MAX} cold reads")
+    }
+
+    /// The bytes of the read `op` land, as the driver's completion does.
+    pub(super) fn land(&self, cold: &inf_runtime::ColdReads, op: IoOp, landed: Landed) {
+        let IoOp::TierRead { fd, offset, buf, token } = op else {
+            panic!("a cold read drains as a tier read")
+        };
+        let mut bytes = vec![0u8; buf.len() as usize];
+        self.disk.driver_read_at(fd, offset, &mut bytes).expect("a sim read");
+        bytes[0] ^= u8::from(landed == Landed::Spoiled);
+        crate::log_bytes::landing::land_read(&buf, &bytes);
+        let ended = if landed == Landed::Failed { Err(5) } else { Ok(()) };
+        assert_eq!(cold.record_completion(token, ended, 0), inf_runtime::ColdReceipt::Recorded);
+        let mut turn = inf_runtime::ColdTurn::begin();
+        let _ = cold.deliver_ready(turn.delivery(), 0);
     }
 
     fn reply(&self, argv: &[&[u8]]) -> String {
         self.run(argv, |_| {})
     }
 
-    fn ok(&self, argv: &[&[u8]]) {
+    pub(super) fn ok(&self, argv: &[&[u8]]) {
         assert_eq!(self.reply(argv), "+OK\r\n", "the setup's write");
     }
 
@@ -861,7 +874,7 @@ fn sealed_extent(rig: &Rig, value: &[u8]) -> inf_log::blob::SealedExtent {
     let mut writer = inf_log::blob::ExtentWriter::create(
         tier.fs(),
         &ns.dir,
-        inf_log::blob::ExtentId(id),
+        id.id(),
         tier.cell_index(),
         NS,
         value.len() as u64,

@@ -1156,7 +1156,9 @@ Without checkpoints, recovery would replay the whole log. A checkpoint lets
 recovery load a snapshot and replay only the log after it.
 
 A checkpoint is fuzzy and taken by the owning cell, in MAINTAIN slices under
-the checkpoint budget. There is no `fork()` and no stop-the-world pause.
+the checkpoint budget. There is no `fork()` and no stop-the-world pause: a
+slice ends by the bytes it staged, or by the entries it visited where it had
+none to stage for them.
 First the cell stages a checkpoint-begin marker in the log; the marker's LSN
 is where replay will start. Then the cell walks its stores, writing records
 into CRC-protected sections of a `ckpt-NNNNNN.ick.new` file with ordinary log
@@ -1328,14 +1330,16 @@ waited for.
 
 ### Compaction and large values
 
-Overwrites and deletes leave dead bytes in tier files. Each file keeps exact
-live and dead byte counts (no scanning). When a file is at least half dead,
-compaction copies its live records forward to the tail, a slice at a time,
-repoints the index, and retires the file after the next MANIFEST swap and
-once no read still holds it. Compaction only ever allocates space; it never
-waits for space, so it cannot deadlock the flush it is part of. A copy that
-finds no room leaves its need as a write does, and its file is read again only
-once the head is there, or once the record that waited is dead.
+Overwrites and deletes leave dead bytes in tier files. Each file keeps live
+and dead byte counts, exact without a scan. After a crash the dead count of a
+file that lost records is a lower bound until the cell has read the file once
+in the background, in turns with compaction. When a file is at least half
+dead, compaction copies its live records forward to the tail, a slice at a
+time, repoints the index, and retires the file after the next MANIFEST swap
+and once no read still holds it. Compaction only ever allocates space; it
+never waits for space, so it cannot deadlock the flush it is part of. A copy
+that finds no room leaves its need as a write does, and its file is read again
+only once the head is there, or once the record that waited is dead.
 
 Values at or above the namespace's `BLOB-THRESHOLD` are written out of line to
 blob extent files, synchronously on the command path, and the record holds a
@@ -1628,11 +1632,14 @@ One thing is unbounded by default:
 `stats`, `replication`, `cpu`, `tripwires`, `loophist` and `keyspace`
 sections. Mind the scope: `memory`, `keyspace` and the pub/sub sums of `stats`
 are totals over every cell, and each says so (`memory_scope:node`), while
-`persistence`, `tiering`, `caps` and `tripwires` always describe the cell that
-served the `INFO` command. Multiply before comparing those to the process as a
-whole. `caps` lists the cell's capped containers, one line
-each: its cap, the most entries it has held, how many times it was full, and
-its capacity now, which a slab that retires worn-out slots lowers.
+`tiering`, `caps` and `tripwires` always describe the cell that served the
+`INFO` command, and so do the write path's counters in `persistence`. Multiply
+before comparing those to the process as a whole. The node's own facts in
+`persistence` are not to be multiplied: the loading and boot fields, the
+catalog's, and the two ages, `everysec_uncovered_age_ms` and its maximum,
+which are the oldest cell's. `caps` lists the cell's capped containers, one
+line each: its cap, the most entries it has held, how many times it was full,
+and its capacity now, which a slab that retires worn-out slots lowers.
 
 `stderr_lines_unwritten`, in `stats`, is the whole node's: the lines said and
 not written to standard error, read once a second. 0, or a line in flight, is a

@@ -27,16 +27,17 @@ pub const EPOCH_MARKS_MAX: u32 = 16;
 /// `epoch-marks`, filled while the cell serves.
 pub const EPOCH_MARKS: Cap = Cap::entries::<EPOCH_MARKS_MAX>("epoch-marks", CapFill::Serving);
 
-/// Ack points one cell's durable plane holds: a frame's exclusive end and
-/// the last durable seq it carries, for every frame queued and not yet
-/// covered by the fsync watermark. Coalescing keeps a written point only
-/// where an unfolded ledger entry covers up to it, so the map holds at most
-/// the frames behind the written prefix, one point per unfolded ledger entry
-/// and one more: `REORDER_WINDOW_FRAMES + FSYNC_LEDGER_ENTRIES + 1`. Owner:
-/// the cell's `DurableCell`, one map built with it. Crossing: pacing — the
-/// LOG step asks the map's admission before the frame's plan and holds the
-/// frame while it is full (derived never to occur; `frame_waits_ack_map`
-/// counts it once per held frame).
+/// Ack points one cell's durable plane holds: a frame's exclusive end, the
+/// last durable seq it carries and the mark of its oldest `everysec` record,
+/// for every frame queued and not yet covered by the fsync watermark.
+/// Coalescing keeps a written point only where an unfolded ledger entry
+/// covers up to it, so the map holds at most the frames behind the written
+/// prefix, one point per unfolded ledger entry and one more:
+/// `REORDER_WINDOW_FRAMES + FSYNC_LEDGER_ENTRIES + 1`. Owner: the cell's
+/// `DurableCell`, one map built with it. Crossing: pacing — the LOG step asks
+/// the map's admission before the frame's plan and holds the frame while it
+/// is full (derived never to occur; `frame_waits_ack_map` counts it once per
+/// held frame).
 #[cfg(not(inf_canary_ack_map_window_only))]
 pub const ACK_MAP_ENTRIES: u32 =
     inf_log::limits::REORDER_WINDOW_FRAMES + inf_log::limits::FSYNC_LEDGER_ENTRIES + 1;
@@ -1410,6 +1411,37 @@ pub const RETIRE_WORKER_JOBS_PER_PASS: usize = 8;
 /// position's other owners; the retirement timer role wakes the cell at
 /// its due, and that iteration's walk offers it.
 pub const TIER_RETIRE_RETRY_NS: Nanos = Nanos(1_000_000);
+
+/// The least pause between two checkpoints that disk pressure begins while a
+/// write stands refused (ADR-0236 A2.2), from the end of the one: 1 s, twice
+/// that after one since which no byte left the disk, doubled by each more in a
+/// row up to [`PRESSURE_CHECKPOINT_MIN_NS`]. Unit: injected nanoseconds, a cell.
+/// Owner: the cell's `PressurePace`. Crossing: pacing, the next one waits; one
+/// that an operator or the log's growth begins waits for none.
+pub const PRESSURE_CHECKPOINT_REFUSED_MIN_NS: Nanos = Nanos::from_secs(1);
+
+/// The same pause where no write stands refused, and the longest of those where
+/// one does. Unit, owner and crossing: as
+/// [`PRESSURE_CHECKPOINT_REFUSED_MIN_NS`].
+pub const PRESSURE_CHECKPOINT_MIN_NS: Nanos = Nanos::from_secs(30);
+
+/// A pressure checkpoint is thin where the room it made is under one part in
+/// this many of the bytes written for it: its file and the copies compaction
+/// made before it (ADR-0236 A2.2). Owner: the cell's `PressurePace`. Crossing:
+/// the next one waits as long as those bytes take at
+/// [`PRESSURE_THIN_BYTES_PER_S`], or until emptied files hold that part of them.
+pub const PRESSURE_THIN_RATIO: u64 = 8;
+
+/// The rate at which a thin pressure checkpoint is paid off. Unit: bytes a
+/// second, a cell. Owner and crossing: as [`PRESSURE_THIN_RATIO`].
+pub const PRESSURE_THIN_BYTES_PER_S: u64 = 8 << 20;
+
+/// Sealed tier files of one table past which its cell's pressure checkpoints
+/// keep [`PRESSURE_CHECKPOINT_MIN_NS`] whatever is refused: each landing seals
+/// the open file of every tiered table that took a write, and no compaction
+/// takes back a neighbour's that are all live (ADR-0236 A2.2). Unit: files, a
+/// table. Owner: the cell's `PressurePace`. Crossing: pacing.
+pub const PRESSURE_TIER_FILES: usize = 1_024;
 
 /// Owner visits one cell's retirement walk makes a turn (ADR-0156 D4), its
 /// consumed results included: a pinned or not-yet-due owner's visit counts

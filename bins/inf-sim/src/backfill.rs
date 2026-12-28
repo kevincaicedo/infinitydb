@@ -371,11 +371,12 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
         return report;
     }
     let mut client = MiniClient::connect(&mut node, 0);
-    let mut call = |node: &mut Node,
-                    rng: &mut SplitMix64,
-                    report: &mut BackfillReport,
-                    argv: &[&[u8]],
-                    what: &'static str|
+    let call = |client: &mut MiniClient,
+                node: &mut Node,
+                rng: &mut SplitMix64,
+                report: &mut BackfillReport,
+                argv: &[&[u8]],
+                what: &'static str|
      -> bool {
         match client.call(node, rng, &clock, &disk, scenario.step_ns_max, argv) {
             Ok(Some(reply)) if reply.first() != Some(&b'-') => true,
@@ -389,19 +390,27 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
             }
         }
     };
-    let created =
-        call(
-            &mut node,
-            &mut rng,
-            &mut report,
-            &[b"INF.NS", b"CREATE", b"bf", b"MODE", b"durable", b"FSYNC", b"always"],
-            "ns create",
-        ) && call(&mut node, &mut rng, &mut report, &[b"INF.NS", b"USE", b"bf"], "ns use");
+    let created = call(
+        &mut client,
+        &mut node,
+        &mut rng,
+        &mut report,
+        &[b"INF.NS", b"CREATE", b"bf", b"MODE", b"durable", b"FSYNC", b"always"],
+        "ns create",
+    ) && call(
+        &mut client,
+        &mut node,
+        &mut rng,
+        &mut report,
+        &[b"INF.NS", b"USE", b"bf"],
+        "ns use",
+    );
     if created {
         for i in 0..scenario.docs {
             let key = key_of(i);
             let doc = doc_of(i);
             if !call(
+                &mut client,
                 &mut node,
                 &mut rng,
                 &mut report,
@@ -491,44 +500,22 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
                 // plant's stopped removals, as the reboot builds every tree anew.
                 plant_removal_lowered(&node, scenario.cells, ns);
                 let mut writer = MiniClient::connect(&mut node, 0);
-                let _ = writer.call(
-                    &mut node,
-                    &mut rng,
-                    &clock,
-                    &disk,
-                    scenario.step_ns_max,
-                    &[b"INF.NS", b"USE", b"bf"],
-                );
+                let use_ns: &[&[u8]] = &[b"INF.NS", b"USE", b"bf"];
+                call(&mut writer, &mut node, &mut rng, &mut report, use_ns, "racing ns use");
                 for round in 0..40u64 {
                     if !any_walk_open(&node, scenario.cells) {
                         break;
                     }
                     let i = rng.next_u64() % scenario.docs;
                     let key = key_of(i);
-                    let outcome = if round % 5 == 4 {
-                        writer.call(
-                            &mut node,
-                            &mut rng,
-                            &clock,
-                            &disk,
-                            scenario.step_ns_max,
-                            &[b"DEL", &key],
-                        )
-                    } else {
-                        let doc = doc_of(i ^ round);
-                        writer.call(
-                            &mut node,
-                            &mut rng,
-                            &clock,
-                            &disk,
-                            scenario.step_ns_max,
-                            &[b"JSON.SET", &key, b"$", &doc],
-                        )
-                    };
-                    match outcome {
-                        Ok(Some(_)) => report.raced_mutations += 1,
-                        _ => break,
+                    let doc = doc_of(i ^ round);
+                    let set: [&[u8]; 4] = [b"JSON.SET", &key, b"$", &doc];
+                    let del: [&[u8]; 2] = [b"DEL", &key];
+                    let argv = if round % 5 == 4 { &del[..] } else { &set[..] };
+                    if !call(&mut writer, &mut node, &mut rng, &mut report, argv, "racing write") {
+                        break;
                     }
+                    report.raced_mutations += 1;
                 }
             }
             _ => {

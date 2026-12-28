@@ -28,8 +28,8 @@ const SEALED: usize = 8;
 /// of the retry queue takes.
 const FIRST_SLICE: usize = 4;
 
-struct Rig {
-    plane: ServerPlane<NoopObserver, SimDisk>,
+pub(super) struct Rig {
+    pub(super) plane: ServerPlane<NoopObserver, SimDisk>,
     reactor: CellLoop<ScriptDriver, VirtualClock>,
     disk: SimDisk,
     control: Option<Worker>,
@@ -62,7 +62,7 @@ fn rotated(disk: &SimDisk, geometry: LogGeometry) -> SegmentRotor<SimDisk> {
 }
 
 impl Rig {
-    fn new(control: bool) -> Rig {
+    pub(super) fn new(control: bool) -> Rig {
         let fabric = Mesh::new(1, MeshConfig::default()).into_iter().next().expect("one cell");
         let seed = KeyspaceSeed::Uncataloged { cfg: Default::default(), specs: Vec::new() };
         let (node, admission) = NodeInfo::try_default().expect("fixture cache allocation");
@@ -130,7 +130,7 @@ impl Rig {
         rig
     }
 
-    fn turn(&mut self) {
+    pub(super) fn turn(&mut self) {
         self.reactor.run_iteration(&mut self.plane).expect("the scripted driver never fails");
     }
 

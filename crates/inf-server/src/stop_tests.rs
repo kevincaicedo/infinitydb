@@ -202,3 +202,26 @@ fn the_stop_waits_for_a_draining_slots_acks() {
     assert_eq!(node.cells[0].plane.connections(), 0, "the draining slot vacates once answered");
     assert_eq!(node.cells[0].plane.stop_phase(), StopPhase::Quiet, "the stop reaches Quiet");
 }
+
+/// Past the stop's barrier no tiered table's disk pressure begins a checkpoint:
+/// the store's refusal outlives the client it was for, and one more walk would
+/// hold the stop open (ADR-0236 A2.3). Until the assembly saw every cell `Quiet`
+/// it still may.
+#[test]
+fn disk_pressure_begins_nothing_past_the_stops_barrier() {
+    let mut node = super::truncation_tests::Rig::new(false);
+    let owed = Some(inf_store::LandingOwed::for_test(true, false));
+    let need = crate::ckpt::DiskNeed { owed, ..Default::default() };
+    let due = |plane: &ServerPlane<NoopObserver, inf_log::fs::sim::SimDisk>| {
+        let mut durable = plane.shared.durable.borrow_mut();
+        let cell = durable.as_mut().expect("a durable cell");
+        cell.ckpt.pressure.due(Nanos::ZERO, &need).is_some()
+    };
+    node.plane.request_stop();
+    node.turn();
+    assert_eq!(node.plane.stop_phase(), StopPhase::Quiet, "engagement: at the barrier");
+    assert!(due(&node.plane), "ahead of the barrier");
+    node.plane.finish_stop();
+    node.turn();
+    assert!(!due(&node.plane), "PAST THE BARRIER: a pressure checkpoint would begin");
+}

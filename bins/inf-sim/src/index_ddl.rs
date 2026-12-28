@@ -38,7 +38,7 @@ pub mod equiv;
 
 pub use cut::{CUT_POINTS, Landing, run_ddl_cut_scenario};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -1550,7 +1550,7 @@ fn log_behind_catalog(run: &mut Run<'_>, mut node: Node) -> Option<Node> {
     let reply = run.call(&mut node, &mut c0, &create_argv(b"ltag", b"lb", PATH));
     run.expect_reply("log: create", &reply, b"+OK\r\n");
     let expect = run.model.create(b"ltag", ns);
-    let mut waited = None;
+    let (mut waited, mut gone) = (None, BTreeSet::new());
     for round in 0..STEPS_MAX {
         let waiting = (0..2u16)
             .find(|&c| node.plane(usize::from(c)).keyspace().idx_word_waits_log(ns, expect.id));
@@ -1565,7 +1565,9 @@ fn log_behind_catalog(run: &mut Run<'_>, mut node: Node) -> Option<Node> {
             let i = run.rng.next_u64() % run.scenario.docs;
             let client = if run.router.is_local(&key_of(i), CellId(0)) { &mut c0 } else { &mut c1 };
             let key = key_of(i);
-            let _ = run.call(&mut node, client, &[b"DEL", &key]);
+            let reply = run.call(&mut node, client, &[b"DEL", &key]);
+            let had = u8::from(gone.insert(i));
+            run.expect_reply("log: del", &reply, format!(":{had}\r\n").as_bytes());
         }
         if !run.step(&mut node) {
             return None;
@@ -1672,7 +1674,8 @@ fn restart_cut(run: &mut Run<'_>, mut node: Node, ns: NsId) {
     let attempts = node.plane(0).keyspace().idx_counters_total().rebuild_attempts;
     let delivery = node.nets[0].borrow_mut().deliver_whole();
     node.plane_mut(0).plant_index_bracket(BracketPlant::TokenLost);
-    let _ = run.call(&mut node, &mut c0, &[b"JSON.SET", &key, b"$.tag", b"\"x\""]);
+    let set = run.call(&mut node, &mut c0, &[b"JSON.SET", &key, b"$.tag", b"\"x\""]);
+    run.expect_reply("restart: the write that loses its token", &set, b"+OK\r\n");
     node.nets[0].borrow_mut().restore_delivery(delivery);
     let owed = |node: &Node| {
         let ks = node.plane(0).keyspace();

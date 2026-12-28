@@ -166,7 +166,7 @@ fn deques(head: u8, ops: &[u8]) {
             }
             4 => assert_eq!(marks.pop_front(), marks_model.entries.pop_front()),
             5 => {
-                marks.merge_adjacent(same_class);
+                marks.merge_adjacent(|a, b| same_class(a, b));
                 let mut merged: VecDeque<Mark> = VecDeque::new();
                 for mark in marks_model.entries.drain(..) {
                     match merged.back_mut() {

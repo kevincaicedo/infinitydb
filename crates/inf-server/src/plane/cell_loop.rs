@@ -1014,6 +1014,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                     let _ = cx.executor.wake(pump);
                 }
             }
+            // Its slot is no connection's, and would name whichever has it.
+            CompletionResult::Closed if c.token.class() == TokenClass::TierClose => {
+                unreachable!("no op of the plane closes a tier file")
+            }
             CompletionResult::Closed => self.on_closed(cx, Self::key_of(c.token)),
             CompletionResult::Error { buf, errno } => {
                 if let Some(buf) = buf {
@@ -1167,7 +1171,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                     | TokenClass::ManifestSync
                     | TokenClass::TierRead
                     | TokenClass::TierFlushWrite
-                    | TokenClass::TierFlushSync => cell.on_log_written(cx, c.token),
+                    | TokenClass::TierFlushSync
+                    | TokenClass::TierOpen
+                    | TokenClass::TierClose
+                    | TokenClass::TierCreate
+                    | TokenClass::DirSync => cell.on_log_written(cx, c.token),
                 }
             }
             CompletionResult::Synced => {
@@ -1186,6 +1194,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                     cell.on_ckpt_synced();
                 } else if let Some(landed) = crate::ckpt::Landed::of(&c) {
                     cell.on_manifest_synced(landed);
+                } else if c.token.class() == TokenClass::DirSync {
+                    // Its slot is no ticket of the WAL's commit ledger.
+                    unreachable!("no op of the plane is a directory's own sync")
                 } else {
                     cell.on_synced(cx, c.token);
                 }
@@ -1200,6 +1211,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                     .and_then(|t| t.cold.as_ref())
                     .expect("TierRead completion implies a live cold-read engine");
                 record_cold_receipt(cold, c.token, Ok(()), cx.now.as_micros());
+            }
+            // The descriptor would have no owner to close it.
+            CompletionResult::TierOpened { .. } => {
+                unreachable!("no op of the plane opens a tier file")
             }
         }
     }
@@ -1519,6 +1534,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
     fn seal_log(&mut self, cx: &mut LoopCx<'_>) {
         if let Some(cell) = self.shared.durable.borrow_mut().as_mut() {
             cell.seal_log(cx);
+            // Here and not in MAINTAIN, which runs ahead of this step: the
+            // cell may park at the iteration's end (ADR-0263 D3).
+            if let Some(mark) = cell.take_unpublished_everysec_mark() {
+                self.shared.node.publish_everysec_mark(mark);
+            }
         }
     }
 
@@ -1667,12 +1687,16 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// Whether work that the cell spreads over its turns waits for the next
     /// one, never for a park's end: a slice with names left and a list whose
     /// next page is this cell's own (ADR-0248 D1, D14), each woken by a
-    /// MAINTAIN, and a fall that is owed, which its lap makes (ADR-0196 A2).
+    /// MAINTAIN, a fall that is owed, which its lap makes (ADR-0196 A2), and a
+    /// checkpoint's walk that stopped at its visits (ADR-0221 D11).
     fn paced_work_waits(&self) -> bool {
         let shared = &self.shared;
+        let durable = shared.durable.borrow();
+        let walk = durable.as_ref().is_some_and(|cell| cell.ckpt.walk_waits_for_a_turn());
         (!shared.slice_waiters.is_idle() && !cfg!(inf_canary_subs_slice_parks))
             || (!shared.page_waiters.is_idle() && !cfg!(inf_canary_live_page_parks))
             || (shared.falls.owed() > 0 && !cfg!(inf_canary_close_fall_parks))
+            || (walk && !cfg!(inf_canary_ckpt_walk_slice_parks))
     }
 
     /// One MAINTAIN concern of `maintain`, in phase order:
@@ -2032,6 +2056,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             node.ckpt_walks_behind.set(ckpt.walks_behind);
             node.ckpt_bound_splits.set(ckpt.bound_splits);
             node.ckpt_begins_unplaced.set(ckpt.begins_unplaced);
+            node.ckpt_pressure.set(ckpt.pressure);
             node.ckpt_marker_reuses.set(ckpt.marker_reuses);
             node.ckpts_aborted.set(ckpt.aborted);
             node.ckpt_last_unix_ms.set(ckpt.last_unix_ms);

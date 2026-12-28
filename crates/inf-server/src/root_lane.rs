@@ -72,9 +72,9 @@ mod root_lane_tests;
 use std::os::fd::RawFd;
 use std::rc::Rc;
 
-use inf_foundation::FileOffset;
 use inf_foundation::bounded::{CapCensus, CapError};
 use inf_foundation::time::Nanos;
+use inf_foundation::{DirFd, FileOffset};
 use inf_log::root::{
     PastFrame, RootBatch, RootBufferRefused, RootBuild, RootContent, RootCursor, RootDecodeError,
     RootEpoch, RootFrame, RootFrameBuffer, RootFrameBuilder, RootFrameWhole,
@@ -344,7 +344,7 @@ enum State {
 struct LaneCore<D> {
     ring: CommandRing<D>,
     /// The `.ick`'s directory, asked and not sent.
-    name: Option<RawFd>,
+    name: Option<DirFd>,
     last: Sent,
     root: RawFd,
     /// Where the next frame is written: past every frame that landed.
@@ -445,7 +445,7 @@ impl<D> RootLane<D> {
 
     /// Asks the name barrier on the `.ick`'s `directory`. One ask waits or
     /// is in flight; its end is `Reaped::Name`.
-    pub(crate) fn ask_name(&mut self, directory: RawFd) -> Result<(), RootRefused> {
+    pub(crate) fn ask_name(&mut self, directory: DirFd) -> Result<(), RootRefused> {
         let taken = match &mut self.phase {
             Phase::Open(OpenLane { state: State::NameSent(_), .. }) => Err(RootRefused::Full),
             Phase::Open(lane) if lane.core.name.is_some() => Err(RootRefused::Full),
@@ -688,6 +688,7 @@ impl OpEvent {
             | CompletionResult::RecvDropped
             | CompletionResult::Sent { .. }
             | CompletionResult::TierRead
+            | CompletionResult::TierOpened { .. }
             | CompletionResult::Closed => None,
         }
     }

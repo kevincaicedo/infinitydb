@@ -4,7 +4,7 @@
 //! makes each.
 
 use inf_foundation::KeyHashId;
-use inf_log::fs::SegmentFile;
+use inf_log::fs::{SegmentDir, SegmentFile};
 use inf_log::root::{ObjectKind, ObjectName, RootAdd};
 use inf_log::{Lsn, Manifest, SegmentId, TierNsManifest};
 use inf_runtime::{Completion, CompletionResult, CompletionToken, IoOp, TokenClass};
@@ -30,12 +30,12 @@ pub(crate) struct PendingImage(RenamedIck);
 #[derive(Debug)]
 pub(crate) struct NamedImage(PendingImage);
 
-/// `Image` behind a barrier that was asked, with the handle the driver syncs:
-/// that barrier's completion alone opens it.
-pub(crate) struct Queued<Image, File> {
+/// `Image` behind a barrier that was asked, with the handle the driver syncs,
+/// a file or a [`SegmentDir`]: that barrier's completion alone opens it.
+pub(crate) struct Queued<Image, Handle> {
     image: Image,
     #[allow(dead_code, reason = "ownership only: the fd lives as long as the driver op")]
-    file: File,
+    handle: Handle,
     token: CompletionToken,
 }
 
@@ -52,8 +52,23 @@ impl Landed {
     }
 }
 
+impl<Image, File: SegmentFile> Queued<Image, SegmentDir<File>> {
+    /// Asks the full sync of `dir`, for a name made in it: the one constructor
+    /// over a directory. It ends in the class every step's barrier does
+    /// (ADR-0261 D1).
+    pub(super) fn ask_dir(
+        image: Image,
+        dir: SegmentDir<File>,
+        token: CompletionToken,
+        push: impl FnOnce(IoOp),
+    ) -> Queued<Image, SegmentDir<File>> {
+        push(IoOp::DirSync { fd: dir.dir_fd().expect("std tier has fds"), token });
+        Queued { image, handle: dir, token }
+    }
+}
+
 impl<Image, File: SegmentFile> Queued<Image, File> {
-    /// Asks `file`'s barrier: the one constructor.
+    /// Asks `file`'s data barrier: the one constructor over a file.
     pub(super) fn ask(
         image: Image,
         file: File,
@@ -62,9 +77,11 @@ impl<Image, File: SegmentFile> Queued<Image, File> {
     ) -> Queued<Image, File> {
         let fd = file.raw_fd().expect("std tier has fds");
         push(IoOp::Fdatasync { fd, token });
-        Queued { image, file, token }
+        Queued { image, handle: file, token }
     }
+}
 
+impl<Image, Handle> Queued<Image, Handle> {
     /// One barrier is in flight, so the completion is its own.
     pub(super) fn landed(self, landed: Landed) -> Synced<Image> {
         debug_assert_eq!(self.token, landed.0, "another barrier's completion");

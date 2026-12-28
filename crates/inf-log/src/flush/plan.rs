@@ -16,12 +16,12 @@ use inf_foundation::bounded::Reserved;
 use inf_foundation::{FileOffset, LogicalAddr};
 
 use super::{PendingSeal, TierDrive, TierFlush, TierFlushError};
-use crate::fs::{SegmentFile, SegmentFs};
+use crate::fs::{SegmentDir, SegmentFs};
 use crate::limits::TIER_ROUND_DIR_HOLDS_MAX;
 use crate::tier::{
     PlannedWrites, Reservation, RoundEffect, SealReason, TIER_BATCH_FRAMES, TIER_FOOTER_BYTES,
-    TIER_FRAME_BYTES, TIER_FRAME_DATA, TIER_HEADER_BYTES, TierWriter, WindowNeeds, tier_file_name,
-    tier_frame_offset,
+    TIER_FRAME_BYTES, TIER_FRAME_DATA, TIER_HEADER_BYTES, TierBarrier, TierWriter, WindowNeeds,
+    tier_file_name, tier_frame_offset,
 };
 
 /// What the store selected at its flush cursor (ADR-0155 D1): whole
@@ -54,7 +54,7 @@ struct CreatedFile<F: SegmentFs> {
     id: u32,
     path: PathBuf,
     file: F::File,
-    holds: [F::File; TIER_ROUND_DIR_HOLDS_MAX as usize],
+    holds: [SegmentDir<F::File>; TIER_ROUND_DIR_HOLDS_MAX as usize],
 }
 
 /// A round's admitted plan: its shape, the file it created, and every
@@ -458,8 +458,8 @@ impl<F: SegmentFs> TierFlush<F> {
             writes,
         );
         for handle in &holds {
-            let fd = handle.raw_fd().expect("reactor drive requires fd-backed dirs (ADR-0084)");
-            self.round.push_barrier(fd);
+            let dir = handle.dir_fd().expect("reactor drive requires fd-backed dirs (ADR-0084)");
+            self.round.push_barrier(TierBarrier::Dir(dir));
         }
         // A held pair names fds a staged barrier still targets, so moving a
         // second pair over it would close them: a plan is made only over no

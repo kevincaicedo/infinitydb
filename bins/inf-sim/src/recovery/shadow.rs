@@ -68,8 +68,8 @@ impl Run {
 
     /// The `DEL` path's verify (ADR-0093 D3): the twin read and
     /// key-compared; a same-key twin is deleted through its own marker
-    /// (into the tail) and `delete` — never `resolve_shadow`, whose
-    /// death attribution is deferred under a pinned walk.
+    /// (into the tail) and `delete` — never `resolve_shadow`, whose death's
+    /// bytes its file takes only as a walk ends (ADR-0260 D9).
     pub(super) fn verify_twin_for_delete(
         &mut self,
         life: &mut Life,
@@ -196,8 +196,8 @@ impl Run {
     }
 
     /// The `DBSIZE` drain played by the harness (ADR-0093 A3): verify
-    /// every unverified ticket (reads only — no settle, so a pinned walk
-    /// is no obstacle), then `len()` must equal the model with the
+    /// every unverified ticket (reads only — no settle, so a full origin
+    /// list is no obstacle), then `len()` must equal the model with the
     /// verified tickets still open. An unverified collision ticket that
     /// survived verification, or a count off by one, is the review's
     /// finding reconstructed.

@@ -440,6 +440,12 @@ pub fn run_workload(
         matches!(point, "manifest_rename_fail" | "dir_fsync_fail") && wl.ckpts > 0;
     let arm_at_publication = 1 + rng.next_below(u64::from(wl.ckpts.max(1)));
 
+    // The ring holds one of the shape's longest records, not one for each
+    // record a batch may hold.
+    let longest = vec![0; wl.value_max as usize];
+    let record_len_max =
+        MutationEffect::StringSet { ns: NS, key: b"k:00", value: &longest }.encoded_len();
+
     let mut flushes = 0u64;
     let mut frame_armed = false;
     'run: for op in 0..wl.ops {
@@ -469,8 +475,10 @@ pub fn run_workload(
             pending.push((key, Op::ExpireAt(at_unix_ms)));
         }
 
+        // The draw is taken at every op, so a full ring moves no later draw.
         let boundary = pending.len() > rng.next_below(6) as usize;
-        if !(boundary || op + 1 == wl.ops) {
+        let full = !ring.would_fit(record_len_max);
+        if !(boundary || full || op + 1 == wl.ops) {
             continue;
         }
         flushes += 1;

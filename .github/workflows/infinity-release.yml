@@ -1,266 +1,307 @@
-# InfinityDB release pipeline: one tag push produces the whole
-# release — linux x86-64/aarch64 static binaries, SHA256SUMS, SBOM, the
-# multi-arch Docker image on GHCR (scanned), and a GitHub release that links
-# the generated compat matrix.
+# InfinityDB release pipeline (ADR-0254 D3): built once, gated, approved, and
+# only then pushed.
+#
+#   meta       what this run is, and whether it may publish
+#   build      each architecture once: its image, tarball and sources, judged by
+#              scripts/image-gates.sh and kept with the gates' lines
+#   rehearsal  the push, to a registry on the runner, and a pull by digest
+#   approval   waits in the environment `release` for a person, whose comment holds
+#              the speed gate's line for this run's x86-64 image
+#   publish    pushes those bytes; the version's tag, last, is the publication
+#   release    the draft release
+#
+# Every run is a REHEARSAL while `OPEN` below is "false", a `v*` tag's too: it
+# ends before `publish`, the one job whose token may push an image, and `release`,
+# the one whose token may write to the repository. A dispatched run always is one.
+# `approval` runs once the environment asks for a reviewer whom no administrator
+# can pass; till then a rehearsal says that it was not covered.
+#
+# What a rehearsal CANNOT verify, by construction: the right to push to GHCR
+# and the draft-release step.
+#
+# Each action here is pinned by its commit, and each program it is not one of by an
+# image's digest: a tag can be moved under a token that may write, and any action can
+# replace another job's artefact. So what `build` judged goes to the later jobs by its
+# outputs too, and each holds the files it was handed to them.
 #
 # Layout: the repository root IS the Cargo workspace (no nested `infinitydb/`
-# directory). These jobs have not been exercised against a live runner yet —
-# first run must verify the tag trigger, GHCR permissions, and the
-# image-size/scan gates.
-#
-# The alpha tag itself stays gated on the reference box's evidence; this
-# pipeline existing does not authorize tagging.
-#
-# REHEARSAL MODE. A tag push is the only publishing trigger. So that the
-# pipeline can be exercised without performing the release act it exists
-# to perform, `workflow_dispatch` runs a NON-PUBLISHING rehearsal: it
-# builds the binaries and the image, and runs the size gate, the
-# out-of-the-box redis-cli smoke and the Trivy scan — but pushes nothing to
-# GHCR and creates no release. The image is built for linux/amd64 only and
-# `load`ed into the local daemon, because buildx cannot `load` a multi-arch
-# manifest; the size gate measures a single arch either way (`docker image
-# inspect` reports the pulled arch), so the number is the same one the tag
-# path produces.
-#
-# What a rehearsal CANNOT verify, by construction: the tag trigger itself,
-# GHCR push permission, and the draft-release step. Those are exercised only
-# by a real `v*` tag push — either the release, or a throwaway pre-release
-# tag deleted afterwards (note a GHCR image tag is public the moment it is
-# pushed; the GitHub release is a draft and is not).
-#
-# On a tag push the rehearsal path changes no step below: it is additive
-# and gated on `publish == false`.
+# directory).
 name: infinity-release
 
 on:
   push:
     tags: ["v*"]
-  # No inputs on purpose. A dispatch is ALWAYS a non-publishing rehearsal —
-  # publishing keys on `github.event_name == 'push'` alone, so there is no
-  # switch to get wrong and no checkbox implying there is one.
+  # No inputs on purpose: there is no switch to get wrong and no checkbox
+  # implying there is one.
   workflow_dispatch:
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 env:
   IMAGE: ghcr.io/${{ github.repository_owner }}/infinitydb
 
 jobs:
-  # Single source of truth for "what version is this" and "may this run
-  # publish". Publishing is keyed on the EVENT, not on an input, so no
-  # dispatch — however its boxes are ticked — can push to GHCR or cut a
-  # release.
+  # Single source of truth for "what version is this" and "may this run publish".
   meta:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.derive.outputs.version }}
       publish: ${{ steps.derive.outputs.publish }}
+      reviewed: ${{ steps.derive.outputs.reviewed }}
     steps:
       - id: derive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # The release's one switch: "true" lets the run of a `v*` tag publish.
+          OPEN: "false"
         run: |
-          if [ "${{ github.event_name }}" = "push" ]; then
-            version="${{ github.ref_name }}"
-            publish=true
-          else
-            # Never borrow a real version string for a rehearsal: the run id
-            # keeps it unique and obviously non-releasable.
-            version="v0.0.0-rehearsal.${{ github.run_id }}"
-            publish=false
+          # Never borrow a real version string for a rehearsal, a tag's
+          # included: the run id keeps it unique and obviously non-releasable.
+          version="v0.0.0-rehearsal.$GITHUB_RUN_ID" publish=false
+          reviewed=$(gh api "repos/$GITHUB_REPOSITORY/environments/release" --jq \
+            '(.can_admins_bypass == false) and any(.protection_rules[]; .type == "required_reviewers")') || reviewed=false
+          # A ruleset's list of who may pass it is shown to its owner alone.
+          ruled=$(gh api "repos/$GITHUB_REPOSITORY/rulesets?targets=tag" --jq \
+            '.[] | select(.target == "tag" and .enforcement == "active") | .id' |
+            while read -r id; do
+              gh api "repos/$GITHUB_REPOSITORY/rulesets/$id" --jq \
+                '(.conditions.ref_name | (.exclude | length == 0) and any(.include[]; . == "refs/tags/v*" or . == "~ALL"))
+                 and ([.rules[].type] | contains(["creation", "update", "deletion"]))'
+            done | sort -u | grep -x true) || ruled=false
+          if [ "$OPEN $GITHUB_EVENT_NAME $GITHUB_REF_TYPE" = "true push tag" ]; then
+            version=$GITHUB_REF_NAME publish=true
+            [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$ ]] ||
+              { echo "::error::the tag is no version: v1.2.3, or v1.2.3-alpha.1, -beta.1 or -rc.1"; exit 1; }
+            [ "$reviewed" = true ] ||
+              { echo "::error::the environment \`release\` asks for no reviewer, or lets an administrator pass"; exit 1; }
+            [ "$ruled" = true ] || { echo "::error::no active ruleset holds the creation, update and deletion of \`v*\` tags"; exit 1; }
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "version=$version" "publish=$publish" "reviewed=$reviewed" >> "$GITHUB_OUTPUT"
           {
             echo "### infinity-release"
             echo ""
-            echo "- event: \`${{ github.event_name }}\`"
+            echo "- event: \`$GITHUB_EVENT_NAME\`"
             echo "- version: \`$version\`"
             echo "- publish: \`$publish\`"
-            if [ "$publish" != "true" ]; then
-              echo ""
+            echo "- the environment \`release\` asks for a reviewer: \`$reviewed\`; the tags are guarded: \`$ruled\`"
+            echo ""
+            if [ "$publish" = false ]; then
               echo "Rehearsal: nothing is pushed to GHCR and no release is created."
-              echo "The tag trigger, GHCR push permission and the draft-release"
-              echo "step are **not** covered by this run."
+              echo "GHCR push permission and the draft-release step are **not**"
+              echo "covered by this run, nor is the approval while no reviewer is asked for."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-  binaries:
+  matrix-is-current:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.95.0
+      - name: generated compatibility matrix is current
+        run: cargo test --locked -p compat --test matrix_artifact
+
+  # One build an architecture, on its own runner, by the script that every
+  # binding campaign takes its files from (ADR-0254 D2). The image and the
+  # tarball hold the same files; both are judged here, and the sources. Each gate ends by
+  # writing its line; the last step wants them all, so a gate that did not run
+  # is a red, here and again in each job that takes the files. `target/` is
+  # ignored, so what is written there leaves the checkout the clean commit that
+  # the files name.
+  build:
     needs: meta
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
             arch: x86_64
           - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
             arch: aarch64
     runs-on: ${{ matrix.os }}
+    outputs:
+      x86_64: ${{ steps.verdict.outputs.x86_64 }}
+      aarch64: ${{ steps.verdict.outputs.aarch64 }}
+    env:
+      REF: infinitydb:${{ needs.meta.outputs.version }}
+      OUT: target/release-files
+      GATE_LINES: target/release-files/gates.txt
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.95.0
-          targets: ${{ matrix.target }}
-      - name: generated compatibility matrix is current
-        run: cargo test --locked -p compat --test matrix_artifact
-      - name: build static binaries
-        run: |
-          cargo build --release --locked --target ${{ matrix.target }} -p infinityd -p inf
-          strip -s target/${{ matrix.target }}/release/infinityd target/${{ matrix.target }}/release/inf
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: build the files, the tarball, the image and the sources
         env:
-          INF_RELEASE_VERSION: ${{ needs.meta.outputs.version }}
-      - name: provenance check
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: ./scripts/release-build.sh --version "$VERSION" --image "$REF" --sources "$OUT"
+      - name: files gate (the image holds the MANIFEST's files)
+        run: ./scripts/image-gates.sh files "$REF" "$GATE_LINES" "$OUT"
+      - name: stamp gate (the programs name this commit)
+        run: ./scripts/image-gates.sh stamp "$REF" "$GATE_LINES" "$OUT"
+      - name: libc gate (the scanner is told the version that ships)
+        run: ./scripts/image-gates.sh libc "$REF" "$GATE_LINES" "$OUT"
+      - name: size gate (< 10 MB of files)
+        run: ./scripts/image-gates.sh size "$REF" "$GATE_LINES" "$OUT"
+      - name: smoke gate (redis-cli, the documented run command)
         run: |
-          out=$(target/${{ matrix.target }}/release/infinityd --version)
-          echo "$out"
-          echo "$out" | grep -F "${{ needs.meta.outputs.version }}"
-      - name: package
+          sudo apt-get update && sudo apt-get install -y redis-tools
+          ./scripts/image-gates.sh smoke "$REF" "$GATE_LINES" "$OUT"
+      - name: tarball gate (the smoke on glibc 2.34)
+        run: ./scripts/image-gates.sh tarball "$REF" "$GATE_LINES" "$OUT"
+      - name: sources gate (what the image's licences ask for)
+        run: ./scripts/image-gates.sh sources "$REF" "$GATE_LINES" "$OUT"
+      - name: scan gate
+        run: ./scripts/image-gates.sh scan "$REF" "$GATE_LINES" "$OUT"
+      - name: every gate left its line
+        id: verdict
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
-          name=infinitydb-${{ needs.meta.outputs.version }}-linux-${{ matrix.arch }}
-          mkdir -p "dist/$name"
-          cp target/${{ matrix.target }}/release/infinityd target/${{ matrix.target }}/release/inf "dist/$name/"
-          cp docs/compat-matrix.md "dist/$name/"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-      - uses: actions/upload-artifact@v4
+          ./scripts/image-gates.sh verdict "$REF" "$GATE_LINES" "$OUT"
+          cat "$GATE_LINES" >> "$GITHUB_STEP_SUMMARY"
+          echo "$ARCH=$(sed -n 's/^scan //p' "$GATE_LINES")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: binaries-${{ matrix.arch }}
-          path: dist/*.tar.gz
+          name: release-${{ matrix.arch }}
+          path: |
+            ${{ env.OUT }}/*.tar.gz
+            ${{ env.OUT }}/image.tar
+            ${{ env.OUT }}/sources.tar
+            ${{ env.GATE_LINES }}
+          if-no-files-found: error
+          compression-level: 0
 
-  docker:
-    needs: meta
+  # The push itself, by the same script over the same files, to a registry of the
+  # runner's own: the order, a second push, a version that another digest holds,
+  # and what a user does then.
+  rehearsal:
+    needs: [meta, build]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      # Logging in on a rehearsal too: it is the cheapest check that the
-      # GHCR credentials resolve at all. It does NOT prove push permission —
-      # only a tag push does.
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: build + push multi-arch image
-        if: needs.meta.outputs.publish == 'true'
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ${{ env.IMAGE }}:${{ needs.meta.outputs.version }}
-          build-args: |
-            INF_RELEASE_VERSION=${{ needs.meta.outputs.version }}
-            INF_GIT_SHA=${{ github.sha }}
-      # Rehearsal: single-arch so buildx can `load` it (a multi-arch manifest
-      # cannot be loaded into the docker daemon), and push disabled so the
-      # rehearsal tag never reaches GHCR. Everything downstream — size gate,
-      # smoke, scan — then runs against a local image by the same name.
-      - name: build image locally (rehearsal, no push)
-        if: needs.meta.outputs.publish != 'true'
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64
-          push: false
-          load: true
-          tags: |
-            ${{ env.IMAGE }}:${{ needs.meta.outputs.version }}
-          build-args: |
-            INF_RELEASE_VERSION=${{ needs.meta.outputs.version }}
-            INF_GIT_SHA=${{ github.sha }}
-      - name: image size gate (< 10 MB)
-        run: |
-          # On a tag the image lives in GHCR and must be pulled back; on a
-          # rehearsal it is already loaded in the local daemon.
-          if [ "${{ needs.meta.outputs.publish }}" = "true" ]; then
-            docker pull ${{ env.IMAGE }}:${{ needs.meta.outputs.version }}
-          fi
-          size=$(docker image inspect ${{ env.IMAGE }}:${{ needs.meta.outputs.version }} --format '{{.Size}}')
-          echo "image size: $size bytes"
-          # 10 MB, the image-size bound; matches m1-gates.toml image_size.
-          test "$size" -lt 10485760
-      - name: smoke (redis-cli, the documented run command)
-        run: |
-          # Docker's default seccomp profile denies io_uring, so the image
-          # runs under the bundled profile, as docs/deployment.md says.
-          docker run -d --name inf -p 127.0.0.1:6399:6379 \
-            --security-opt seccomp=deploy/seccomp/infinitydb-seccomp.json \
-            ${{ env.IMAGE }}:${{ needs.meta.outputs.version }}
-          sudo apt-get update && sudo apt-get install -y redis-tools
-          for i in $(seq 1 50); do redis-cli -p 6399 PING && break || sleep 0.2; done
-          test "$(redis-cli -p 6399 PING)" = "PONG"
-          test "$(redis-cli -p 6399 SET k v)" = "OK"
-          test "$(redis-cli -p 6399 GET k)" = "v"
-          docker rm -f inf
-      - name: image scan (release-blocking)
-        # Pinned by commit, never by tag: GHSA-69fq-xp46-6x23 force-pushed
-        # 76 of this action's 77 tags to an infostealer. 0.35.0 is the
-        # immutable release the advisory names safe; it installs trivy
-        # v0.69.3 through a SHA-pinned setup-trivy.
-        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
-        with:
-          image-ref: ${{ env.IMAGE }}:${{ needs.meta.outputs.version }}
-          format: table
-          exit-code: "1"
-          severity: HIGH,CRITICAL
+          pattern: release-*
+          path: dist
+      - name: push to a local registry, pull by digest, start
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          GATED: ${{ toJSON(needs.build.outputs) }}
+        run: COMMIT=$(git rev-parse HEAD) ./scripts/release-publish.sh rehearse dist
 
   sbom:
     needs: meta
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: generate SBOM (SPDX)
-        uses: anchore/sbom-action@v0
-        with:
-          path: .
-          format: spdx-json
-          output-file: infinitydb-${{ needs.meta.outputs.version }}.spdx.json
-          upload-artifact: false
-      - uses: actions/upload-artifact@v4
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          SYFT: ghcr.io/anchore/syft:v1.57.2@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a
+        run: |
+          docker run --rm -v "$PWD:/src:ro" "$SYFT" dir:/src --source-name infinitydb --source-version "$VERSION" \
+            -o spdx-json > "infinitydb-$VERSION.spdx.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sbom
           path: infinitydb-${{ needs.meta.outputs.version }}.spdx.json
 
-  release:
-    needs: [meta, binaries, docker, sbom]
-    # The release act itself. Skipped on a rehearsal — the preceding jobs
-    # still prove the artifacts build, the size gate holds, the image smokes
-    # clean and the scan passes.
-    if: needs.meta.outputs.publish == 'true'
+  # Waits for a person, then reads what he wrote. It may write nothing, so a
+  # rehearsal runs it too.
+  approval:
+    needs: [meta, matrix-is-current, build, rehearsal, sbom]
+    if: needs.meta.outputs.reviewed == 'true'
+    environment: release
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: dist
+      - name: the approval holds the speed gate's line for this image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          GATED: ${{ toJSON(needs.build.outputs) }}
+          APPROVALS: approvals.json
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" > "$APPROVALS"
+          COMMIT=$(git rev-parse HEAD) ./scripts/release-publish.sh approved dist
+
+  # The one job that may push an image. It reads the files, the gates' lines and
+  # the approval again before its first write.
+  publish:
+    needs: [meta, build, approval]
+    if: needs.meta.outputs.publish == 'true'
+    concurrency:
+      group: publish-${{ needs.meta.outputs.version }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: dist
+      - name: push the gated images and sources, then create the version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          GATED: ${{ toJSON(needs.build.outputs) }}
+          APPROVALS: approvals.json
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" > "$APPROVALS"
+          COMMIT=$(git rev-parse HEAD) ./scripts/release-publish.sh push dist "$IMAGE"
+
+  # Run again after a red, it takes up the draft it finds; a release that somebody
+  # has published is left as it is.
+  release:
+    needs: [meta, build, publish]
+    if: needs.meta.outputs.publish == 'true'
+    concurrency:
+      group: release-${{ needs.meta.outputs.version }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.meta.outputs.version }}
+      GATED: ${{ toJSON(needs.build.outputs) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
-          merge-multiple: true
-      - name: checksums
+      - name: the version can be pulled by a reader with no account
         run: |
-          cd dist
-          sha256sum * > SHA256SUMS
-      - name: create GitHub release
-        uses: softprops/action-gh-release@v2
-        with:
-          draft: true
-          files: dist/*
-          body: |
-            InfinityDB ${{ needs.meta.outputs.version }}
-
-            - Docker: `docker run --rm -p 127.0.0.1:6379:6379 --security-opt seccomp=deploy/seccomp/infinitydb-seccomp.json ${{ env.IMAGE }}:${{ needs.meta.outputs.version }}`
-              — Docker's default seccomp profile blocks io_uring and the server exits at start.
-              The profile ships in the repository at this tag, not in the tarballs: run from
-              a checkout or download that file; `docs/deployment.md` explains it and the
-              alternatives. The loopback bind keeps the unauthenticated port off other interfaces.
-              The node keeps its data in memory; a durable one adds `-v infinitydb-data:/data` before
-              the image and `--data-dir /data` after it, as a data directory on overlayfs, which a
-              container's own layer can be, is refused.
-            - Compat matrix: `docs/compat-matrix.md` (generated artifact, included in the tarballs)
-            - Checksums: `SHA256SUMS`; SBOM: `infinitydb-${{ needs.meta.outputs.version }}.spdx.json`
-
-            This is a draft. Release notes are written by the maintainer, and a
-            performance or comparative number is published only once its claim is
-            Allowed and this release re-validated it — the draft flag is that gate.
+          docker manifest inspect "$IMAGE:$VERSION" > /dev/null || {
+            echo "::error::$IMAGE:$VERSION is not public: open the package's settings, make it public, run this job again"
+            exit 1
+          }
+      - name: draft the release
+        run: |
+          COMMIT=$(git rev-parse HEAD) ./scripts/release-publish.sh notes dist "$IMAGE" > notes.md
+          mkdir assets
+          cp dist/release-{x86_64,aarch64}/*.tar.gz "dist/sbom/infinitydb-$VERSION.spdx.json" assets/
+          (cd assets && sha256sum infinitydb-* > SHA256SUMS)
+          draft=$(gh release view "$VERSION" --json isDraft --jq .isDraft 2> said) ||
+            { cat said; grep -qx 'release not found' said; draft=none; }
+          case $draft in
+            none) gh release create "$VERSION" --draft --verify-tag --title "$VERSION" --notes-file notes.md assets/* ;;
+            true) gh release upload "$VERSION" --clobber assets/* ;;
+            false) echo "$VERSION is released already" ;;
+          esac

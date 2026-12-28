@@ -371,12 +371,30 @@ pub const HOLE_MARKS_MAX: u32 = 3;
 /// `hole-marks`, filled while the cell serves.
 pub const HOLE_MARKS: Cap = Cap::entries::<HOLE_MARKS_MAX>("hole-marks", CapFill::Serving);
 
-/// Nodes in the first chunk of an ordered map's node pool, or the chunk's
-/// own count (`inf_foundation::limits::chunk_slots_for`) when that is fewer:
-/// a small tree holds 16 nodes of a kind, where every later chunk holds 64
-/// at the shipped fanout. Owner: the pool. Crossing: none; the 17th node
-/// takes the next chunk.
+/// Nodes in the first chunk of an ordered map's node pool: a small tree
+/// holds 16 nodes of a kind, where the next chunk holds 64. Owner: the
+/// pool's table. Crossing: none; the 17th node takes the next chunk.
 pub const POOL_FIRST_CHUNK_NODES: u32 = 16;
+
+/// Nodes in the second chunk of an ordered map's flat table of chunks, the
+/// chunks of a size before it doubles, and the nodes of the largest: 16 in
+/// the first chunk, then eight chunks each of 64, 128, 256 and 512, then
+/// 1,024 a chunk. The largest is also the slots an id's low bits name.
+/// Owner: the table. Crossing: the next chunk, at the next size or at the
+/// largest.
+pub const POOL_CHUNK_NODES_MIN: u32 = 64;
+pub const POOL_CHUNKS_A_SIZE: u32 = 8;
+pub const POOL_CHUNK_NODES_MAX: u32 = 1024;
+
+/// Chunks one such table holds: 67.1 million nodes, whose ids all lie below
+/// the null one, and at most 32,768 headers for one growth to move. Owner:
+/// the table's pool. Crossing: the pool's typed `NodeLimit`, before any
+/// allocation.
+pub const POOL_CHUNKS_MAX: u32 = 1 << 16;
+
+/// Chunk headers the smallest such table has room for. Owner: the table.
+/// Crossing: the next growth takes the next power of two.
+pub const TABLE_HEADERS_MIN: u32 = 4;
 
 /// Spare chunks a pool of an ordered map, or its suffix heap, keeps past a
 /// bracket's close or a trim. Owner: the closes and trims, which pass it. Crossing: the rest are
@@ -409,10 +427,10 @@ pub const IDX_RECLAIM_QUEUE_MAX: usize = 64;
 pub const IDX_TRIM_ALLOCATIONS_PER_WRITE_MAX: u32 = 512;
 
 /// Allocations a budget covers to be sure one trim step frees something: a
-/// chunk and the four pages its leaving can empty. Owner: the trim, and the
+/// chunk and the table its leaving makes too large. Owner: the trim, and the
 /// eviction pass, which reads its target again after each. Crossing: a
 /// smaller budget may free nothing, and the step yields.
-pub const IDX_TRIM_STEP_ALLOCATIONS: u32 = 5;
+pub const IDX_TRIM_STEP_ALLOCATIONS: u32 = 2;
 
 const _: () = assert!(
     IDX_TRIM_ALLOCATIONS_PER_TICK_MAX >= IDX_TRIM_STEP_ALLOCATIONS,
@@ -590,3 +608,11 @@ pub(crate) const fn reply_hold_caps(
         (Err(refused), _, _) | (_, Err(refused), _) | (_, _, Err(refused)) => Err(refused),
     }
 }
+
+/// Of a tier file, the part that must be dead before compaction copies the rest
+/// for a write that is only remembered as refused: one in this many bytes. Unit:
+/// none, a divisor. Owner: `TieredTable`'s picker. Crossing: a file with fewer
+/// dead bytes stands as it is, and so do they, till more of it dies, 7/8 of
+/// `DISK-BUDGET` are used or no byte more fits (ADR-0063 D3); meanwhile a write
+/// that needs bytes is answered `DISKFULL`, and one in place is let in.
+pub(crate) const REFUSED_COPY_PAYS_RATIO: u64 = 8;

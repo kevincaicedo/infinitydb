@@ -561,23 +561,48 @@ pub(super) fn fill_batch(
     tag: &str,
     batch: u64,
 ) -> Verdict {
-    for i in 0..FILL_KEYS {
+    fill_batch_of(cx, node, audit, tag, batch, |_, _| Ok(true))
+}
+
+/// [`fill_batch`] of the first [`FILL_KEYS`] keys `takes` accepts, asked before
+/// each write.
+pub(super) fn fill_batch_of(
+    cx: &mut Late<'_>,
+    node: &mut Node,
+    audit: &mut MiniClient,
+    tag: &str,
+    batch: u64,
+    takes: impl Fn(&Node, &[u8]) -> Result<bool, String>,
+) -> Verdict {
+    let mut written = 0;
+    for i in 0..2 * FILL_KEYS {
+        if written == FILL_KEYS {
+            break;
+        }
         let key = format!("{{{tag}}}fill:{batch}:{i}").into_bytes();
+        match takes(node, &key) {
+            Ok(true) => {}
+            Ok(false) => {
+                cx.report.fillers_passed += 1;
+                continue;
+            }
+            Err(err) => bail7d!(cx, "{tag} filler: {err}"),
+        }
         let value = value_bytes(b'f', 997, batch * FILL_KEYS + i, 2048);
         let set: &[&[u8]] = &[b"SET", &key, &value];
         match audit.call(node, cx.rng, cx.clock, cx.disk, cx.scenario.step_ns_max, set) {
             Ok(Some(reply)) if reply == b"+OK\r\n" => {}
-            other => bail7d!(
-                cx,
-                "{tag} filler SET {} answered {}",
-                preview(&key),
-                other.map_or_else(
-                    |e| e.to_string(),
-                    |r| r.map_or("nothing".to_owned(), |r| preview(&r))
-                )
-            ),
+            Ok(Some(reply)) => {
+                bail7d!(cx, "{tag} filler SET {} answered {}", preview(&key), preview(&reply))
+            }
+            Ok(None) => bail7d!(cx, "{}", unanswered(node, cx.scenario.cells, tag, &key)),
+            Err(err) => bail7d!(cx, "{tag} filler SET {}: {err}", preview(&key)),
         }
         cx.report.commands_done += 1;
+        written += 1;
+    }
+    if written < FILL_KEYS {
+        bail7d!(cx, "FILLER ROW VACUOUS: {tag} batch {batch} took {written} keys");
     }
     for _ in 0..8 {
         if let Err(err) = node.step(cx.rng, cx.clock, cx.disk, cx.scenario.step_ns_max) {
@@ -585,6 +610,23 @@ pub(super) fn fill_batch(
         }
     }
     Ok(())
+}
+
+/// What a filler `SET` with no reply says. One that owes a read of a cold record
+/// the index cannot tell from its key waits as long as the row holds the
+/// device's reads, so the fault is the draw's and not the server's.
+fn unanswered(node: &Node, cells: u16, tag: &str, key: &[u8]) -> String {
+    let key_named = preview(key);
+    let held: usize = (0..usize::from(cells)).map(|cell| node.driver(cell).held_reads()).sum();
+    match cooling::strangers(node, cells, key) {
+        Ok(slots) if held > 0 && !slots.is_empty() => format!(
+            "FILLER ROW VACUOUS: {tag} filler SET {key_named} met {} cold slots of other keys, \
+             {held} reads held at the device",
+            slots.len()
+        ),
+        Ok(_) => format!("{tag} filler SET {key_named} answered nothing"),
+        Err(err) => format!("{tag} filler SET {key_named} answered nothing; {err}"),
+    }
 }
 
 /// Phase 7d's cooling: filler batches until each key's GET is a verified

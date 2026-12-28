@@ -11,15 +11,16 @@
 
 #![cfg(any(target_os = "macos", all(target_os = "linux", feature = "uring")))]
 
-use std::fs::OpenOptions;
-use std::os::fd::IntoRawFd;
+use std::ffi::CStr;
+use std::fs::{File, OpenOptions};
+use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::path::PathBuf;
 
 use inf_alloc::BufferPool;
-use inf_foundation::FileOffset;
+use inf_foundation::{DirFd, FileOffset, TierIoMode};
 use inf_runtime::{
-    BackendDriver, Completion, CompletionResult, CompletionToken, IoOp, StableBytes, TokenClass,
-    Wait, WriteBarrier,
+    BackendDriver, Completion, CompletionResult, CompletionToken, IoOp, StableBytes,
+    StableBytesMut, StableName, TokenClass, Wait, WriteBarrier,
 };
 
 #[cfg(target_os = "macos")]
@@ -32,7 +33,7 @@ fn make_driver() -> impl BackendDriver {
 mod uring_env;
 
 #[cfg(all(target_os = "linux", feature = "uring"))]
-fn make_driver() -> impl BackendDriver {
+fn make_driver() -> inf_runtime::UringDriver {
     let driver =
         inf_runtime::UringDriver::new(inf_runtime::RingEntries::of::<64>(), uring_env::config())
             .expect("io_uring");
@@ -270,4 +271,322 @@ fn write_through_completes_alone_and_lands() {
     // SAFETY: fd came from into_raw_fd above; closing it exactly once.
     unsafe { libc::close(fd) };
     std::fs::remove_file(&path).ok();
+}
+
+/// A directory of the test's own, open as a namespace holds its `cold/`, and
+/// the driver that works in it.
+struct Cold<D: BackendDriver> {
+    path: PathBuf,
+    dir: File,
+    driver: D,
+    pool: BufferPool,
+}
+
+fn cold(tag: &str) -> Cold<impl BackendDriver> {
+    let path = temp_file(tag);
+    std::fs::remove_dir_all(&path).ok();
+    std::fs::create_dir(&path).expect("cold/");
+    let dir = File::open(&path).expect("its descriptor");
+    Cold { path, dir, driver: make_driver(), pool: BufferPool::new(4, 1024) }
+}
+
+impl<D: BackendDriver> Cold<D> {
+    fn dir(&self) -> DirFd {
+        DirFd::new(self.dir.as_raw_fd())
+    }
+
+    /// Pushes one op and reaps its one completion, whose token must be its own.
+    fn one(&mut self, token: CompletionToken, op: IoOp) -> CompletionResult {
+        self.driver.push(op);
+        let mut out = reap(&mut self.driver, &mut self.pool, 1);
+        assert_eq!(out.len(), 1, "one completion an op: {out:?}");
+        let done = out.remove(0);
+        assert_eq!(done.token, token);
+        done.result
+    }
+
+    fn create(&mut self, name: &'static CStr, mode: TierIoMode) -> CompletionResult {
+        let token = CompletionToken::new(TokenClass::TierCreate, 3, 7);
+        // SAFETY: the name is static.
+        let name = unsafe { StableName::new(name) };
+        self.one(token, IoOp::TierCreate { dir: self.dir(), name, mode, token })
+    }
+
+    fn open(&mut self, name: &'static CStr, mode: TierIoMode) -> CompletionResult {
+        let token = CompletionToken::new(TokenClass::TierOpen, 4, 9);
+        // SAFETY: the name is static.
+        let name = unsafe { StableName::new(name) };
+        self.one(token, IoOp::TierOpen { dir: self.dir(), name, mode, token })
+    }
+
+    fn sync(&mut self, fd: DirFd) -> CompletionResult {
+        let token = CompletionToken::new(TokenClass::DirSync, 5, 11);
+        self.one(token, IoOp::DirSync { fd, token })
+    }
+
+    fn write(&mut self, fd: RawFd, bytes: &[u8]) -> CompletionResult {
+        // SAFETY: `one` reaps the op's completion while `bytes` is borrowed.
+        let data = unsafe { StableBytes::new(bytes) };
+        let (offset, token) = (FileOffset::from_u32_bytes(0), wtoken(1));
+        let barrier = WriteBarrier::None;
+        self.one(token, IoOp::LogWrite { fd, offset, data, token, barrier })
+    }
+
+    fn close(&mut self, fd: RawFd) {
+        let token = CompletionToken::new(TokenClass::TierClose, 6, 13);
+        let closed = self.one(token, IoOp::Close { fd, token });
+        assert!(matches!(closed, CompletionResult::Closed), "{closed:?}");
+    }
+}
+
+fn descriptor(result: CompletionResult) -> RawFd {
+    let CompletionResult::TierOpened { fd } = result else { panic!("no descriptor: {result:?}") };
+    fd
+}
+
+fn refusal(result: CompletionResult) -> i32 {
+    let CompletionResult::Error { errno, buf: None } = result else {
+        panic!("a refusal holds no buffer: {result:?}")
+    };
+    errno
+}
+
+/// The status flags and the close-on-exec mark of a descriptor the test owns.
+fn flags_of(fd: RawFd) -> (i32, bool) {
+    // SAFETY: plain queries of a live descriptor.
+    let (status, own) = unsafe { (libc::fcntl(fd, libc::F_GETFL), libc::fcntl(fd, libc::F_GETFD)) };
+    assert!(status >= 0 && own >= 0, "a live descriptor");
+    (status, own & libc::FD_CLOEXEC != 0)
+}
+
+/// A create makes the file it names in its directory and answers a descriptor
+/// that writes and reads; a second create of the name is refused and leaves
+/// what the first wrote; the open's descriptor reads it and writes nothing.
+/// Each ends by one `Close`.
+#[test]
+fn a_created_file_is_written_refused_twice_and_read_by_its_open() {
+    let mut cold = cold("create-open");
+    let written = descriptor(cold.create(c"blob-000001.iblob", TierIoMode::Buffered));
+    assert!(cold.path.join("blob-000001.iblob").is_file(), "the name is in its directory");
+    let (status, cloexec) = flags_of(written);
+    assert_eq!(status & libc::O_ACCMODE, libc::O_RDWR);
+    assert!(cloexec, "no child of the node inherits it");
+    let bytes = [0x5A_u8; 512];
+    assert!(matches!(cold.write(written, &bytes), CompletionResult::LogWritten));
+    let again = cold.create(c"blob-000001.iblob", TierIoMode::Buffered);
+    assert_eq!(refusal(again), libc::EEXIST);
+
+    let read = descriptor(cold.open(c"blob-000001.iblob", TierIoMode::Buffered));
+    assert_ne!(read, written, "a descriptor an open");
+    let (status, cloexec) = flags_of(read);
+    assert_eq!(status & libc::O_ACCMODE, libc::O_RDONLY);
+    assert!(cloexec);
+    let mut back = [0_u8; 512];
+    let token = CompletionToken::new(TokenClass::TierRead, 1, 0);
+    // SAFETY: `one` reaps the op's completion before `back` is read.
+    let buf = unsafe { StableBytesMut::new(&mut back) };
+    let offset = FileOffset::from_u32_bytes(0);
+    let filled = cold.one(token, IoOp::TierRead { fd: read, offset, buf, token });
+    assert!(matches!(filled, CompletionResult::TierRead), "{filled:?}");
+    assert_eq!(back, bytes, "the refused create changed nothing");
+    assert_eq!(refusal(cold.write(read, &bytes)), libc::EBADF, "an open serves reads alone");
+    cold.close(read);
+    cold.close(written);
+    std::fs::remove_dir_all(&cold.path).ok();
+}
+
+/// An open answers the kernel's number for a name that is not there and for a
+/// directory that is none, and makes no file; a create in no directory makes
+/// none either.
+#[test]
+fn an_open_of_nothing_answers_its_number_and_makes_no_file() {
+    let mut cold = cold("absent");
+    let absent = cold.open(c"tier-0000000000000001.itier", TierIoMode::Buffered);
+    assert_eq!(refusal(absent), libc::ENOENT);
+    let file = File::create(cold.path.join("a-file")).expect("file");
+    let directory = std::mem::replace(&mut cold.dir, file);
+    let under_a_file = cold.create(c"blob-000001.iblob", TierIoMode::Buffered);
+    assert_eq!(refusal(under_a_file), libc::ENOTDIR);
+    drop(directory);
+    let names: Vec<_> = std::fs::read_dir(&cold.path).expect("listing").collect();
+    assert_eq!(names.len(), 1, "the test's own file alone: {names:?}");
+    std::fs::remove_dir_all(&cold.path).ok();
+}
+
+/// A directory's sync answers `Synced` on its own token, after a create in it,
+/// and the kernel's number where the descriptor takes none.
+#[test]
+fn a_directory_sync_answers_on_its_own_token() {
+    let mut cold = cold("dir-sync");
+    let made = descriptor(cold.create(c"blob-000001.iblob", TierIoMode::Buffered));
+    let dir = cold.dir();
+    let synced = cold.sync(dir);
+    assert!(matches!(synced, CompletionResult::Synced), "{synced:?}");
+    // SAFETY: a pipe's two ends, closed below.
+    let ends = unsafe {
+        let mut ends = [0; 2];
+        assert_eq!(libc::pipe(ends.as_mut_ptr()), 0);
+        ends
+    };
+    // Linux finds no sync on a pipe; `F_FULLFSYNC` takes a file's descriptor alone.
+    let number = if cfg!(target_os = "macos") { libc::EBADF } else { libc::EINVAL };
+    assert_eq!(refusal(cold.sync(DirFd::new(ends[0]))), number, "a pipe has no sync");
+    for end in ends {
+        // SAFETY: the test's own descriptor, closed once.
+        unsafe { libc::close(end) };
+    }
+    cold.close(made);
+    std::fs::remove_dir_all(&cold.path).ok();
+}
+
+/// Operations of one kind sent in one turn are each carried out on what each
+/// names: two directories take a file of one name apiece, the two opens read
+/// their own, and of two syncs the one a pipe refuses is the pipe's.
+#[test]
+fn two_of_a_kind_in_one_turn_keep_their_own_directory() {
+    let (mut cold, other) = (cold("two-a"), cold("two-b"));
+    let dirs = [cold.dir(), other.dir()];
+    let of = |class, slot| CompletionToken::new(class, slot, 0);
+    // SAFETY: the name is static.
+    let name = unsafe { StableName::new(c"blob-000001.iblob") };
+    let mode = TierIoMode::Buffered;
+    let mut both = |ops: [IoOp; 2]| {
+        ops.into_iter().for_each(|op| cold.driver.push(op));
+        let mut out = reap(&mut cold.driver, &mut cold.pool, 2);
+        out.sort_by_key(|done| done.token.slot());
+        let slots: Vec<u32> = out.iter().map(|done| done.token.slot()).collect();
+        assert_eq!(slots, [0, 1], "each answers once");
+        out.into_iter().map(|done| done.result).collect::<Vec<_>>()
+    };
+    let create = |slot| {
+        let token = of(TokenClass::TierCreate, slot);
+        IoOp::TierCreate { dir: dirs[slot as usize], name, mode, token }
+    };
+    let made: Vec<RawFd> = both([create(0), create(1)]).into_iter().map(descriptor).collect();
+    std::fs::write(cold.path.join("blob-000001.iblob"), b"a").expect("a's");
+    std::fs::write(other.path.join("blob-000001.iblob"), b"b").expect("b's");
+    let open = |slot| {
+        let token = of(TokenClass::TierOpen, slot);
+        IoOp::TierOpen { dir: dirs[slot as usize], name, mode, token }
+    };
+    let read: Vec<RawFd> = both([open(0), open(1)]).into_iter().map(descriptor).collect();
+    for fds in [&made, &read] {
+        for (fd, bytes) in fds.iter().zip([b"a", b"b"]) {
+            let mut back = [0_u8; 1];
+            // SAFETY: a read of a live descriptor into a local of its length.
+            assert_eq!(unsafe { libc::pread(*fd, back.as_mut_ptr().cast(), 1, 0) }, 1);
+            assert_eq!(&back, bytes, "its own directory's file");
+        }
+    }
+    // SAFETY: a pipe's two ends, closed below.
+    let ends = unsafe {
+        let mut ends = [0; 2];
+        assert_eq!(libc::pipe(ends.as_mut_ptr()), 0);
+        ends
+    };
+    let full: fn(RawFd, CompletionToken) -> IoOp =
+        |fd, token| IoOp::DirSync { fd: DirFd::new(fd), token };
+    for sync in [full, |fd, token| IoOp::Fdatasync { fd, token }] {
+        let token = |slot| of(TokenClass::DirSync, slot);
+        let mut ended = both([sync(ends[0], token(0)), sync(other.dir.as_raw_fd(), token(1))]);
+        assert!(matches!(ended.remove(1), CompletionResult::Synced), "the directory's");
+        refusal(ended.remove(0));
+    }
+    for fd in made.into_iter().chain(read).chain(ends) {
+        // SAFETY: the test's own descriptor, closed once.
+        assert_eq!(unsafe { libc::close(fd) }, 0);
+    }
+    for path in [&cold.path, &other.path] {
+        std::fs::remove_dir_all(path).ok();
+    }
+}
+
+/// `Direct` reaches the descriptor of a create and of an open, or the create is
+/// refused; it is never served buffered. The file system under the test decides
+/// which, and one that refuses has made the name first, which the op's text
+/// leaves to whoever chose it.
+#[test]
+fn a_direct_mode_is_the_descriptors_or_a_refusal() {
+    let mut cold = cold("direct");
+    let made = cold.create(c"blob-000001.iblob", TierIoMode::Direct);
+    #[cfg(target_os = "linux")]
+    match made {
+        CompletionResult::TierOpened { fd } => {
+            assert_ne!(flags_of(fd).0 & libc::O_DIRECT, 0, "the writer's");
+            let read = descriptor(cold.open(c"blob-000001.iblob", TierIoMode::Direct));
+            assert_ne!(flags_of(read).0 & libc::O_DIRECT, 0, "the reader's");
+            let plain = descriptor(cold.open(c"blob-000001.iblob", TierIoMode::Buffered));
+            assert_eq!(flags_of(plain).0 & libc::O_DIRECT, 0, "and no other's");
+            for fd in [fd, read, plain] {
+                cold.close(fd);
+            }
+        }
+        refused => {
+            assert_eq!(refusal(refused), libc::EINVAL);
+            assert!(cold.path.join("blob-000001.iblob").is_file(), "its name was made");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(refusal(made), libc::ENOTSUP);
+        assert!(!cold.path.join("blob-000001.iblob").exists(), "refused before any call");
+        let open = cold.open(c"blob-000001.iblob", TierIoMode::Direct);
+        assert_eq!(refusal(open), libc::ENOTSUP);
+    }
+    std::fs::remove_dir_all(&cold.path).ok();
+}
+
+/// More of them in one turn than the submission queue holds, and than the
+/// completion queue does: each answers once, on its own token, every create has
+/// a descriptor of its own, and none waits on the kernel's overflow list
+/// (ADR-0179 A1.1).
+#[cfg(all(target_os = "linux", feature = "uring"))]
+#[test]
+fn a_turn_past_the_queues_loses_no_descriptor() {
+    const EACH: u32 = 200;
+    let path = temp_file("past-the-queues");
+    std::fs::remove_dir_all(&path).ok();
+    std::fs::create_dir(&path).expect("cold/");
+    let dir = File::open(&path).expect("its descriptor");
+    let names: Vec<std::ffi::CString> = (0..EACH)
+        .map(|id| std::ffi::CString::new(format!("blob-{id:06}.iblob")).expect("a name"))
+        .collect();
+    let mut driver = make_driver();
+    let mut pool = BufferPool::new(4, 1024);
+    for (id, name) in (0..EACH).zip(&names) {
+        let token = CompletionToken::new(TokenClass::TierCreate, id, 0);
+        // SAFETY: `names` outlives the ring's last completion below.
+        let name = unsafe { StableName::new(name) };
+        let mode = TierIoMode::Buffered;
+        driver.push(IoOp::TierCreate { dir: DirFd::new(dir.as_raw_fd()), name, mode, token });
+        let token = CompletionToken::new(TokenClass::DirSync, id, 0);
+        driver.push(IoOp::DirSync { fd: DirFd::new(dir.as_raw_fd()), token });
+    }
+    let out = reap(&mut driver, &mut pool, 2 * EACH as usize);
+    assert_eq!(out.len(), 2 * EACH as usize);
+    let mut creates = std::collections::BTreeMap::new();
+    let mut syncs = std::collections::BTreeSet::new();
+    for done in out {
+        match done.result {
+            CompletionResult::TierOpened { fd } => {
+                assert_eq!(done.token.class(), TokenClass::TierCreate);
+                assert!(creates.insert(done.token.slot(), fd).is_none(), "answered once");
+            }
+            CompletionResult::Synced => {
+                assert_eq!(done.token.class(), TokenClass::DirSync);
+                assert!(syncs.insert(done.token.slot()), "answered once");
+            }
+            other => panic!("{:?} ended as {other:?}", done.token),
+        }
+    }
+    assert_eq!((creates.len(), syncs.len()), (EACH as usize, EACH as usize));
+    let descriptors: std::collections::BTreeSet<RawFd> = creates.values().copied().collect();
+    assert_eq!(descriptors.len(), EACH as usize, "a descriptor a create");
+    assert_eq!(driver.uring_cq_overflowed(), 0, "each enter starts with an empty queue");
+    for (id, fd) in creates {
+        driver.push(IoOp::Close { fd, token: CompletionToken::new(TokenClass::TierClose, id, 0) });
+    }
+    let closed = reap(&mut driver, &mut pool, EACH as usize);
+    assert!(closed.iter().all(|done| matches!(done.result, CompletionResult::Closed)));
+    std::fs::remove_dir_all(&path).ok();
 }

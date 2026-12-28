@@ -58,7 +58,7 @@ impl TieredTable {
 
     /// Allocates the next extent id (allocate-once — a failed extent
     /// write quarantines it; the orphan sweep reclaims the file).
-    pub fn allocate_extent_id(&mut self) -> u64 {
+    pub fn allocate_extent_id(&mut self) -> inf_log::blob::LifeExtentId {
         self.extents.allocate_id()
     }
 
@@ -166,7 +166,7 @@ impl TieredTable {
         let ext = ExtentRef { extent_id: 0, offset: 0, len: value_len };
         let AdmittedExtent { len, .. } = self.admit_extent(key, ext)?;
         let cost = Self::extent_admission_cost(ext, len.bytes())?;
-        self.disk_admit_check(cost)?;
+        self.disk_admit_write(cost)?;
         match self.space.room(&len) {
             Room::Fits => Ok(()),
             Room::Demote(_) | Room::Pad(_) | Room::End => Err(OpError::OutOfMemory),
@@ -200,11 +200,11 @@ impl TieredTable {
         // M4-S21 disk admission (ADR-0063 D1/D2): the reference record
         // plus the extent's device bytes — the blob is already on disk
         // (`SealedExtent`), so this is the budget catching up with it;
-        // the wiring-time gate consults [`disk_full`](Self::disk_full)
+        // the write asks [`full_for`](Self::full_for)
         // *before* `ExtentWriter::create` so a full device is not
         // probed with a doomed file per attempt.
         let cost = Self::extent_admission_cost(ext, len_bytes)?;
-        self.disk_admit_check(cost)?;
+        self.disk_admit_write(cost)?;
         let addr = self.space.alloc(len).ok_or(OpError::OutOfMemory)?;
         self.shadow_note_alloc();
         self.disk_admit_debit(cost);
@@ -296,9 +296,10 @@ impl TieredTable {
         self.extents.reclaim_work(durable_epoch, max)
     }
 
-    /// Confirms one unlink completed (`statfs` sees the space).
-    pub fn extent_reclaim_done(&mut self, extent_id: u64) {
-        self.extents.reclaim_done(extent_id);
+    /// Confirms one unlink completed (`statfs` sees the space). Returns the
+    /// device bytes it gave back.
+    pub fn extent_reclaim_done(&mut self, extent_id: u64) -> u64 {
+        self.extents.reclaim_done(extent_id)
     }
 
     /// Confirms one boot-orphan quarantine (ADR-0096 D2 — renamed, not
@@ -428,7 +429,7 @@ impl TieredTable {
     /// [`extent_ckpt_entries`](Self::extent_ckpt_entries) resumed at the
     /// address cursor `resume` — the pass-3 slice form: stable under
     /// mid-walk removals below the cursor, which an ordinal resume is
-    /// not. One `WalkLatch::form` per entry below the watermark.
+    /// not. One `WalkLatch::form` per entry below the references' end.
     ///
     /// # Panics
     /// Panics when no walk is pinned
@@ -438,11 +439,11 @@ impl TieredTable {
         resume: u64,
     ) -> impl Iterator<Item = (u64, u64, u64)> + '_ {
         let latch = self.walk_latch();
-        // The planted canary lists every entry below the watermark, an
+        // The planted canary lists every entry below the references' end, an
         // imaged winner's with them: the double count of ADR-0061 D6.
         let lists_images = cfg!(inf_canary_ckpt_image_listed);
         self.extents
-            .entries_from(resume, latch.watermark())
+            .entries_from(resume, latch.refs_end())
             .filter(move |(addr, _, _)| lists_images || latch.form(*addr) == flush::WalkForm::Ref)
     }
 
@@ -483,11 +484,30 @@ impl TieredTable {
     /// or delete must not touch either. S17's blob refcounts ride this
     /// same site.
     pub(super) fn note_death(&mut self, addr: LogicalAddr, len: u64) {
+        self.live.note_dead(addr.to_raw(), len);
+        self.note_death_beside_its_file(addr, len);
+    }
+
+    /// [`note_death`](Self::note_death) of the twin a ticket's settle removes,
+    /// whose file takes the bytes as the walk ends where one is out (ADR-0260
+    /// D9).
+    pub(super) fn note_settled_death(&mut self, addr: LogicalAddr, len: u64) {
+        // Canary: counted at once, so the section of a walk that named the
+        // twin holds a death the next life makes again.
+        if self.space.walk_watermark().is_some() && !cfg!(inf_canary_settle_counted_early) {
+            self.live.note_settled_under_walk(addr.to_raw(), len);
+        } else {
+            self.live.note_dead(addr.to_raw(), len);
+        }
+        self.note_death_beside_its_file(addr, len);
+    }
+
+    /// What a death changes beside its tier file's counters.
+    fn note_death_beside_its_file(&mut self, addr: LogicalAddr, len: u64) {
         if addr >= self.space.life_origin() {
             self.space.note_dead_bytes(addr, len);
             self.live_bytes -= len;
         }
-        self.live.note_dead(addr.to_raw(), len);
         // The blob refcount decrement (M4-S17, ADR-0061 D4) sits on the
         // unconditional side: a post-recovery cold death skips the
         // per-life aggregates above but must still release its extent
@@ -539,7 +559,7 @@ mod tests {
         table.extents.register(1, 1, u64::MAX);
         table.extents.register(2, 2, 4096);
         table.set_disk_budget(u64::MAX);
-        table.refresh_disk_admission(0);
+        table.refresh_disk_admission(crate::tiered::TierFileBytes::standing(0));
         assert_eq!(table.disk_admission_used(), u64::MAX);
         assert!(matches!(table.disk_full(), Some(DiskFullCause::Budget { .. })));
         let before = table.space.tail();

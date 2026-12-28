@@ -508,7 +508,7 @@ fn s15_covering_swap_abort_serves_from_prior_unit() {
     let relocated = compact_to_idle(&fs, &mut table, &flush);
     assert!(relocated > 0, "the survivors relocated");
     let first = table.live_set().files()[0].clone();
-    assert!(first.is_dead() && first.byte_exact, "file 0 emptied and finalized");
+    assert!(first.is_dead() && first.is_byte_exact(), "file 0 emptied and finalized");
 
     // The covering checkpoint begins after the last removal, marks the
     // file retiring — and its swap dies at the commit point.

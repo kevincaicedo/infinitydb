@@ -44,6 +44,9 @@ mod seat;
 #[cfg(test)]
 #[path = "tiered_identity_tests.rs"]
 mod tiered_identity_tests;
+#[cfg(test)]
+#[path = "tiered_measure_tests.rs"]
+mod tiered_measure_tests;
 mod write;
 
 use seat::Terms;

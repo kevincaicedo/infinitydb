@@ -11,9 +11,11 @@
 //! cold slot may be the key's old record or a different key with the
 //! same 64 bits, and nobody knows which until the record is read. A
 //! ticket is therefore *unverified* or *verified* (`verified_len`), and
-//! reconciliation has two halves — **verify** (the read; legal under a
-//! pinned checkpoint walk) and **settle** (no read: the exact removal,
-//! death and origin chain; never under a walk). Every answer the engine
+//! reconciliation has two halves — **verify** (the read) and **settle**
+//! (no read: the exact removal, death and origin chain). Both run under a
+//! checkpoint's walk too: the winner keeps the form the walk latched, and
+//! the twin's file takes the death's bytes as the walk ends (ADR-0260 D9),
+//! so no ticket holds the head as long as a walk. Every answer the engine
 //! derives from a ticket is exact or waits: `DBSIZE` verifies before it
 //! counts (the plane's fenced drain, A3), `SCAN` names the twin like any
 //! cold slot (A3), the recovery rebuild reads the slots it cannot pair
@@ -259,12 +261,9 @@ pub enum ShadowVerdict {
     /// The ticket no longer exists (the key was deleted, or a verified
     /// path removed a slot it named): nothing changed.
     Stale,
-    /// Verified same key, but the settle is deferred: a checkpoint walk
-    /// is pinned (D5 as amended — a death attributed mid-walk could be
-    /// serialized after the twin's ref and attributed twice at recovery)
-    /// or the winner's origin list has no room (A5). The ticket stays
-    /// verified; the next round without the obstacle settles it without
-    /// a read.
+    /// Verified same key, but the settle is deferred: the winner's origin
+    /// list has no room (A5). The ticket stays verified; the next round
+    /// that finds room settles it without a read.
     Deferred,
 }
 
@@ -461,7 +460,8 @@ pub struct ShadowCounters {
     /// Tickets ended because a slot they named was removed by another
     /// verified path (a collision key deleted or moved).
     pub dropped_by_removal: u64,
-    /// Settles deferred by a pinned checkpoint walk.
+    /// Settles under a checkpoint's walk, whose death's bytes the tier file
+    /// takes as the walk ends (ADR-0260 D9).
     pub deferred_walk: u64,
     /// Settles deferred by a full origin list (A5).
     pub deferred_origin: u64,
@@ -939,6 +939,20 @@ impl TieredTable {
         !self.shadow.by_cold.is_empty() && self.shadow.by_cold.contains_key(&addr.to_raw())
     }
 
+    /// The tier files that hold an open ticket's cold address, ascending by
+    /// id, one a ticket: a search for each, at most [`SHADOW_TICKETS_CAP`]. The
+    /// planted canary finds none.
+    pub(super) fn files_with_tickets(&self) -> Vec<u32> {
+        if cfg!(inf_canary_pick_takes_ticket_file) {
+            return Vec::new();
+        }
+        let colds = self.shadow.by_winner.keys().map(|(_, cold)| *cold);
+        let mut files: Vec<u32> =
+            colds.filter_map(|cold| self.live.file_containing(cold)).map(|f| f.id).collect();
+        files.sort_unstable();
+        files
+    }
+
     /// Every open ticket, oldest winner first (tests and the DST oracle).
     pub fn shadow_tickets(&self) -> impl Iterator<Item = ShadowTicket> + '_ {
         self.shadow
@@ -950,23 +964,15 @@ impl TieredTable {
     /// Hands the plane up to `max` reconciliation reads (D4): oldest
     /// winner first, unverified tickets only, never one already in
     /// flight, never more than [`SHADOW_READS_IN_FLIGHT`] in flight.
-    /// Verified tickets are **settled** here first without a read (A1)
-    /// when no walk is pinned. The reads are marked in flight here;
+    /// Verified tickets are **settled** here first without a read (A1).
+    /// The reads are marked in flight here;
     /// [`resolve_shadow`](Self::resolve_shadow) or
     /// [`shadow_read_failed`](Self::shadow_read_failed) clears them.
     pub fn shadow_work(&mut self, max: usize) -> Vec<ShadowRead> {
         if self.shadow.by_winner.is_empty() || !self.shadow.reconcile {
             return Vec::new();
         }
-        // No settle under a pinned walk (D5 as amended; ADR-0059 D9-1's
-        // rule for the same reason): a death attributed mid-walk can
-        // land in the live-set section after the walk emitted the
-        // twin's ref, and recovery would attribute it again. The reads
-        // themselves are legal under a walk (A1): a verified ticket
-        // settles the moment the walk ends.
-        if self.space.walk_watermark().is_none() {
-            self.shadow_settle_verified();
-        }
+        self.shadow_settle_verified();
         let free = SHADOW_READS_IN_FLIGHT.saturating_sub(self.shadow.in_flight.len()).min(max);
         if free == 0 || self.shadow.unverified == 0 {
             return Vec::new();
@@ -1024,8 +1030,7 @@ impl TieredTable {
             && self.unissued_tickets().next().is_some()
     }
 
-    /// Settles every verified ticket whose obstacle is gone (no walk
-    /// pinned — the caller checked; origin room re-checked per ticket),
+    /// Settles every verified ticket whose winner's origin list has room,
     /// **oldest winner first, then ascending cold address** — the
     /// registry's order, as every other ordering decision here (F-L07-02:
     /// a hash-map walk settled in `RandomState` order, so which twin of
@@ -1036,7 +1041,6 @@ impl TieredTable {
         if self.shadow.unverified == self.shadow.by_winner.len() {
             return 0;
         }
-        debug_assert!(self.space.walk_watermark().is_none(), "settle under a pinned walk");
         let mut settled = 0usize;
         let mut after: Option<(u64, u64)> = None;
         while let Some((cold, key)) = self.shadow.next_verified_after(after) {
@@ -1116,13 +1120,13 @@ impl TieredTable {
     }
 
     /// Applies one read's verdict (D4): [`verify_shadow`]
-    /// (Self::verify_shadow), then — same key, no walk pinned, origin
-    /// room — settles: removes exactly the cold pair, attributes the
-    /// exact death and chains the address (with its own origins) into
-    /// the winner's relocation-origin list — the ADR-0059 D9 repair the
-    /// next displacement stages. Under a pinned walk or a full origin
-    /// list the verdict is `Deferred` and the ticket stays verified (A1,
-    /// A5). `image` is the verbatim cold record.
+    /// (Self::verify_shadow), then — same key, origin room — settles:
+    /// removes exactly the cold pair, attributes the exact death and
+    /// chains the address (with its own origins) into the winner's
+    /// relocation-origin list — the ADR-0059 D9 repair the next
+    /// displacement stages. With a full origin list the verdict is
+    /// `Deferred` and the ticket stays verified (A5). `image` is the
+    /// verbatim cold record.
     ///
     /// # Panics
     /// As [`verify_shadow`](Self::verify_shadow).
@@ -1130,10 +1134,6 @@ impl TieredTable {
         let verdict = self.verify_shadow(hash, cold, image);
         if verdict != ShadowVerdict::SameKey {
             return verdict;
-        }
-        if self.space.walk_watermark().is_some() {
-            self.shadow.counters.deferred_walk += 1;
-            return ShadowVerdict::Deferred;
         }
         if self.settle_ticket(cold.to_raw()) {
             ShadowVerdict::SameKey
@@ -1148,9 +1148,13 @@ impl TieredTable {
     /// list has no room (A5: deferred, counted; the ticket stays).
     ///
     /// # Panics
-    /// Debug-panics on an unverified ticket or under a pinned walk (the
-    /// callers check both).
+    /// Panics on an unverified ticket (the callers check).
     fn settle_ticket(&mut self, c: u64) -> bool {
+        let under_walk = self.space.walk_watermark().is_some();
+        // Canary: a ticket stays open for the whole of a walk.
+        if under_walk && cfg!(inf_canary_settle_waits_for_walk) {
+            return false;
+        }
         let entry = self.shadow.by_cold[&c];
         let len = entry.verified_len.expect("settle of an unverified ticket");
         if !self.settle_pair(entry.hash, c, entry.winner, SettleCase::Exact { len }) {
@@ -1159,6 +1163,7 @@ impl TieredTable {
         }
         self.drop_ticket(c);
         self.shadow.counters.resolved_same_key += 1;
+        self.shadow.counters.deferred_walk += u64::from(under_walk);
         true
     }
 
@@ -1169,7 +1174,6 @@ impl TieredTable {
     /// changed — when the winner's list has no room for what the case
     /// chains (`RELOC_ORIGIN_CAP`).
     pub(super) fn settle_pair(&mut self, hash: u64, c: u64, w: u64, case: SettleCase) -> bool {
-        debug_assert!(self.space.walk_watermark().is_none(), "settle under a pinned walk");
         let cold = LogicalAddr::from_raw(c).expect("48-bit");
         let own = self.reloc_origins.get(&(hash, c)).map_or(0, Vec::len);
         // The planted canary breaks ADR-0174 R8: a boot's ref settle
@@ -1215,7 +1219,7 @@ impl TieredTable {
                 debug_assert!(cold >= self.space.life_origin(), "this life's slot");
                 self.note_death(cold, u64::from(len));
             }
-            SettleCase::Exact { len } => self.note_death(cold, u64::from(len)),
+            SettleCase::Exact { len } => self.note_settled_death(cold, u64::from(len)),
         }
         if self.reloc_origins.is_empty() {
             return Vec::new();
@@ -1601,8 +1605,9 @@ mod tests {
 
     /// ADR-0174 D3 R8, a ref settled at boot: the slot leaves the index,
     /// its recovered file is uncounted and stamped as a marker's removal
-    /// does, **no bytes are charged** to it or to the space, and the
-    /// address is chained into the survivor's origins.
+    /// does, **its length is charged** to neither the file nor the space,
+    /// and the address is chained into the survivor's origins. The file
+    /// counts what a taken slot proves, the shortest record (ADR-0058 A1.2).
     #[test]
     fn settle_pair_ref_at_boot_counts_and_chains_but_charges_no_bytes() {
         let origin = 1u64 << 20;
@@ -1628,7 +1633,7 @@ mod tests {
         let file = &t.live_set().files()[0];
         assert_eq!(file.live_count, 0, "uncounted as a marker's removal is");
         assert_eq!(file.unref_stamp, 9, "stamped as a marker's removal is");
-        assert_eq!(file.dead_bytes, 0, "no bytes charged to the recovered file");
+        assert_eq!(file.dead_bytes, 8, "the floor of one slot and not the record's length");
         assert_eq!(t.space().report().dead_bytes, dead_before, "none to the space");
         assert_eq!(t.take_displacement_origins(hash, winner), vec![(cold.to_raw(), 9)]);
     }

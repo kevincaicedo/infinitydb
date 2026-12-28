@@ -53,13 +53,14 @@ use std::fmt;
 use std::io;
 
 use inf_alloc::{AlignedPool, BufferId, BufferPool, LeaseKind};
-use inf_foundation::{BuildIntHasher, FileOffset};
+use inf_foundation::{BuildIntHasher, DirFd, FileOffset, TierIoMode};
 use io_uring::types::Fd;
 use io_uring::{IoUring, Probe, cqueue, opcode, squeue, types};
 
 use crate::driver::{
     AcceptFailure, BackendDriver, Capabilities, Completion, CompletionResult, IoOp, RawFd,
-    StableBytes, StableBytesMut, SubmitStats, Wait, WriteBarrier, classify_accept_errno,
+    StableBytes, StableBytesMut, StableName, SubmitStats, Wait, WriteBarrier,
+    classify_accept_errno,
 };
 use crate::hold::{CellMemory, HoldsRing, OwnerHold, Pinned};
 use crate::limits::{HARVEST_BYTES_MAX, HARVEST_COMPLETIONS_MAX, TASK_WORK_CUT};
@@ -73,6 +74,21 @@ use self::ops::{OpTable, SendHeld};
 /// Provided-buffer group id used by this driver (one cell = one ring = one
 /// group; the id only needs to be unique within the ring).
 const BGID: u16 = 0;
+
+/// The mode of a file an operation creates, before the process's `umask`: what
+/// `std` gives the files the calls make.
+const NEW_FILE_MODE: libc::mode_t = 0o666;
+
+/// An exclusive create, opened to write and to read.
+const CREATE_NEW: i32 = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;
+
+/// What `mode` adds to an open's flags.
+const fn direct_flag(mode: TierIoMode) -> i32 {
+    match mode {
+        TierIoMode::Buffered => 0,
+        TierIoMode::Direct => libc::O_DIRECT,
+    }
+}
 
 /// In-kernel op bookkeeping, keyed by an internal `user_data` id — consumer
 /// tokens are never used as `user_data`, so token reuse across ops can never
@@ -128,7 +144,8 @@ enum OpState {
         fsync: Option<(CompletionToken, u64)>,
         write_through: bool,
     },
-    /// fdatasync — linked behind a `LogWrite` or standalone. `superseded`
+    /// fdatasync — linked behind a `LogWrite` or standalone — or a
+    /// directory's full sync, always standalone. `superseded`
     /// marks a sync that raced a short write: its CQE is swallowed; a fresh
     /// sync linked behind the remainder owns the consumer token.
     LogFsync {
@@ -145,15 +162,26 @@ enum OpState {
         offset: FileOffset,
         got: u32,
     },
+    /// The open of a tier file (ADR-0242 D7).
+    TierOpen {
+        token: CompletionToken,
+    },
+    /// The exclusive create of a tier file (ADR-0255 D7), which the kernel
+    /// runs on a worker: a directory's change like any other.
+    TierCreate {
+        token: CompletionToken,
+    },
 }
 
 impl OpState {
-    /// Whether the kernel may still change a file's bytes, or make them
-    /// durable, for this request: what keeps the data directory's hold in the
-    /// ring (ADR-0222 D4).
+    /// Whether the kernel may still change the data directory for this
+    /// request, a file's bytes or a name, or make a change durable: what keeps
+    /// the directory's hold in the ring (ADR-0222 D4).
     const fn is_file_write_or_sync(&self) -> bool {
         match self {
-            OpState::LogWrite { .. } | OpState::LogFsync { .. } => true,
+            OpState::LogWrite { .. } | OpState::LogFsync { .. } | OpState::TierCreate { .. } => {
+                true
+            }
             OpState::Accept { .. }
             | OpState::RecvMulti { .. }
             | OpState::RecvOneshot { .. }
@@ -163,15 +191,20 @@ impl OpState {
             | OpState::Provide { .. }
             | OpState::PollDry { .. }
             | OpState::WakeWatch
-            | OpState::TierRead { .. } => false,
+            | OpState::TierRead { .. }
+            | OpState::TierOpen { .. } => false,
         }
     }
 
     /// Whether the request is over its cell's own memory: a file write reads
-    /// it, a file read writes it, a sync names none.
+    /// it, a file read writes it, an open and a create read the name, a sync
+    /// names none.
     const fn is_over_cell_memory(&self) -> bool {
         match self {
-            OpState::LogWrite { .. } | OpState::TierRead { .. } => true,
+            OpState::LogWrite { .. }
+            | OpState::TierRead { .. }
+            | OpState::TierOpen { .. }
+            | OpState::TierCreate { .. } => true,
             OpState::LogFsync { .. }
             | OpState::Accept { .. }
             | OpState::RecvMulti { .. }
@@ -200,8 +233,10 @@ struct SendOp {
 ///
 /// An accept and a receive are named by their descriptor's arm. A send has no arm: while it is in
 /// flight it stands on a list of its descriptor's, through its own entry, so a send that ends
-/// leaves the list in the call that takes it from the table. The table gives nobody an iterator:
-/// what a turn wants of it, it asks by number.
+/// leaves the list in the call that takes it from the table. A file's operation, and a
+/// directory's, is named by nothing: a close neither cancels it nor waits for it, and its consumer
+/// closes the descriptor after the last one ended. The table gives nobody an iterator: what a turn
+/// wants of it, it asks by number.
 mod ops {
     use std::num::NonZeroU64;
 
@@ -482,9 +517,12 @@ mod ops {
                     | OpState::Cancel { .. }
                     | OpState::Provide { .. }
                     | OpState::WakeWatch
+                    // No close reaches a file's operation.
                     | OpState::LogWrite { .. }
                     | OpState::LogFsync { .. }
-                    | OpState::TierRead { .. } => {}
+                    | OpState::TierRead { .. }
+                    | OpState::TierOpen { .. }
+                    | OpState::TierCreate { .. } => {}
                 }
             }
             charged
@@ -1076,7 +1114,7 @@ impl UringDriver {
         Ok(driver)
     }
 
-    /// File writes and syncs in the driver's table: armed, and not yet reaped.
+    /// File writes, creates and syncs in the driver's table: armed, and not yet reaped.
     /// Population: this ring.
     pub fn file_ops_in_flight(&self) -> usize {
         self.ops.file_writes_and_syncs()
@@ -1163,6 +1201,8 @@ impl UringDriver {
     /// Append an SQE to the backlog — the SQ itself is touched only by
     /// `flush_backlog` (batch 61: the name said "push").
     fn backlog_sqe(&mut self, entry: squeue::Entry) {
+        // The completion of a number that no table has is answered to nobody.
+        debug_assert!(self.ops.get(entry.get_user_data()).is_some(), "unknown-operation: queued");
         self.backlog.push_back(SqeChain { first: entry, linked: None });
     }
 
@@ -1409,6 +1449,47 @@ impl UringDriver {
         }
     }
 
+    /// Queue a sync of what is open on `fd`: of all of it, or of its data alone.
+    fn queue_sync(&mut self, fd: RawFd, flags: types::FsyncFlags, token: CompletionToken) {
+        let id = self.ops.add(OpState::LogFsync { token, superseded: false });
+        self.backlog_sqe(opcode::Fsync::new(Fd(fd)).flags(flags).build().user_data(id));
+    }
+
+    /// Queue a directory's sync. No `DATASYNC`: `fsync(2)` promises a
+    /// directory's entry for a full sync alone. The file systems we run on do
+    /// the same for both; no page says they must.
+    fn queue_dir_sync(&mut self, dir: DirFd, token: CompletionToken) {
+        // Canary: the entry asks for a file's data alone.
+        let flags = if cfg!(inf_canary_dir_sync_data_only) {
+            types::FsyncFlags::DATASYNC
+        } else {
+            types::FsyncFlags::empty()
+        };
+        #[allow(clippy::disallowed_methods, reason = "driver: the sync's own entry")]
+        self.queue_sync(dir.raw(), flags, token);
+    }
+
+    /// Queue an `openat` of `name` in `dir` under `flags` and what `mode` adds,
+    /// its completion `state`'s. `O_CLOEXEC` as every descriptor of this process.
+    fn queue_openat(
+        &mut self,
+        dir: DirFd,
+        name: StableName,
+        flags: i32,
+        mode: TierIoMode,
+        state: OpState,
+    ) {
+        let id = self.ops.add(state);
+        #[allow(clippy::disallowed_methods, reason = "driver: the open's own entry")]
+        let dir = Fd(dir.raw());
+        let entry = opcode::OpenAt::new(dir, name.as_ptr())
+            .flags(flags | direct_flag(mode) | libc::O_CLOEXEC)
+            .mode(NEW_FILE_MODE)
+            .build()
+            .user_data(id);
+        self.backlog_sqe(entry);
+    }
+
     fn arm_accept_sqe(&mut self, listener: RawFd, token: CompletionToken) {
         let id = self.ops.add(OpState::Accept { listener, token });
         let entry = if self.caps.multishot_accept {
@@ -1619,22 +1700,24 @@ impl UringDriver {
                     self.arm_log_write(fd, offset, data, token, 0, barrier);
                 }
                 IoOp::Fdatasync { fd, token } => {
-                    let id = self.ops.add(OpState::LogFsync { token, superseded: false });
-                    let entry = opcode::Fsync::new(Fd(fd))
-                        .flags(types::FsyncFlags::DATASYNC)
-                        .build()
-                        .user_data(id);
-                    self.backlog_sqe(entry);
+                    self.queue_sync(fd, types::FsyncFlags::DATASYNC, token);
                 }
                 IoOp::TierRead { fd, offset, buf, token } => {
                     self.arm_tier_read(fd, offset, buf, token, 0);
                 }
+                IoOp::TierOpen { dir, name, mode, token } => {
+                    self.queue_openat(dir, name, libc::O_RDONLY, mode, OpState::TierOpen { token });
+                }
+                IoOp::TierCreate { dir, name, mode, token } => {
+                    self.queue_openat(dir, name, CREATE_NEW, mode, OpState::TierCreate { token });
+                }
+                IoOp::DirSync { fd, token } => self.queue_dir_sync(fd, token),
             }
         }
     }
 
-    /// Cancels everything in flight on `fd`, whose operations hold file
-    /// references that would strand it, then closes it. `Closed` is held until
+    /// Cancels every socket operation in flight on `fd`, for each holds a file
+    /// reference that would strand it, then closes it. `Closed` is held until
     /// the sends this close cancelled resolve, so their buffers return first.
     /// Sends are charged to THIS close by its op id: the number is free for
     /// the next accept the moment the close runs, and a send already charged
@@ -1716,7 +1799,9 @@ impl UringDriver {
             | OpState::WakeWatch
             | OpState::LogWrite { .. }
             | OpState::LogFsync { .. }
-            | OpState::TierRead { .. } => false,
+            | OpState::TierRead { .. }
+            | OpState::TierOpen { .. }
+            | OpState::TierCreate { .. } => false,
         });
         let awaited: usize = self.closing.values().map(|wait| wait.sends_left as usize).sum();
         debug_assert!(
@@ -2036,6 +2121,14 @@ impl UringDriver {
                         result: CompletionResult::Error { errno, buf: None },
                     });
                 }
+            }
+            OpState::TierOpen { token } | OpState::TierCreate { token } => {
+                let result = if result >= 0 {
+                    CompletionResult::TierOpened { fd: result }
+                } else {
+                    CompletionResult::Error { errno: -result, buf: None }
+                };
+                out.push(Completion { token, result });
             }
             OpState::TierRead { fd, token, buf, offset, got } => {
                 if result > 0 {
@@ -2377,8 +2470,8 @@ mod tests {
     //! its exact name, whatever its value. The lookup is a fixed list, never
     //! the process environment. Then what a turn's allowance takes from an
     //! enter (ADR-0007 A1.1), at each of its bounds; a cancel that missed; what the end of an
-    //! accept and of a close's parts say; and the sends in flight by descriptor, against a plain
-    //! list.
+    //! accept and of a close's parts say; the operations a close leaves alone; and the sends in
+    //! flight by descriptor, against a plain list.
     use std::cell::Cell;
     use std::ffi::OsString;
     use std::io::Write;
@@ -2387,7 +2480,7 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     use inf_alloc::{BufferPool, LeaseKind};
-    use inf_foundation::FileOffset;
+    use inf_foundation::{DirFd, FileOffset, TierIoMode};
 
     use super::{
         AcceptArm, HARVEST_BYTES_MAX, HARVEST_COMPLETIONS_MAX, HarvestAllowance, OpState, OpTable,
@@ -2395,8 +2488,8 @@ mod tests {
         UringConfig, UringDriver, multishot_accept_from, opcode, ops,
     };
     use crate::driver::{
-        AcceptFailure, BackendDriver, CompletionResult, IoOp, RawFd, StableBytes, Wait,
-        WriteBarrier,
+        AcceptFailure, BackendDriver, CompletionResult, IoOp, RawFd, StableBytes, StableBytesMut,
+        StableName, Wait, WriteBarrier,
     };
     use crate::limits::SEND_LISTS;
     use crate::ring::RingEntries;
@@ -2661,6 +2754,63 @@ mod tests {
                 let closed = out.iter().filter(|c| matches!(c.result, CompletionResult::Closed));
                 assert_eq!(closed.count(), usize::from(at == 2), "{order:?}, after {}", at + 1);
             }
+        }
+    }
+
+    /// A close reaches no operation of a file and none of a directory: it queues no cancel for one
+    /// and says `Closed` without it, and the operation ends in the table, for its own token.
+    #[test]
+    fn a_close_reaches_no_operation_of_a_file() {
+        const FD: RawFd = 900;
+        static FRAME: [u8; 8] = [7; 8];
+        let mut target = [0; 8];
+        // SAFETY: a literal's bytes, a static's, and an array that outlives each driver.
+        let (name, data, buf) = unsafe {
+            (
+                StableName::new(c"00000001.tier"),
+                StableBytes::new(&FRAME),
+                StableBytesMut::new(&mut target),
+            )
+        };
+        let (offset, mode) = (FileOffset::from_u32_bytes(0), TierIoMode::Buffered);
+        let dir = DirFd::new(FD);
+        let token = CompletionToken::new(TokenClass::DirSync, 1, 0);
+        let close = CompletionToken::new(TokenClass::Close, 1, 0);
+        let opened = |fd| CompletionResult::TierOpened { fd };
+        let barrier = WriteBarrier::None;
+        for (op, result, said) in [
+            (
+                IoOp::LogWrite { fd: FD, offset, data, token, barrier },
+                8,
+                CompletionResult::LogWritten,
+            ),
+            (IoOp::Fdatasync { fd: FD, token }, 0, CompletionResult::Synced),
+            (IoOp::TierRead { fd: FD, offset, buf, token }, 8, CompletionResult::TierRead),
+            // The least number there is, where the process has no standard input.
+            (IoOp::TierOpen { dir, name, mode, token }, 0, opened(0)),
+            (IoOp::TierCreate { dir, name, mode, token }, 901, opened(901)),
+            (IoOp::DirSync { fd: dir, token }, 0, CompletionResult::Synced),
+        ] {
+            let row = format!("{op:?}");
+            let mut driver = ring(RingMode::Probed, SetupFlags::DeferTaskrun);
+            let (mut pool, mut out) = (BufferPool::new(8, 64), Vec::new());
+            driver.push(op);
+            driver.push(IoOp::Close { fd: FD, token: close });
+            driver.apply_ops(&mut pool, &mut out);
+            assert_eq!(driver.backlog.len(), 2, "{row}: its entry and the close's, no cancel");
+            let (its, closes) = (driver.ops.last_id() - 1, driver.ops.last_id());
+            assert!(driver.ops.contains(its), "{row}: no table knows it");
+            #[cfg(debug_assertions)]
+            driver.judge_operations();
+            for (id, result, by, said) in
+                [(closes, 0, close, CompletionResult::Closed), (its, result, token, said)]
+            {
+                driver.dispatch_cqe(id, result, 0, &mut pool, &mut out);
+                let ended: Vec<_> =
+                    out.drain(..).map(|c| (c.token, format!("{:?}", c.result))).collect();
+                assert_eq!(ended, [(by, format!("{said:?}"))], "{row}");
+            }
+            assert_eq!(driver.ops.len(), 0, "{row}: an operation is left");
         }
     }
 

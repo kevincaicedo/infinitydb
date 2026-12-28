@@ -44,7 +44,9 @@ use std::path::{Path, PathBuf};
 use inf_foundation::hash64;
 use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::Nanos;
-use inf_log::blob::{ExtentId, ExtentWriter, list_extent_ids, open_extent, unlink_extent_file};
+use inf_log::blob::{
+    ExtentId, ExtentWriter, LifeExtentId, list_extent_ids, open_extent, unlink_extent_file,
+};
 use inf_log::ckpt::{IckReaderConfig, ick_file_name};
 use inf_log::flush::HandedOver;
 use inf_log::flush::{TierFileMeta, unlink_tier_file};
@@ -65,10 +67,13 @@ use inf_store::{
 };
 
 mod live_entries;
+mod measure;
+mod model;
 mod seal_census;
 mod shadow;
 
-use live_entries::{WrittenEntries, WrittenEntry};
+use live_entries::{WrittenEntries, WrittenEntry, check_live_set};
+use model::{Expect, Model};
 pub use seal_census::SealCensus;
 use seal_census::census_boot_files;
 
@@ -341,6 +346,12 @@ pub struct RecoveryReport {
     pub relocations: u64,
     /// Files copy-forward fully scanned (byte counters finalized).
     pub files_scanned: u64,
+    /// Recovered files that the measure read whole and counted (ADR-0058 A1.4).
+    pub files_measured: u64,
+    /// Chunks of a measure that came back under a walk, to be read again.
+    pub chunks_under_walk: u64,
+    /// Recovered files whose count the boot took for exact beside live records.
+    pub exact_files_restored: u64,
     /// Files retired through a landed covering swap (ADR-0059 D3).
     pub files_retired: u64,
     /// Retired files unlinked in-life.
@@ -445,13 +456,6 @@ impl RecoveryReport {
     pub fn ok(&self) -> bool {
         self.violations.is_empty()
     }
-}
-
-#[derive(Clone)]
-struct Expect {
-    value: Vec<u8>,
-    /// The referenced extent when the value is out of line (M4-S17).
-    extent: Option<u64>,
 }
 
 struct Life {
@@ -825,7 +829,7 @@ struct Run {
     spec: Spec,
     disk: SimDisk,
     shard: PathBuf,
-    model: BTreeMap<Vec<u8>, Expect>,
+    model: Model,
     /// Encoded record-v1 tail since the last durable publish (the WAL's
     /// covered suffix; a publish truncates the checkpoint-covered
     /// prefix — the D7 rule made literal).
@@ -855,6 +859,8 @@ struct Run {
     /// published checkpoint.
     walk_entries: WrittenEntries,
     published_entries: WrittenEntries,
+    /// The measure's legs, on a stream of their own.
+    measures: measure::Legs,
     /// The two-crash row's keys: (key, hash, the ref's address).
     two_crash: Vec<(Vec<u8>, u64, u64)>,
     report: RecoveryReport,
@@ -889,7 +895,7 @@ impl Run {
             }
             for candidate in work {
                 let id = candidate.extent_id;
-                if self.model.values().any(|e| e.extent == Some(id)) {
+                if self.model.names_extent(id) {
                     self.report.violations.push(
                         Clause::here(),
                         format!("{when}: early free — extent {id} is model-live"),
@@ -976,6 +982,20 @@ impl Run {
                         self.maintain(life);
                     }
                 }
+                CompactionWork::Measure { file_id, addr, len } => {
+                    let Some(bytes) =
+                        self.read_scan_chunk(&life.flush, file_id, addr.to_raw(), len)
+                    else {
+                        self.report.violations.push(
+                            Clause::here(),
+                            format!("{when}: a measure's read failed (file {file_id})"),
+                        );
+                        return;
+                    };
+                    let applied = life.table.measure_apply(file_id, addr, &bytes);
+                    budget = if applied.need > 0 { applied.need } else { PAGE * 4 };
+                    self.report.files_measured += u64::from(applied.file_scanned);
+                }
                 CompactionWork::Idle => break,
             }
         }
@@ -1036,7 +1056,9 @@ impl Run {
         // the plane's would until its stall timeout.
         self.held_twin = None;
         let mut unit = self.replay_unit_bytes();
-        let mut fill: Vec<Vec<u8>> = Vec::new();
+        // The fill's keys in write order, and the same as a set: a scan of
+        // the list for each op is quadratic in the longest tails.
+        let (mut fill, mut known) = (Vec::<Vec<u8>>::new(), BTreeSet::new());
         let mut i = 0u64;
         // A variant's fill also writes its long records: a boot pads only
         // where one lands, and a unit already above its target may hold
@@ -1058,7 +1080,7 @@ impl Run {
                 None => fill_op(rng, &fill, life_index, i, self.spec.blob_threshold),
                 Some(variant) => self.fill_op_long(life, rng, &fill, (life_index, i), variant),
             };
-            if !fill.contains(&key) {
+            if known.insert(key.clone()) {
                 fill.push(key.clone());
             }
             let violations = self.report.violations.len();
@@ -1224,8 +1246,8 @@ impl Run {
         // cut, so this life's row reports nothing.
         if self.held_twin.take().is_some() {
             self.report.held_released_by_park += 1;
-            // Rounds, not `reconcile_all`: under a pinned walk a verified
-            // ticket settles only once the walk ends (ADR-0093 D5).
+            // Rounds, not `reconcile_all`: a ticket whose winner's origin
+            // list is full stays open (ADR-0093 A5).
             for _ in 0..PARK_ROUNDS_MAX {
                 self.reconcile(life, 16, "park");
             }
@@ -1621,7 +1643,7 @@ impl Run {
                 // and the `StringSetExtent` effect below holds a namespace,
                 // the key and three integers, not the token, so the token
                 // proves nothing about the reference.
-                let extent_id = ExtentId(life.table.allocate_extent_id());
+                let extent_id = life.table.allocate_extent_id().id();
                 let mut w = ExtentWriter::create(
                     &self.disk,
                     &self.shard,
@@ -1650,7 +1672,7 @@ impl Run {
                     &MutationEffect::StringSetExtent {
                         ns: NS,
                         key,
-                        extent_id: sealed.extent_id().0,
+                        extent_id: LifeExtentId::of(sealed.extent_id()).expect("a life's"),
                         offset: 0,
                         len: sealed.data_len(),
                     },
@@ -1766,7 +1788,7 @@ impl Run {
     /// key misses. Content only — versions are per-life (D3), addresses
     /// are per-life (§3.1).
     fn audit(&mut self, life: &Life, when: &str) {
-        for (key, expect) in &self.model {
+        for (key, expect) in self.model.iter() {
             let hash = life.table.hash_key(key);
             let mut search = KeySearch::new(key, hash);
             let got = loop {
@@ -1946,157 +1968,6 @@ fn check_blob_refs(run: &mut Run, life: &mut Life, listed: &[u64], life_index: u
     run.report.trace_hash = hash64(&(model_live.len() as u64).to_le_bytes(), run.report.trace_hash);
 }
 
-/// The M4-S14 post-recovery consistency oracle: enumerate the recovered
-/// index through a pinned walk (every slot below the walk watermark emits
-/// as a ref) and bucket the slots by catalogue file. A recovered file's
-/// slot count must equal its bucket exactly, and its dead bytes lie between
-/// what its entry in the published image gives and what the records its slots
-/// name leave (ADR-0247 A1; restored byte-exact means fully dead). A file a
-/// demoting boot sealed (ADR-0174 D5) answers by bytes:
-/// byte-exact, its live bytes equal to the lengths of the records its
-/// slots name, read from the tier bytes — the dead-byte census. A boot
-/// that wrote no tier file walks from the manifested watermark; one that
-/// demoted, from at or above it.
-fn check_live_set(
-    table: &mut TieredTable,
-    tier: &NamedTier,
-    (disk, flush): (&SimDisk, &TierFlush<SimDisk>),
-    walk_id: u64,
-    entries: &WrittenEntries,
-    report: &mut RecoveryReport,
-    life_index: u64,
-) {
-    let catalogue = flush.sealed();
-    let mut counts: BTreeMap<u32, u64> = BTreeMap::new();
-    let mut live_bytes: BTreeMap<u32, u64> = BTreeMap::new();
-    let w = table.begin_ckpt_walk(walk_id).to_raw();
-    let boot_files = catalogue.iter().any(|f| tier.files.iter().all(|m| m.id != f.id));
-    // The origin is the named files' greatest end (ADR-0247 D4.4).
-    let origin = tier.end();
-    if (!boot_files && w != origin) || w < origin {
-        report.violations.push(
-            Clause::here(),
-            format!(
-                "life {life_index}: new life walks from {w}, the named files end at {origin} \
-                 (boot files: {boot_files})"
-            ),
-        );
-    }
-    let mut cursor = 0u64;
-    loop {
-        let mut refs: Vec<u64> = Vec::new();
-        cursor = table.ckpt_walk_slice(cursor, 256, |_, addr| refs.push(addr.to_raw()), |_| {});
-        for addr in refs {
-            let base = |f: &TierFileMeta| f.base.to_raw();
-            let Some(file) =
-                catalogue.iter().find(|f| addr >= base(f) && addr < base(f) + f.data_len)
-            else {
-                report.violations.push(
-                    Clause::here(),
-                    format!("life {life_index}: slot {addr} outside every catalogue file"),
-                );
-                continue;
-            };
-            *counts.entry(file.id).or_default() += 1;
-            let head = read_cold(disk, flush, addr, TieredTable::RECORD_HEADER_LEN);
-            let len = head.map_or(0, |h| TieredTable::record_len_from_header(&h) as u64);
-            *live_bytes.entry(file.id).or_default() += len;
-        }
-        if cursor == 0 {
-            break;
-        }
-    }
-    // A ticket's winner is imaged by the walk even below its watermark
-    // (ADR-0093 A12), so the slots above never name it. In a namespace
-    // that demoted, the rebuild tickets two distinct keys with one hash
-    // (ADR-0174 D3) and the winner can lie in a boot file: its bytes are
-    // live there.
-    let mut winners: Vec<u64> = table.shadow_tickets().map(|t| t.winner.to_raw()).collect();
-    winners.sort_unstable();
-    winners.dedup();
-    for addr in winners {
-        let in_file =
-            |f: &&TierFileMeta| addr >= f.base.to_raw() && addr < f.base.to_raw() + f.data_len;
-        let Some(file) = catalogue.iter().find(in_file) else { continue };
-        if addr < w {
-            let head = read_cold(disk, flush, addr, TieredTable::RECORD_HEADER_LEN);
-            let len = head.map_or(0, |h| TieredTable::record_len_from_header(&h) as u64);
-            *live_bytes.entry(file.id).or_default() += len;
-        }
-    }
-    table.end_ckpt_walk();
-    for f in table.live_set().files() {
-        check_file(f, &counts, &live_bytes, entries, report, life_index);
-    }
-}
-
-/// One live-set file against the walk's buckets (see [`check_live_set`]).
-fn check_file(
-    f: &inf_store::FileLiveSet,
-    counts: &BTreeMap<u32, u64>,
-    live_bytes: &BTreeMap<u32, u64>,
-    entries: &WrittenEntries,
-    report: &mut RecoveryReport,
-    life_index: u64,
-) {
-    let want = counts.get(&f.id).copied().unwrap_or(0);
-    let live = live_bytes.get(&f.id).copied().unwrap_or(0);
-    if f.dead_bytes > f.data_len {
-        report.violations.push(
-            Clause::here(),
-            format!(
-                "life {life_index}: file {} dead {} exceeds its {} bytes",
-                f.id, f.dead_bytes, f.data_len
-            ),
-        );
-    }
-    if f.recovered {
-        if f.live_count != want {
-            report.violations.push(
-                Clause::here(),
-                format!(
-                    "life {life_index}: file {} live count {} but the index holds {want}",
-                    f.id, f.live_count
-                ),
-            );
-        }
-        if f.byte_exact && f.dead_bytes != f.data_len {
-            report.violations.push(
-                Clause::here(),
-                format!(
-                    "life {life_index}: file {} restored byte-exact without being fully dead",
-                    f.id
-                ),
-            );
-        }
-        let entry = entries.get(&f.id).copied();
-        if let Some(breach) = live_entries::breach(f, live, entry) {
-            report.violations.push(Clause::here(), format!("life {life_index}: {breach}"));
-        }
-        let longer = live_entries::past_entry(f, entry).is_some_and(|past| past > 0);
-        report.longer_files_restored += u64::from(longer);
-    } else {
-        if !f.byte_exact || f.data_len - f.dead_bytes.min(f.data_len) != live {
-            report.violations.push(
-                Clause::here(),
-                format!(
-                    "life {life_index}: boot file {} (byte-exact {}) has {} live bytes by its \
-                 counters, {live} by its slots",
-                    f.id,
-                    f.byte_exact,
-                    f.data_len - f.dead_bytes.min(f.data_len)
-                ),
-            );
-        }
-        report.boot_files_censused += 1;
-    }
-    report.trace_hash = hash64(
-        &[u64::from(f.id).to_le_bytes(), f.live_count.to_le_bytes(), f.dead_bytes.to_le_bytes()]
-            .concat(),
-        report.trace_hash,
-    );
-}
-
 /// The record bytes boot replay re-appends from a modeled tail: one
 /// record per image or extent reference (header + key + value bytes),
 /// nothing for a marker or a delete.
@@ -2194,7 +2065,7 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
         spec,
         disk: disk.clone(),
         shard: shard.clone(),
-        model: BTreeMap::new(),
+        model: Model::default(),
         tail: Vec::new(),
         pending_unlink: Vec::new(),
         held_twin: None,
@@ -2205,6 +2076,7 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
         published_refs: Vec::new(),
         walk_entries: WrittenEntries::new(),
         published_entries: WrittenEntries::new(),
+        measures: measure::Legs::new(scenario.seed),
         two_crash: Vec::new(),
         report: RecoveryReport { spec_variant: spec.variant, ..RecoveryReport::default() },
     };
@@ -2240,6 +2112,7 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
             let key = seeded_key(&mut rng, scenario.keys, &pairs);
             let op = seeded_op(&mut rng, run.spec.blob_threshold);
             run.apply_op(&mut life, &key, op);
+            run.measure_leg(&mut life, &format!("life {life_index} phase A"));
             if !life.flush_lag && rng.next_u64().is_multiple_of(32) {
                 run.maintain(&mut life);
             }
@@ -2254,7 +2127,7 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
             // referencing record exists — a durable orphan nothing can
             // ever resolve; the boot sweep must reclaim it.
             if rng.next_u64().is_multiple_of(48) {
-                let orphan_id = ExtentId(life.table.allocate_extent_id());
+                let orphan_id = life.table.allocate_extent_id().id();
                 let len = run.spec.blob_threshold as usize + (rng.next_u64() % 64) as usize;
                 let mut w = ExtentWriter::create(
                     &run.disk,
@@ -2303,6 +2176,7 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
         run.walk_image_bytes = 0;
         run.walk_refs.clear();
         run.walk_entries.clear();
+        run.hold_a_chunk(&mut life, &format!("life {life_index} walk begin"));
         let w = life.table.begin_ckpt_walk(ckpt_id + 1).to_raw();
         let begin_lsn = Lsn::new(SegmentId(u32::try_from(life_index + 1).expect("small")), 64);
         let mut writer = SyncIckWriter::create_v2(
@@ -2390,10 +2264,11 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
                 if !life.flush_lag && rng.next_u64().is_multiple_of(4) {
                     run.maintain(&mut life);
                 }
-                // Mid-walk reconciliation (ADR-0093 D5): a resolution under
-                // a pinned walk records the walk's own id as the origin's
-                // stamp, so the ref this walk may have emitted for the twin
-                // is covered by the origin until the next checkpoint lands.
+                // Mid-walk reconciliation (ADR-0260 D9): a settle under a
+                // walk records the walk's own id as the origin's stamp, so
+                // the ref this walk may have emitted for the twin is covered
+                // by the origin until the next checkpoint lands, and the
+                // section below holds none of the death's bytes.
                 if rng.next_u64().is_multiple_of(3) {
                     run.reconcile(&mut life, 1, &format!("life {life_index} mid-walk"));
                 }
@@ -2401,6 +2276,7 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
                 // unlogged moves under a walk, which would leave the copy
                 // out. The call exercises the pause path; relocations must
                 // not move.
+                run.return_held_chunk(&mut life, &format!("life {life_index} mid-walk"));
                 if !life.flush_lag && rng.next_u64().is_multiple_of(3) {
                     let before = run.report.relocations;
                     run.compact(&mut life, false, 2, &format!("life {life_index} mid-walk"));
@@ -2416,13 +2292,13 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
         // Live-set emission (M4-S14, ADR-0058 D3): one 0x04 section per
         // namespace, after its record/ref emission — recovered files'
         // lower bounds carry forward, this life's files serialize exact.
-        for f in life.table.live_set().files() {
+        for f in life.table.live_set_entries(0) {
             writer
-                .append_live_set(NS.0, f.id, f.data_len, f.dead_bytes, f.byte_exact)
+                .append_live_set(NS.0, f.file_id, f.data_len, f.dead_bytes, f.byte_exact)
                 .expect("live set");
             run.report.live_entries_emitted += 1;
             let written = WrittenEntry { data_len: f.data_len, dead_bytes: f.dead_bytes };
-            run.walk_entries.insert(f.id, written);
+            run.walk_entries.insert(f.file_id, written);
         }
         // Blob-reference emission (M4-S17, ADR-0061 D6): the reference
         // map's cold entries — the identity a released record's death
@@ -2512,6 +2388,7 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
         } else {
             run.report.cut_before_publish += 1;
         }
+        run.audit_counts(&mut life, &format!("life {life_index} past the walk"));
         if scenario.class != SeedClass::Plain {
             // The two-crash life's unit lies just above the window, so its
             // boot demotes and the second boot fits the raised one.

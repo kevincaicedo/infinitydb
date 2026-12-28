@@ -8,8 +8,8 @@
 //! blocks gather at the heap's start and its end drains: the one place a
 //! heap that moves nothing can give back. Nothing here walks but the checks.
 
-use super::directory::{Directory, reserve};
 use super::pool::{Short, lowered};
+use super::table::{Refused, Table, reserve};
 use super::{NONE, ORDERED_KEY_MAX, OrderedMapError};
 use crate::instance::{InstanceId, InstanceStamp};
 use crate::limits::{
@@ -269,7 +269,7 @@ impl Heads {
 /// block's start; its suffix follows the block's first tag. When every chunk
 /// the 12 bits name is owned and none has room, a draw is `HeapFull`.
 pub(super) struct KeyHeap {
-    chunks: Directory<HeapChunk>,
+    chunks: Table<HeapChunk>,
     heads: Option<Box<[Heads; 1]>>,
     /// The lists that hold a block.
     mask: u128,
@@ -299,7 +299,7 @@ pub(super) struct KeyHeap {
 impl KeyHeap {
     pub(super) fn new(stamp: InstanceStamp) -> Self {
         KeyHeap {
-            chunks: Directory::new(),
+            chunks: Table::new(),
             heads: None,
             mask: 0,
             spare_words: 0,
@@ -364,7 +364,7 @@ impl KeyHeap {
 
     pub(super) fn reserved_bytes(&self) -> u64 {
         let heads = if self.heads.is_some() { size_of::<Heads>() as u64 } else { 0 };
-        self.geometry().capacity(self.chunks.chunks()) + self.chunks.page_bytes() + heads
+        self.geometry().capacity(self.chunks.chunks()) + self.chunks.bytes() + heads
     }
 
     pub(super) fn slack_bytes(&self) -> u64 {
@@ -453,28 +453,45 @@ impl KeyHeap {
         if self.heads.is_some() {
             return Ok(false);
         }
-        let mut heads = reserve(1).map_err(|_| OrderedMapError::NoMemory)?;
+        let mut heads = reserve(1).map_err(|Refused| OrderedMapError::NoMemory)?;
         heads.push(Heads::EMPTY);
         let heads = Box::try_from(heads.into_boxed_slice());
         self.heads = Some(heads.map_err(|_| OrderedMapError::NoMemory)?);
         Ok(true)
     }
 
-    /// Takes the next chunk and the pages its path lacks; it is a spare.
-    fn push_chunk(&mut self) -> Result<(), OrderedMapError> {
-        let (geometry, chunk) = (self.geometry(), self.chunks.chunks());
-        if chunk >= geometry.chunks_max {
-            return Err(OrderedMapError::HeapFull);
+    /// The chunks past the held ones that bring the largest blocks owned to
+    /// `need`: arithmetic alone, so a need past what an address names is
+    /// refused before the allocator is asked.
+    fn chunks_short(&self, need: u32) -> Result<u32, OrderedMapError> {
+        let (geometry, held) = (self.geometry(), self.chunks.chunks());
+        let (mut owned, mut chunks) = (self.regions, held);
+        while owned < need {
+            if chunks >= geometry.chunks_max {
+                return Err(OrderedMapError::HeapFull);
+            }
+            owned += geometry.regions(u64::from(geometry.chunk_bytes(chunks)));
+            chunks += 1;
         }
-        let bytes = geometry.chunk_bytes(chunk);
-        reserve(bytes as usize)
-            .and_then(|bytes| self.chunks.push(HeapChunk { bytes, stamp: None, live: 0 }))
-            .map_err(|_| OrderedMapError::NoMemory)?;
-        self.regions += geometry.regions(u64::from(bytes));
+        Ok(chunks - held)
+    }
+
+    /// Takes the next `count` chunks, each a spare, and at most once a larger
+    /// table for them. A refusal leaves the heap as it was.
+    fn grow(&mut self, count: u32) -> Result<(), OrderedMapError> {
+        let (geometry, held) = (self.geometry(), self.chunks.chunks());
+        let chunk = |chunk| {
+            let bytes = reserve(geometry.chunk_bytes(chunk) as usize)?;
+            Ok(HeapChunk { bytes, stamp: None, live: 0 })
+        };
+        self.chunks.grow(count, chunk).map_err(|Refused| OrderedMapError::NoMemory)?;
+        for chunk in held..held + count {
+            self.regions += geometry.regions(u64::from(geometry.chunk_bytes(chunk)));
+        }
         Ok(())
     }
 
-    /// Frees the last chunk, which is a spare, and the pages it empties.
+    /// Frees the last chunk, which is a spare.
     fn pop_spare(&mut self) {
         let Some(chunk) = self.chunks.chunks().checked_sub(1) else { return };
         debug_assert!(self.is_spare(chunk), "a chunk that goes back is a spare");
@@ -548,7 +565,8 @@ impl KeyHeap {
         if let Some(addr) = self.draw(suffix) {
             return Ok(addr);
         }
-        self.push_chunk()?;
+        // Every chunk serves a largest block, so one is all it can lack.
+        self.grow(self.chunks_short(1)?)?;
         self.draw(suffix).ok_or(OrderedMapError::HeapFull)
     }
 
@@ -683,24 +701,20 @@ impl KeyHeap {
     }
 
     /// Owns `need` largest blocks, and the heads before them; `Ok` is the
-    /// chunk count it started from. A refusal returns every chunk and page
-    /// this call took, and the heads when it took them.
+    /// chunk count it started from. A refusal leaves the heap as it was, its
+    /// table included, and returns the heads when this call took them.
     pub(super) fn acquire(&mut self, need: u32) -> Result<u32, OrderedMapError> {
         let snapshot = self.chunks.chunks();
+        let short = self.chunks_short(need)?;
         #[cfg(not(inf_canary_heap_heads_late))]
         let took_heads = need > 0 && self.take_heads()?;
         #[cfg(inf_canary_heap_heads_late)]
         let took_heads = false;
-        while self.regions < need {
-            if let Err(refused) = self.push_chunk() {
-                while self.chunks.chunks() > snapshot {
-                    self.pop_spare();
-                }
-                if took_heads {
-                    self.heads = None;
-                }
-                return Err(refused);
+        if let Err(refused) = self.grow(short) {
+            if took_heads {
+                self.heads = None;
             }
+            return Err(refused);
         }
         Ok(snapshot)
     }
@@ -820,17 +834,16 @@ impl KeyHeap {
     }
 
     /// Frees spares from the end, down to `keep` in all, while `budget`
-    /// covers a chunk and the pages it empties. Answers the allocations
-    /// freed.
+    /// covers a chunk and the table it leaves too large. Answers the
+    /// allocations freed.
     pub(super) fn trim_step(&mut self, budget: u32, keep: u32) -> u32 {
         let mut freed = 0;
         while self.spares() > keep && self.is_spare(self.chunks.chunks() - 1) {
-            let cost = 1 + self.chunks.pages_freed_by_pop();
-            if cost > budget - freed {
+            if 1 + u32::from(self.chunks.cuts_at_pop()) > budget - freed {
                 break;
             }
             self.pop_spare();
-            freed += cost;
+            freed += 1 + self.chunks.cut();
         }
         debug_assert!(freed <= budget);
         freed
@@ -1006,15 +1019,17 @@ mod tests {
     };
     /// Chunks of 8, 16 and 16 units.
     const SMALL: Geometry = Geometry { chunk_bytes_max: 128, chunks_max: 3, ..TINY };
-    /// Chunks of 8 units past a page's edge.
-    const PAGES: Geometry = Geometry { chunks_max: 4096, ..TINY };
+    /// Chunks of 8 units, as many as an address names.
+    const MANY: Geometry = Geometry { chunks_max: 4096, ..TINY };
 
     /// The oracle: the heap's state machine over maps and sets, with no tag
-    /// and no link. It shares the geometry's numbers with the heap, no code.
+    /// and no link. Its table is the table's own oracle. It shares the
+    /// geometry's numbers with the heap, no code.
     mod model {
-        use std::collections::{BTreeMap, BTreeSet};
+        use std::collections::BTreeMap;
 
         use super::Geometry;
+        use super::table_model::Table;
 
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
         pub enum Refusal {
@@ -1055,6 +1070,7 @@ mod tests {
             pub geo: Geometry,
             /// A spare holds no blocks.
             pub chunks: Vec<Option<Blocks>>,
+            pub table: Table,
             /// Free addresses a size, the last one first served.
             pub lists: BTreeMap<u32, Vec<u32>>,
             pub heads: bool,
@@ -1064,7 +1080,8 @@ mod tests {
         impl Heap {
             pub fn new(geo: Geometry) -> Heap {
                 let (chunks, lists) = (Vec::new(), BTreeMap::new());
-                Heap { geo, chunks, lists, heads: false, hits: Hits::default() }
+                let (table, hits) = (Table::default(), Hits::default());
+                Heap { geo, chunks, table, lists, heads: false, hits }
             }
 
             pub fn block(len: usize) -> u32 {
@@ -1106,46 +1123,32 @@ mod tests {
                 blocks.filter(|block| block.1).count() as u32
             }
 
-            /// Pages a level, from the set of page prefixes the chunks name.
-            fn pages(chunks: u32) -> Vec<u64> {
-                let mut levels = Vec::new();
-                let mut below: BTreeSet<u32> = (0..chunks).collect();
-                while below.len() > 1 {
-                    below = below.iter().map(|at| at / 256).collect();
-                    levels.push(below.len() as u64);
-                }
-                levels
-            }
-
-            fn page_count(chunks: u32) -> u64 {
-                Heap::pages(chunks).iter().sum()
-            }
-
             pub fn memory_bytes(&self) -> u64 {
                 let count = self.chunks.len() as u32;
                 let chunks: u64 = (0..count).map(|at| u64::from(self.chunk_units(at)) * 8).sum();
-                let page = |level: usize| if level == 0 { 10_240 } else { 2_048 };
-                let pages = Heap::pages(count);
-                let pages: u64 = pages.iter().enumerate().map(|(at, held)| held * page(at)).sum();
-                chunks + pages + if self.heads { 1_024 } else { 0 }
+                chunks + 40 * u64::from(self.table.room) + if self.heads { 1_024 } else { 0 }
             }
 
-            fn push_chunk(&mut self, faults: &mut Faults) -> Result<(), Refusal> {
-                let count = self.chunks.len() as u32;
-                if count >= self.geo.chunks_max {
-                    return Err(Refusal::HeapFull);
+            /// Every chunk that `need` largest blocks lack, or none past what
+            /// an address names.
+            fn short(&self, need: u32) -> Result<u32, Refusal> {
+                let (held, mut count) = (self.chunks.len() as u32, 0);
+                let regions = |chunk| self.chunk_units(chunk) / self.geo.block_units_max;
+                while self.owned() + (held..held + count).map(regions).sum::<u32>() < need {
+                    if held + count == self.geo.chunks_max {
+                        return Err(Refusal::HeapFull);
+                    }
+                    count += 1;
                 }
-                for _ in 0..=Heap::page_count(count + 1) - Heap::page_count(count) {
-                    faults.try_alloc()?;
-                }
-                self.chunks.push(None);
+                Ok(count)
+            }
+
+            fn grow(&mut self, count: u32, faults: &mut Faults) -> Result<(), Refusal> {
+                // Past the calls made, or one of them had been refused.
+                let fail_at = faults.fail_at.map(|at| at - faults.calls);
+                faults.calls += self.table.grow(count, fail_at).map_err(|_| Refusal::NoMemory)?;
+                self.chunks.resize(self.table.chunks as usize, None);
                 Ok(())
-            }
-
-            /// Allocations the last chunk's return frees.
-            pub fn pop_cost(&self) -> u32 {
-                let count = self.chunks.len() as u32;
-                (1 + Heap::page_count(count) - Heap::page_count(count - 1)) as u32
             }
 
             fn take_heads(&mut self, faults: &mut Faults) -> Result<bool, Refusal> {
@@ -1207,7 +1210,7 @@ mod tests {
                     if !growing {
                         return Err(Refusal::Short);
                     }
-                    self.push_chunk(faults)?;
+                    self.grow(self.short(1)?, faults)?;
                 }
             }
 
@@ -1274,14 +1277,12 @@ mod tests {
 
             pub fn acquire(&mut self, need: u32, faults: &mut Faults) -> Result<u32, Refusal> {
                 let before = self.clone();
+                let short = self.short(need)?;
                 let mut owned = || {
                     if need > 0 {
                         self.take_heads(faults)?;
                     }
-                    while self.owned() < need {
-                        self.push_chunk(faults)?;
-                    }
-                    Ok(())
+                    self.grow(short, faults)
                 };
                 if let Err(refusal) = owned() {
                     *self = before;
@@ -1290,11 +1291,12 @@ mod tests {
                 Ok(before.chunks.len() as u32)
             }
 
+            /// Chunks go and the table's room stays.
             pub fn settle(&mut self, snapshot: u32, keep: u32) {
                 let taken = &self.chunks[(snapshot as usize).min(self.chunks.len())..];
                 let spares = taken.iter().rev().take_while(|blocks| blocks.is_none()).count();
-                let gone = spares.saturating_sub(keep as usize);
-                self.chunks.truncate(self.chunks.len() - gone);
+                self.table.chunks -= (spares as u32).saturating_sub(keep);
+                self.chunks.truncate(self.table.chunks as usize);
             }
 
             pub fn truncate(&mut self) {
@@ -1306,10 +1308,13 @@ mod tests {
                 self.chunks.last().is_some_and(Option::is_none) && self.spares() > keep
             }
 
-            pub fn trim_step(&mut self, budget: u32, keep: u32) -> u32 {
+            /// `refused`: no smaller table is had.
+            pub fn trim_step(&mut self, budget: u32, keep: u32, refused: bool) -> u32 {
                 let mut freed = 0;
-                while self.marked(keep) && freed + self.pop_cost() <= budget {
-                    freed += self.pop_cost();
+                while self.marked(keep)
+                    && let Some(cost) = self.table.trim(budget - freed, refused)
+                {
+                    freed += cost;
                     self.chunks.pop();
                 }
                 freed
@@ -1317,6 +1322,7 @@ mod tests {
         }
     }
 
+    use crate::ordered::table::tests::model as table_model;
     use model::Refusal;
 
     fn refusal(error: OrderedMapError) -> Refusal {
@@ -1352,6 +1358,7 @@ mod tests {
         Trim {
             budget: u32,
             keep: u32,
+            refused: bool,
         },
     }
 
@@ -1368,9 +1375,11 @@ mod tests {
         settled: u64,
         trimmed: u64,
         pinned: u64,
-        cascades: u64,
+        cut: u64,
+        cut_refused: u64,
         truncated: u64,
-        two_levels: u64,
+        moved: u64,
+        room_kept: u64,
     }
 
     /// The heap beside the model, every answer compared, its own walk after
@@ -1467,6 +1476,7 @@ mod tests {
         }
 
         fn apply(&mut self, op: Op) {
+            let table = self.model.table;
             match op {
                 Op::Alloc { len, fail_at } => {
                     self.drawn += 1;
@@ -1532,10 +1542,11 @@ mod tests {
                 }
                 Op::End { keep } => {
                     if let Some((snapshot, _)) = self.bracket.take() {
-                        let before = self.model.chunks.len();
                         let ((), _) = self.on_heap(None, |heap| heap.settle(snapshot, keep));
                         self.model.settle(snapshot, keep);
-                        self.reached.settled += u64::from(self.model.chunks.len() < before);
+                        let left = self.model.table;
+                        self.reached.settled += u64::from(left.chunks < table.chunks);
+                        self.reached.room_kept += u64::from(left.room > 2 * left.chunks.max(4));
                     }
                 }
                 Op::Truncate => {
@@ -1547,23 +1558,37 @@ mod tests {
                     self.last_freed = None;
                     self.reached.truncated += 1;
                 }
-                Op::Trim { budget, keep } => self.trim(budget, keep),
+                Op::Trim { budget, keep, refused } => self.trim(budget, keep, refused),
             }
+            self.reached.moved += u64::from(table.chunks > 0 && self.model.table.room > table.room);
             self.check(op);
         }
 
-        fn trim(&mut self, budget: u32, keep: u32) {
+        fn trim(&mut self, budget: u32, keep: u32, refused: bool) {
             let (marked, spares) = (self.heap.trim_marked(keep), self.model.spares());
             assert_eq!(marked, self.model.marked(keep), "marked with a live last chunk");
-            let chunks = self.model.chunks.len() as u32;
-            let cost = if chunks > 0 { self.model.pop_cost() } else { 0 };
-            let (freed, _) = self.on_heap(None, |heap| heap.trim_step(budget, keep));
+            let table = self.model.table;
+            let covered = marked && table.clone().trim(budget, refused).is_some();
+            let step = |heap: &mut KeyHeap| heap.trim_step(budget, keep);
+            // Every smaller table refused, or none.
+            let (freed, _) = if refused {
+                fault::arm(crate::fault::IDX_BACKING_REFUSE, FaultSpec::Always);
+                let answer = self.on_heap(None, step);
+                fault::disarm(crate::fault::IDX_BACKING_REFUSE);
+                answer
+            } else {
+                self.on_heap(None, step)
+            };
             assert!(freed <= budget, "freed {freed} on a budget of {budget}");
-            assert_eq!(freed, self.model.trim_step(budget, keep), "a trim of {budget}, {keep}");
-            assert_eq!(freed > 0, marked && cost <= budget, "a mark, and what a step frees");
-            let popped = chunks - self.model.chunks.len() as u32;
+            let want = self.model.trim_step(budget, keep, refused);
+            assert_eq!(freed, want, "a trim of {budget}, {keep}");
+            assert_eq!(freed > 0, covered, "a mark, and what a step frees");
+            let left = self.model.table;
+            let popped = table.chunks - left.chunks;
             self.reached.trimmed += u64::from(popped > 0);
-            self.reached.cascades += u64::from(freed > popped);
+            self.reached.cut += u64::from(freed > popped);
+            let over = left.chunks > 0 && left.room > 4 * left.chunks;
+            self.reached.cut_refused += u64::from(refused && popped > 0 && over);
             self.reached.pinned += u64::from(!marked && spares > keep);
         }
 
@@ -1578,7 +1603,6 @@ mod tests {
             let walked = heap.walk().unwrap_or_else(|found| panic!("{found:?} after {op:?}"));
             assert_eq!(walked.live as usize, self.live.len(), "live blocks after {op:?}");
             assert_eq!(model.live() as usize, self.live.len());
-            self.reached.two_levels += u64::from(model.chunks.len() > 256);
         }
 
         fn check_bytes(&self) {
@@ -1664,6 +1688,7 @@ mod tests {
             _ => Op::Trim {
                 budget: [0, 1, 2, 5, 16][rng.below(5) as usize],
                 keep: rng.below(2) as u32,
+                refused: rng.below(4) == 0,
             },
         }
     }
@@ -1699,8 +1724,11 @@ mod tests {
             total.settled += reached.settled;
             total.trimmed += reached.trimmed;
             total.pinned += reached.pinned;
-            total.cascades += reached.cascades;
+            total.cut += reached.cut;
+            total.cut_refused += reached.cut_refused;
             total.truncated += reached.truncated;
+            total.moved += reached.moved;
+            total.room_kept += reached.room_kept;
             hits.split += pair.model.hits.split;
             hits.whole += pair.model.hits.whole;
             hits.merged_next += pair.model.hits.merged_next;
@@ -1740,7 +1768,18 @@ mod tests {
         let (reached, hits) = walks(SMALL, 256, 384, 0);
         assert!(reached.full > 0, "VACUOUS: the address space was not met");
         assert!(hits.reused_spare > 0, "VACUOUS: no spare under a live chunk was drawn");
-        assert!(reached.cascades > 0, "VACUOUS: no trim emptied a page");
+        assert!(reached.cut > 0, "VACUOUS: no trim cut the table");
+    }
+
+    /// Chunks past a doubling of the table: every other walk starts at sixty.
+    #[test]
+    fn many_chunks_answer_as_the_model() {
+        let (reached, _) = walks(MANY, 64, 512, 120);
+        assert_eq!(reached.full, 0);
+        assert!(reached.moved > 0, "VACUOUS: no growth moved the headers");
+        assert!(reached.cut > 0, "VACUOUS: no trim cut the table");
+        assert!(reached.cut_refused > 0, "VACUOUS: no cut was refused");
+        assert!(reached.room_kept > 0, "VACUOUS: no bracket's end kept a larger table");
     }
 
     #[test]
@@ -1774,7 +1813,7 @@ mod tests {
                             None => break,
                         }
                     }
-                    5 => pair.apply(Op::Trim { budget: 4, keep: 0 }),
+                    5 => pair.apply(Op::Trim { budget: 4, keep: 0, refused: false }),
                     _ => pair.apply(Op::Owned { len: 20 }),
                 }
             }
@@ -1973,12 +2012,12 @@ mod tests {
         assert!(std::panic::catch_unwind(inside).is_err(), "key bytes were freed as a block");
     }
 
-    /// Every `try` of an acquire and of a growing draw refused in turn,
-    /// across both edges of the directory's pages.
+    /// Every `try` of an acquire and of a growing draw refused in turn, at
+    /// the first table and at a doubling; then a trim to its cut.
     #[test]
     fn a_refused_try_returns_what_the_call_took() {
-        let mut pair = Pair::new(PAGES);
-        // The heads, two chunks, and the leaf page the second one needs.
+        let mut pair = Pair::new(MANY);
+        // The heads, the table and two chunks.
         for nth in 1..=4 {
             pair.apply(Op::Acquire { need: 3, fail_at: Some(nth) });
             assert!(pair.bracket.is_none(), "try {nth} was not refused");
@@ -1987,34 +2026,46 @@ mod tests {
         pair.apply(Op::Alloc { len: 12, fail_at: Some(1) });
         assert_eq!(pair.held_bytes, 0, "the heads' refusal kept something");
         pair.apply(Op::Alloc { len: 12, fail_at: Some(2) });
-        assert_eq!(pair.held_bytes, 1_024, "the first chunk's refusal kept the heads alone");
+        assert_eq!(pair.held_bytes, 1_024, "the table's refusal kept the heads alone");
         pair.apply(Op::Alloc { len: 12, fail_at: Some(2) });
-        // Chunks 255 to 257: a leaf page and its root on the way.
+        assert_eq!(pair.held_bytes, 1_024, "the first chunk's refusal kept the heads alone");
+        // Chunks 256 and 257: a table of twice the room on the way.
         pair.apply(Op::Acquire { need: 2 * 254 + 1, fail_at: None });
         pair.apply(Op::End { keep: 300 });
         assert_eq!(pair.model.chunks.len(), 255);
-        for nth in 1..=5 {
+        for nth in 1..=3 {
             let before = pair.held_bytes;
             pair.apply(Op::Acquire { need: 2 * 257, fail_at: Some(nth) });
             assert!(pair.bracket.is_none(), "try {nth} was not refused");
             assert_eq!(pair.held_bytes, before, "a refusal of try {nth} kept something");
         }
-        assert_eq!(pair.reached.refused, 11, "VACUOUS: the plant did not engage");
-        pair.apply(Op::Acquire { need: 2 * 257, fail_at: Some(6) });
-        assert!(pair.bracket.is_some(), "that acquire makes five allocations");
-        assert!(pair.model.chunks.len() > 256, "VACUOUS: no second level of pages");
+        assert_eq!(pair.reached.refused, 10, "VACUOUS: the plant did not engage");
+        pair.apply(Op::Acquire { need: 2 * 257, fail_at: Some(4) });
+        assert!(pair.bracket.is_some(), "that acquire makes three allocations");
+        assert_eq!(pair.reached.moved, 1, "VACUOUS: the headers did not move");
         pair.apply(Op::End { keep: 0 });
-        pair.apply(Op::Acquire { need: 2 * 257, fail_at: None });
-        pair.apply(Op::End { keep: 300 });
-        // A budget short of the pages a chunk empties frees nothing.
-        while pair.model.chunks.len() > 257 {
-            pair.apply(Op::Trim { budget: 1, keep: 0 });
+        assert_eq!(pair.model.chunks.len(), 255);
+        // The room of the undone growth is there: one allocation fewer, and
+        // each of the two chunks refused in the table's own room.
+        for nth in 1..=2 {
+            let before = pair.held_bytes;
+            pair.apply(Op::Acquire { need: 2 * 257, fail_at: Some(nth) });
+            assert!(pair.bracket.is_none(), "chunk {nth} was not refused");
+            assert_eq!(pair.held_bytes, before, "a refusal of chunk {nth} kept something");
         }
-        pair.apply(Op::Trim { budget: 2, keep: 0 });
-        assert_eq!(pair.model.chunks.len(), 257, "a chunk, its page and the root are three");
-        pair.apply(Op::Trim { budget: 3, keep: 0 });
-        assert_eq!(pair.model.chunks.len(), 256);
-        assert!(pair.reached.cascades > 0, "VACUOUS: no trim emptied a page");
+        pair.apply(Op::Acquire { need: 2 * 257, fail_at: Some(3) });
+        pair.apply(Op::End { keep: 300 });
+        assert_eq!((pair.model.chunks.len(), pair.reached.moved), (257, 1));
+        // A budget short of the table that a chunk leaves too large frees
+        // nothing.
+        let trim = |budget| Op::Trim { budget, keep: 0, refused: false };
+        while pair.model.chunks.len() > 128 {
+            pair.apply(trim(1));
+        }
+        pair.apply(trim(1));
+        assert_eq!(pair.model.chunks.len(), 128, "a chunk and its table's cut are two");
+        pair.apply(trim(2));
+        assert_eq!((pair.model.chunks.len(), pair.reached.cut), (127, 1));
     }
 
     #[test]
@@ -2057,7 +2108,7 @@ mod tests {
         assert_eq!(pair.model.spares(), 8, "VACUOUS: nothing is spare");
         let marked = pair.heap.trim_marked(POOL_SPARE_CHUNKS_KEEP);
         assert!(!marked, "a heap no step can trim is marked");
-        pair.apply(Op::Trim { budget: 16, keep: POOL_SPARE_CHUNKS_KEEP });
+        pair.apply(Op::Trim { budget: 16, keep: POOL_SPARE_CHUNKS_KEEP, refused: false });
         assert_eq!(pair.model.chunks.len(), 9, "a spare under a live last chunk went back");
         assert_eq!(pair.reached.pinned, 1, "VACUOUS: nothing was pinned");
         for at in 0..8 {
@@ -2119,7 +2170,7 @@ mod tests {
     /// Spares in each word of the map, emptied from the highest down.
     #[test]
     fn spares_of_every_word_are_drawn_lowest_first() {
-        let mut pair = Pair::new(PAGES);
+        let mut pair = Pair::new(MANY);
         let held: Vec<u32> = (0..400).map(|_| pair.draw(28)).collect();
         assert_eq!(pair.model.chunks.len(), 200, "two such blocks a chunk");
         for chunk in [199, 130, 70, 64, 5] {
@@ -2127,7 +2178,7 @@ mod tests {
                 pair.free(*addr);
             }
         }
-        pair.apply(Op::Trim { budget: 1, keep: 0 });
+        pair.apply(Op::Trim { budget: 1, keep: 0, refused: false });
         assert_eq!(pair.model.chunks.len(), 199, "VACUOUS: no spare below the frontier went back");
         for chunk in [5, 64, 70, 130] {
             for _ in 0..2 {
@@ -2241,16 +2292,5 @@ mod tests {
         assert_eq!(geometry.capacity(HEAP_CHUNKS_MAX), bytes);
         // inf-bench's index memory reader holds this figure: a capacity row's.
         assert_eq!(bytes, 4_236_214_272, "the heap's addresses");
-    }
-
-    /// A chunk's header is inline in its page: 40 B of it.
-    #[test]
-    fn a_heap_page_is_ten_kilobytes() {
-        let mut chunks = Directory::new();
-        for _ in 0..2 {
-            let chunk = HeapChunk { bytes: Vec::new(), stamp: None, live: 0 };
-            chunks.push(chunk).expect("no refusal is armed");
-        }
-        assert_eq!(chunks.page_bytes(), 10_240, "256 headers of 40 B");
     }
 }

@@ -636,12 +636,12 @@ impl AddressSpace {
     /// the committed top. Pure.
     ///
     /// # Panics
-    /// Panics on an empty allocation or one above half the ring —
-    /// programmer errors, bounded by the record and blob limits.
+    /// Panics on an empty allocation, a programmer error. A length past half
+    /// the ring is not one a caller can hold: [`PlaceableLen`] is made by the
+    /// bound alone (ADR-0257 D1).
     fn prospect(&self, len: u64) -> Prospect {
         assert!(len > 0, "empty allocation");
         let ring = self.ring_mask + 1;
-        assert!(len <= ring / 2, "allocation exceeds half the ring");
         let rel_tail = self.tail - self.life_origin;
         let ring_offset = rel_tail & self.ring_mask;
         let hole = if ring_offset + len > ring { ring - ring_offset } else { 0 };

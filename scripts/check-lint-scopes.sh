@@ -174,9 +174,10 @@ LINTS = {
     # is made behind.
     # ADR-0243 D2: `unlink:` names the receipt an unlink stands behind, or why
     # it needs none.
+    # ADR-0261 D1: `driver:` names whose call reads a directory's number.
     "disallowed_methods": ("statement", ("clock:", "fs-seam:", "boot:", "control-thread:", "listing:",
                                          "meter:", "raw:", "manifest:", "hold:", "catalog:",
-                                         "receipt:", "unlink:")),
+                                         "receipt:", "unlink:", "driver:")),
     "disallowed_types": ("item", ("fs-seam:", "boot:", "control-thread:", "container:")),
     # ADR-0144 A2: a reservation is consumed before any await; no class, so
     # no allow. clippy.toml's `await-holding-invalid-types` lists the types.
@@ -835,6 +836,8 @@ if diagnostics:
         catalog = path == "inf_log::meta::write_meta"
         # ADR-0225 D5: the one constructor of an add of a root's `ckpt`.
         receipt = path == "inf_log::root::RootAdd::new"
+        # ADR-0261 D1: the number of a directory's descriptor.
+        driver = path == "inf_foundation::DirFd::raw"
         # ADR-0243 D2: what takes a name away through the filesystem seam.
         unlink = path in {
             "inf_log::fs::SegmentFs::remove_file", "inf_log::fs::SegmentFs::unlink_tier",
@@ -879,6 +882,8 @@ if diagnostics:
             classes = {"catalog"}
         elif receipt:
             classes = {"receipt"}
+        elif driver:
+            classes = {"driver"}
         elif unlink:
             classes = {"unlink"}
         elif listing:

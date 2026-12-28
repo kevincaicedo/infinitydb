@@ -30,7 +30,9 @@ mod boot_seam;
 use std::path::Path;
 
 use inf_foundation::fault::{self, FaultSpec};
-use inf_log::blob::{ExtentId, ExtentWriter, list_extent_ids, open_extent, unlink_extent_file};
+use inf_log::blob::{
+    ExtentId, ExtentWriter, LifeExtentId, list_extent_ids, open_extent, unlink_extent_file,
+};
 use inf_log::fs::SegmentFs;
 use inf_log::fs::mem::MemFs;
 use inf_log::{
@@ -123,7 +125,7 @@ fn blob_write_faults_abandon_the_extent_typed() {
     // Short write mid-append: the id was allocated, the write refuses.
     // The value spans more than one full batch window so a device write
     // happens mid-append (the funnel the point covers).
-    let short_id = t.allocate_extent_id();
+    let short_id = t.allocate_extent_id().id().0;
     let big = value(inf_log::BLOB_CHUNK_BYTES + 4096, 1);
     fault::arm("blob_short_write", FaultSpec::Nth(1));
     let mut w = ExtentWriter::create(
@@ -142,7 +144,7 @@ fn blob_write_faults_abandon_the_extent_typed() {
     drop(w);
 
     // Fsync failure at finish: typed abort, no SealedExtent.
-    let abort_id = t.allocate_extent_id();
+    let abort_id = t.allocate_extent_id().id().0;
     let small = value(4 << 10, 2);
     fault::arm("blob_fsync_err", FaultSpec::Nth(1));
     let mut w = ExtentWriter::create(
@@ -166,7 +168,7 @@ fn blob_write_faults_abandon_the_extent_typed() {
     // ADR-0096 a header-valid debris file quarantines on its first boot
     // (rename — the bytes survive one life) and unlinks on the next
     // boot's second verdict.
-    let next = t.allocate_extent_id();
+    let next = t.allocate_extent_id().id().0;
     assert!(next > abort_id, "abandoned ids are never reissued");
     let listed: Vec<u64> =
         list_extent_ids(&fs, Path::new(SHARD)).expect("listing").iter().map(|i| i.0).collect();
@@ -246,7 +248,7 @@ fn blob_write_nospace_fails_typed_and_next_attempt_recovers() {
     let mut t = table(0);
 
     // The disk stays full: every device write refuses `StorageFull`.
-    let refused_id = t.allocate_extent_id();
+    let refused_id = t.allocate_extent_id().id().0;
     let bytes = value(4 << 10, 7);
     fault::arm("blob_write_nospace", FaultSpec::FromNth(1));
     let mut w = ExtentWriter::create(
@@ -267,7 +269,7 @@ fn blob_write_nospace_fails_typed_and_next_attempt_recovers() {
 
     // Space freed: the retry is a fresh id (allocate-once) and lands;
     // the refused id's debris is exactly what the sweep reclaims.
-    let retry_id = t.allocate_extent_id();
+    let retry_id = t.allocate_extent_id().id().0;
     assert!(retry_id > refused_id, "abandoned ids are never reissued");
     let sealed = write_extent(&fs, retry_id, &bytes);
     assert_eq!(sealed.data_len(), bytes.len() as u64);
@@ -307,14 +309,14 @@ fn orphan_cut_reclaims_never_serves_and_the_referenced_twin_serves() {
 
     // The referenced twin: extent → fdatasync → token → record + frame.
     let live_value = value(9 << 10, 7);
-    let live_id = t.allocate_extent_id();
+    let live_id = t.allocate_extent_id().id().0;
     let sealed = write_extent(&fs, live_id, &live_value);
     let key = b"blob:live".to_vec();
     let hash = KeyHasher::default().hash(&key);
     let effect = MutationEffect::StringSetExtent {
         ns: NS,
         key: &key,
-        extent_id: sealed.extent_id().0,
+        extent_id: LifeExtentId::of(sealed.extent_id()).expect("a life's"),
         offset: 0,
         len: sealed.data_len(),
     };
@@ -398,7 +400,7 @@ fn orphan_cut_reclaims_never_serves_and_the_referenced_twin_serves() {
     // dies before its referencing frame ever stages. Nothing durable
     // names it.
     let orphan_value = value(6 << 10, 9);
-    let orphan_id = t.allocate_extent_id();
+    let orphan_id = t.allocate_extent_id().id().0;
     let _token_lost_to_the_crash = write_extent(&fs, orphan_id, &orphan_value);
     drop((t, ring)); // crash
 
@@ -534,7 +536,7 @@ fn blob_unlink_failure_defers_nonfatally_and_the_retry_reclaims() {
     let mut t = table(0);
     let mut ring = StagingRing::new(LogGeometry::default());
     let bytes = value(2 << 10, 3);
-    let id = t.allocate_extent_id();
+    let id = t.allocate_extent_id().id().0;
     let sealed = write_extent(&fs, id, &bytes);
     let key = b"blob:doomed".to_vec();
     let hash = KeyHasher::default().hash(&key);
@@ -543,7 +545,7 @@ fn blob_unlink_failure_defers_nonfatally_and_the_retry_reclaims() {
         &MutationEffect::StringSetExtent {
             ns: NS,
             key: &key,
-            extent_id: sealed.extent_id().0,
+            extent_id: LifeExtentId::of(sealed.extent_id()).expect("a life's"),
             offset: 0,
             len: sealed.data_len(),
         },

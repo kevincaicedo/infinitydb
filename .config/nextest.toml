@@ -122,6 +122,10 @@ filter = 'binary_id(crash-matrix::matrix) & test(=node_rows_execute_and_prove_th
 priority = 45
 
 [[profile.default.overrides]]
+filter = 'binary_id(crash-matrix::boot_extents) & test(=a_power_cut_at_each_file_effect_of_a_converting_boot_loses_nothing)'
+priority = 44
+
+[[profile.default.overrides]]
 filter = 'binary_id(inf-server::recover_replay_steps) & test(=every_budget_recovers_the_start_of_the_unparked_boot)'
 priority = 44
 
@@ -155,6 +159,10 @@ priority = 35
 
 [[profile.default.overrides]]
 filter = 'binary_id(inf-sim) & test(=durable::timers::tests::a_sparse_fill_writer_keeps_a_cells_timers_within_its_roles)'
+priority = 33
+
+[[profile.default.overrides]]
+filter = 'binary_id(crash-matrix::boot_extents) & test(=a_checkpoint_a_cut_takes_back_strands_no_extent)'
 priority = 33
 
 [[profile.default.overrides]]

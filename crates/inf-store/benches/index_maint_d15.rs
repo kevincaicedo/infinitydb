@@ -1,5 +1,5 @@
-//! ADR-0223 D15's measurement, its instrument named before it measures: what
-//! a pruned write pays for its maintenance, under T the skip.
+//! ADR-0227 D15's measurement (falsifier 5), its instrument named before it
+//! measures: what a pruned write pays for its maintenance, under T the skip.
 //!
 //! - Estimator and scope: the median ns an op over `ROUNDS` rounds of
 //!   `OPS` ops (one warm-up round dropped), at the gate's shape: four
@@ -13,12 +13,18 @@
 //! - Liveness, with its planted red: `idx_prune_counted` reads 0 over the
 //!   1 KiB row and 4 × the ops over the same row at 2 × T / 4 a document,
 //!   else `VACUOUS`; under `inf_canary_prune_uncounted` the second reads 0.
-//! - The decision is the base's: the tree before ADR-0223's meter builds this
-//!   file and runs it in the same session, run for run; Δ above the base's Δ
+//! - The decision is the base's: the tree before ADR-0227 D15's meter builds
+//!   this file and runs it in the same session, run for run; Δ above the base's Δ
 //!   by more than the A/A spread rejects. The base leg drops `liveness` (no
 //!   count exists there) and keeps every other line.
 //!
-//! Run: `taskset -c 4 cargo bench -p inf-store --features doc --bench index_maint_d15`.
+//! - A seeded claim's run (`index_admit`'s `seeded f5`): the head names the
+//!   leg the binary was built as and turbo's read, `row=run_end` the read at
+//!   the end; on the planted leg (`inf_canary_admit_tax`) `row=d15` prints
+//!   the tax's tally over both bracketed sweeps beside the writes they made.
+//!
+//! Run: `taskset -c 4 cargo bench -p inf-store --features doc --bench index_maint_d15`;
+//! `INF_D15_OPS` shortens a smoke, whose lines read `smoke`.
 
 #![allow(
     clippy::disallowed_methods,
@@ -32,9 +38,13 @@ use inf_doc::path::compile;
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
 use inf_store::{
-    IndexId, IndexKeyType, IndexSpec, IndexState, Keyspace, NsId, PathMutation, StoreConfig,
-    WriteClass,
+    IdxCounters, IndexId, IndexKeyType, IndexSpec, IndexState, Keyspace, NsId, PathMutation,
+    StoreConfig, WriteClass,
 };
+
+#[allow(dead_code, reason = "the seeded run's head and tally: one home for every claim reader")]
+#[path = "index_sweep/claim.rs"]
+mod claim;
 
 const ROUNDS: usize = 15;
 const OPS: usize = 200_000;
@@ -98,13 +108,14 @@ fn keyspace(indexes: usize, seed: &[u8]) -> Keyspace {
 /// `ops` path writes of `$.other`, alternating the two images, each in its
 /// bracket where the keyspace has an index: the per-round ns an op.
 fn sweep(ks: &mut Keyspace, images: &[Vec<u8>; 2], bracketed: bool, rounds: usize) -> Vec<f64> {
+    let ops = ops();
     let docs = images.each_ref().map(|image| CanonicalDoc::validate(image).expect("canonical"));
     let mutation =
         PathMutation { program: compile(b"$.other").expect("a path"), class: WriteClass::Keeps };
     let mut out = Vec::with_capacity(rounds);
     for round in 0..=rounds {
         let started = (round != 0).then(Instant::now);
-        for i in 0..OPS {
+        for i in 0..ops {
             let bracket = bracketed.then(|| {
                 ks.idx_bracket_enter(NS).expect("the guard is free");
                 ks.idx_bracket_begin(NS, &[KEY], black_box(Some(&mutation))).expect("headroom")
@@ -117,10 +128,31 @@ fn sweep(ks: &mut Keyspace, images: &[Vec<u8>; 2], bracketed: bool, rounds: usiz
             }
         }
         if let Some(started) = started {
-            out.push(started.elapsed().as_nanos() as f64 / OPS as f64);
+            out.push(started.elapsed().as_nanos() as f64 / ops as f64);
         }
     }
     out
+}
+
+/// Ops a round: `OPS`, or a smoke's `INF_D15_OPS`.
+fn ops() -> usize {
+    std::env::var("INF_D15_OPS").ok().map_or(OPS, |ops| ops.parse().expect("INF_D15_OPS: ops"))
+}
+
+/// ` smoke` on a run at other ops than `OPS`.
+fn tag() -> &'static str {
+    if ops() == OPS { "" } else { " smoke" }
+}
+
+/// Settles the planted admit tax ran, on its build alone.
+fn taxed(at: &IdxCounters) -> Option<u64> {
+    #[cfg(inf_canary_admit_tax)]
+    return Some(at.admit_taxed);
+    #[cfg(not(inf_canary_admit_tax))]
+    {
+        let _ = at;
+        None
+    }
 }
 
 fn median(mut xs: Vec<f64>) -> f64 {
@@ -130,10 +162,10 @@ fn median(mut xs: Vec<f64>) -> f64 {
 
 fn row(label: &str, samples: Vec<f64>) -> f64 {
     for (round, ns) in samples.iter().enumerate() {
-        println!("sample={label} round={round} ops={OPS} ns_per_op={ns:.6}");
+        println!("sample={label} round={round} ops={} ns_per_op={ns:.6}", ops());
     }
     let ns = median(samples);
-    println!("row={label} ops={OPS} ns_per_op={ns:.3}");
+    println!("row={label} ops={} ns_per_op={ns:.3}{}", ops(), tag());
     ns
 }
 
@@ -155,12 +187,22 @@ fn liveness(counted_1k: u64) -> &'static str {
         ks.idx_bracket_exit(NS);
     }
     let counted_t = ks.idx_counters_total().prune_counted - before;
-    println!("row=d15_liveness counted_1k={counted_1k} counted_t={counted_t} ops={LIVE_OPS}");
-    if counted_1k == 0 && counted_t == 4 * LIVE_OPS { "LIVE" } else { "VACUOUS" }
+    let live = if counted_1k == 0 && counted_t == 4 * LIVE_OPS { "LIVE" } else { "VACUOUS" };
+    println!(
+        "row=d15_liveness counted_1k={counted_1k} counted_t={counted_t} ops={LIVE_OPS} \
+         verdict={live}"
+    );
+    live
 }
 
 fn main() {
-    println!("# index_maint_d15 rounds={ROUNDS} ops={OPS} warmup_rounds=1");
+    println!(
+        "# index_maint_d15 leg={} rounds={ROUNDS} ops={} warmup_rounds=1 no_turbo={}{}",
+        claim::LEG,
+        ops(),
+        claim::no_turbo(),
+        tag()
+    );
     let small = images(PAD_1K);
     println!("# document tape bytes {}", small[0].len());
     let mut plain = Keyspace::new(
@@ -174,14 +216,20 @@ fn main() {
     let w = row("json_set_zero_index_1k", sweep(&mut plain, &small, false, ROUNDS));
     let mut ks = keyspace(4, &small[0]);
     let counted = ks.idx_counters_total().prune_counted;
+    let taxed_before = taxed(&ks.idx_counters_total());
     let first = row("bracket_4idx_pruned_1k", sweep(&mut ks, &small, true, ROUNDS)) - w;
     let second = row("bracket_4idx_pruned_1k_aa", sweep(&mut ks, &small, true, ROUNDS)) - w;
     let counted_1k = ks.idx_counters_total().prune_counted - counted;
+    let tally = claim::tally(taxed_before, taxed(&ks.idx_counters_total()));
+    let writes = 2 * (ROUNDS + 1) * ops();
     let spread = (first - second).abs();
     let live = liveness(counted_1k);
     let verdict = if spread > AA_MAX * first.abs() { "VOID" } else { live };
     println!(
         "row=d15 w_ns={w:.3} delta_ns={first:.3} delta_aa_ns={second:.3} spread_ns={spread:.3} \
-         spread_max={AA_MAX} verdict={verdict}"
+         spread_max={AA_MAX} ops={} plant_tally={tally} plant_want={writes}{} verdict={verdict}",
+        ops(),
+        tag()
     );
+    println!("row=run_end no_turbo={} cpus={}", claim::no_turbo(), claim::cpus());
 }

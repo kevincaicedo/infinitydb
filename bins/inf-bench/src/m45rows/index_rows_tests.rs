@@ -14,7 +14,7 @@ fn clean(value: f64) -> Reading {
 }
 
 fn read(reading: &Reading) -> Verdict {
-    verdict(reading, BAR, WRITE_BUDGET_PERCENT)
+    verdict(reading, BAR, PLAIN_LEGS_PERCENT)
 }
 
 /// Every condition holds at once, and each is lifted in the table's order:
@@ -95,7 +95,9 @@ fn the_budget_is_the_margin_that_decides() {
         verdict(&Reading { control: Control::Pair([1.5, 1.0]), ..clean(value) }, bar, 50.0)
     };
     assert_eq!([even(0.5), even(3.5)], [Verdict::Red, Verdict::Pass]);
-    assert_eq!([even(1.0), even(3.0)], [Verdict::Unresolved, Verdict::Unresolved]);
+    // The reading at the limit less its budget passes, and the one at the
+    // limit and its budget is no red (ADR-0270 D2.3).
+    assert_eq!([even(1.0), even(3.0)], [Verdict::Unresolved, Verdict::Pass]);
     let at_most = Bar { side: Side::AtMost, threshold: 5.0 };
     let judge = |value| verdict(&clean(value), at_most, 5.0);
     assert_eq!(
@@ -151,8 +153,9 @@ fn leg(arm: Arm, ops: f64, acked: Acked, moved: IndexMoved) -> LegRead {
     }
 }
 
+/// A million writes of the gate's mix.
 const ACKED: Acked =
-    Acked { documents: 500_000, indexed: [60_000, 61_000, 62_000, 63_000], unindexed: 250_000 };
+    Acked { documents: 500_000, indexed: [62_400, 61_000, 62_000, 63_000], unindexed: 251_600 };
 
 fn inserts(inserts: u64) -> IndexMoved {
     IndexMoved { inserts, removes: inserts, prunes: 0, bracket_commits: inserts }
@@ -163,9 +166,9 @@ fn inserts(inserts: u64) -> IndexMoved {
 #[test]
 fn an_arm_owes_its_own_inserts() {
     assert_eq!(Arm::Zero.owes(&ACKED), 0);
-    assert_eq!(Arm::One.owes(&ACKED), 560_000);
-    assert_eq!(Arm::Four.owes(&ACKED), 2_246_000);
-    assert_eq!(Arm::Eight.owes(&ACKED), 4_496_000);
+    assert_eq!(Arm::One.owes(&ACKED), 562_400);
+    assert_eq!(Arm::Four.owes(&ACKED), 2_248_400);
+    assert_eq!(Arm::Eight.owes(&ACKED), 4_500_000);
 }
 
 #[test]
@@ -175,13 +178,13 @@ fn an_index_that_did_not_move_is_vacuous() {
     assert!(short(Arm::Zero, IndexMoved { prunes: 1, ..IndexMoved::default() }));
     assert!(short(Arm::Zero, IndexMoved { bracket_commits: 1, ..IndexMoved::default() }));
     let in_flight = (CONNECTIONS * PIPELINE) as u64;
-    assert!(!short(Arm::One, inserts(560_000)));
-    assert!(!short(Arm::One, inserts(560_000 - in_flight)));
-    assert!(short(Arm::One, inserts(560_000 - in_flight - 1)));
-    assert!(short(Arm::One, inserts(560_000 + in_flight + 1)));
-    assert!(!short(Arm::Four, inserts(2_246_000 * 98 / 100)));
-    assert!(short(Arm::Four, inserts(2_246_000 * 98 / 100 - 1)));
-    let kept = IndexMoved { removes: 0, ..inserts(560_000) };
+    assert!(!short(Arm::One, inserts(562_400)));
+    assert!(!short(Arm::One, inserts(562_400 - in_flight)));
+    assert!(short(Arm::One, inserts(562_400 - in_flight - 1)));
+    assert!(short(Arm::One, inserts(562_400 + in_flight + 1)));
+    assert!(!short(Arm::Four, inserts(2_248_400 * 98 / 100)));
+    assert!(short(Arm::Four, inserts(2_248_400 * 98 / 100 - 1)));
+    let kept = IndexMoved { removes: 0, ..inserts(562_400) };
     assert!(short(Arm::One, kept), "an index that keeps every old entry");
     let twins = Acked { unindexed: 9, ..Acked::default() };
     let unpruned = leg(Arm::Four, 1.0, twins, IndexMoved::default());
@@ -213,32 +216,283 @@ fn a_leg_with_a_fault_is_named() {
     }
 }
 
-/// The estimator over two replicates and their probe: the arm's median over
-/// its own replicate's control, each control side by the same rule.
+/// Two sessions' rates and the prices ADR-0270 worked from them by hand.
 #[test]
-fn a_row_is_its_arm_over_its_replicates_control() {
-    let control = |ops| leg(Arm::Zero, ops, ACKED, IndexMoved::default());
-    let four = |ops| leg(Arm::Four, ops, ACKED, inserts(2_246_000));
-    let legs = [
-        [control(100.0), four(66.0), control(100.0)],
-        [control(201.0), four(140.0), control(199.0)],
-        [control(50.0), four(34.0), control(50.0)],
-    ];
-    let compared: Vec<Compared<'_>> =
-        legs.iter().map(|[first, arm, last]| Compared { control: [first, last], arm }).collect();
-    let read = reading(&compared, Arm::Four, &control(101.0), &PASS);
-    assert_eq!((read.fault, read.short, read.lifted), (None, None, None));
-    assert!((read.value - 0.68).abs() < 1e-9, "{}", read.value);
-    assert_eq!(read.range, [0.66, 0.70]);
-    assert_eq!(read.control, Control::Pair([1.0, 1.0]));
-    let limited = reading(&compared, Arm::Four, &control(106.0), &PASS);
-    assert!(limited.lifted.is_some_and(|why| why.contains("+6.0 %")));
-    let mut other = control(101.0);
+fn a_price_is_the_decisions_own_arithmetic() {
+    for (plain, share, pairs, arm, expected_ns) in [
+        (1_485_700.0, 0.722, 0.5624, Arm::One, 1_840.0),
+        (1_485_700.0, 0.381_243, 2.2376, Arm::Four, 1_952.0),
+        (1_307_058.0, 0.739, 0.5624, Arm::One, 1_924.0),
+        (1_307_058.0, 0.400, 2.2376, Arm::Four, 2_051.0),
+    ] {
+        let control = plain_leg(plain);
+        let writes = 1_000_000.0;
+        let arm = leg(arm, plain * share, ACKED, inserts((pairs * writes) as u64));
+        let priced = Compared::beside_one(&control, &arm).pair_ns(Pairs::Counted);
+        assert!((priced - expected_ns).abs() < 5.0, "{priced:.1} for {expected_ns}");
+    }
+    let [control, idle] = [plain_leg(1.0e6), leg(Arm::One, 1.1e6, ACKED, inserts(0))];
+    let priced = Compared::beside_one(&control, &idle).pair_ns(Pairs::Counted);
+    assert!(priced.is_nan(), "{priced}: no pair moved, so there is no price");
+    for none in [f64::NAN, 0.0, -10.0] {
+        assert_eq!(PRICES[0].owed(2_000.0, none), 2_000.0, "{none} earns no limit");
+    }
+}
+
+fn plain_leg(ops: f64) -> LegRead {
+    leg(Arm::Zero, ops, ACKED, IndexMoved::default())
+}
+
+/// A leg of `arm` whose every pair costs `pair_ns` over a plain write at
+/// `plain` a second: the price's own formula, solved for the rate. The pairs
+/// are the mix's own.
+fn priced_leg(arm: Arm, plain: f64, pair_ns: f64) -> LegRead {
+    let pairs = match arm {
+        Arm::Zero => 0.0,
+        Arm::One => PRICES[0].pairs_a_write,
+        Arm::Four => PRICES[1].pairs_a_write,
+        Arm::Eight => 4.496,
+    };
+    let ops = 1.0 / (1.0 / plain + pair_ns * pairs / 4.0e9);
+    leg(arm, ops, ACKED, inserts((pairs * 1_000_000.0) as u64))
+}
+
+/// Replicates whose rows read `one` and `four` ns, their plain legs at 1.4
+/// million a second.
+fn read_at(prices: &[[f64; 2]]) -> Vec<Replicate> {
+    let plain = 1_400_000.0;
+    let one = |[one, four]: &[f64; 2]| Replicate {
+        control: [plain_leg(plain), plain_leg(plain)],
+        arms: [priced_leg(Arm::One, plain, *one), priced_leg(Arm::Four, plain, *four)],
+    };
+    prices.iter().map(one).collect()
+}
+
+const LIMITS: [Bar; 2] = [Bar { side: Side::AtMost, threshold: 2_000.0 }; 2];
+
+/// The estimator over its replicates and their probe: the median of the arm's
+/// price against its own replicate's control, each control side by the same
+/// rule.
+#[test]
+fn a_row_is_the_median_price_over_its_replicates() {
+    let read = read_at(&[[1_800.0, 1_950.0], [1_860.0, 1_880.0], [1_700.0, 1_700.0]]);
+    let probe = plain_leg(1_410_000.0);
+    let rows = judge(&read, &probe, LIMITS, &PASS);
+    for (row, (least, middle, most)) in
+        rows.iter().zip([(1_700.0, 1_800.0, 1_860.0), (1_700.0, 1_880.0, 1_950.0)])
+    {
+        assert_eq!(row.verdict, Verdict::Pass, "{}", row.gate);
+        assert!((row.reading.value - middle).abs() < 0.01, "{}", row.reading.value);
+        for (read, expected) in row.reading.range.iter().zip([least, most]) {
+            assert!((read - expected).abs() < 0.01, "{read}");
+        }
+        assert_eq!(row.reading.control, Control::Pair([1.0, 1.0]));
+    }
+    assert!((compared(&read, 1)[0].share() - 0.4).abs() < 0.02);
+    // A generator that was the limit makes a price read low: no pass.
+    let limited = judge(&read, &plain_leg(1_484_000.0), LIMITS, &PASS);
+    assert!(matches!(&limited[0].verdict, Verdict::Void(why) if why.contains("+6.0 %")));
+    let mut other = plain_leg(1_400_000.0);
     other.report.mix = WriteMix::DOCUMENTS;
-    let mixed = reading(&compared, Arm::Four, &other, &PASS);
-    assert!(mixed.fault.is_some_and(|why| why.contains("two mixes")));
-    let vacuous = reading(&compared, Arm::One, &control(101.0), &PASS);
+    let [mixed, _] = judge(&read, &other, LIMITS, &PASS);
+    assert!(matches!(&mixed.verdict, Verdict::Invalid(why) if why.contains("two mixes")));
+    let compared = compared(&read, 1);
+    let vacuous = reading(&compared, (Arm::One, Pairs::Counted), Some(&probe), &PASS);
     assert!(vacuous.short.is_some(), "four indexes' inserts are not one's");
+}
+
+/// Either plain leg slower moves the price, so both stand in its base.
+#[test]
+fn a_price_stands_on_the_mean_of_its_plain_legs() {
+    let four = priced_leg(Arm::Four, 1_400_000.0, 2_000.0);
+    let legs = [plain_leg(1_300_000.0), plain_leg(1_500_000.0)];
+    let both = Compared { control: [&legs[0], &legs[1]], arm: &four };
+    assert!((both.pair_ns(Pairs::Counted) - 2_000.0).abs() < 0.01);
+    let [slow, fast] = [0, 1].map(|at| Compared::beside_one(&legs[at], &four));
+    assert!(slow.pair_ns(Pairs::Counted) < 1_950.0);
+    assert!(fast.pair_ns(Pairs::Counted) > 2_040.0);
+}
+
+/// Each edge by its own unit: the last reading that passes, the first that
+/// decides nothing, the last such and the first red (ADR-0270 D2.3).
+#[test]
+fn a_price_reads_its_word_at_each_edge() {
+    let expected = [Verdict::Pass, Verdict::Unresolved, Verdict::Unresolved, Verdict::Red];
+    for (price, at) in PRICES
+        .iter()
+        .zip([[1_900.0, 1_901.0, 2_100.0, 2_101.0], [1_940.0, 1_941.0, 2_060.0, 2_061.0]])
+    {
+        let word = |reading: Reading| verdict(&reading, LIMITS[0], price.budget(&PASS));
+        assert_eq!(at.map(|ns| word(clean(ns))), expected, "{}", price.gate);
+        for none in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+            let missing = Verdict::Invalid("a missing sample".into());
+            assert_eq!(word(clean(none)), missing, "{} at {none}", price.gate);
+        }
+        let short = Some("no insert".to_owned());
+        let unmoved = Reading { short, ..clean(f64::NAN) };
+        assert_eq!(word(unmoved), Verdict::Vacuous("no insert".into()));
+        // A dearer reading never has a better word.
+        let rank = |ns: u32| match word(clean(f64::from(ns))) {
+            Verdict::Pass => 0,
+            Verdict::Unresolved => 1,
+            Verdict::Red => 2,
+            other => panic!("{other} at {ns}"),
+        };
+        assert!((1_200..3_000).map(rank).is_sorted(), "{}", price.gate);
+    }
+}
+
+/// The plain legs have 1 % of their own, whatever the price's margin is and
+/// whatever the price reads.
+#[test]
+fn a_price_is_void_by_its_plain_legs_own_budget() {
+    for price in PRICES {
+        for ns in [1_200.0, 1_950.0, 2_900.0] {
+            let word = |pair| {
+                let reading = Reading { control: Control::Pair(pair), ..clean(ns) };
+                verdict(&reading, LIMITS[0], price.budget(&PASS))
+            };
+            assert!(!matches!(word([101.0, 100.0]), Verdict::Void(_)), "{} {ns}", price.gate);
+            for apart in [[101.01, 100.0], [100.0, 102.5], [104.0, 100.0]] {
+                let void = word(apart);
+                let budget = "budget 1 %";
+                assert!(matches!(&void, Verdict::Void(why) if why.contains(budget)), "{void}");
+            }
+        }
+    }
+}
+
+/// The node counted the pairs, and the mix says how many they are: a leg whose
+/// counters are what its writes owe, but of another mix, is no price.
+#[test]
+fn a_price_over_the_wrong_pairs_is_no_price() {
+    let probe = plain_leg(1_400_000.0);
+    let judged = |acked: Acked, moved: IndexMoved| {
+        let mut read = read_at(&[[1_800.0, 1_800.0], [1_800.0, 1_800.0], [1_800.0, 1_800.0]]);
+        read[1].arms[0] = leg(Arm::One, read[1].arms[0].report.ops_per_s, acked, moved);
+        let [one, _] = judge(&read, &probe, LIMITS, &PASS);
+        one.verdict
+    };
+    // A million writes that owe the one index `owed` pairs.
+    let owing = |owed: u64| {
+        let documents = owed - ACKED.indexed[0];
+        Acked { documents, unindexed: 1_000_000 - 248_400 - documents, ..ACKED }
+    };
+    for (owed, off) in [(556_800, false), (568_000, false), (556_700, true), (568_100, true)] {
+        let word = judged(owing(owed), inserts(owed));
+        let invalid = matches!(&word, Verdict::Invalid(why) if why.contains("pairs a write"));
+        assert_eq!((invalid, word == Verdict::Pass), (off, !off), "{owed}: {word}");
+    }
+    let unmoved = judged(ACKED, IndexMoved::default());
+    assert!(matches!(&unmoved, Verdict::Vacuous(why) if why.contains(": 0 index inserts")));
+}
+
+/// A row that decided keeps its word when its neighbour's replicates run once
+/// more; the undecided one takes the longer reading, and may stay undecided.
+#[test]
+fn twice_the_replicates_decide_only_what_was_undecided() {
+    let row = |verdict: &Verdict| Row { gate: "a", reading: clean(1.0), verdict: verdict.clone() };
+    let void = || Verdict::Void("apart".into());
+    let after = |first: [Verdict; 2], again: [Verdict; 2]| {
+        settled(first.each_ref().map(row), again.each_ref().map(row)).map(|row| row.verdict)
+    };
+    use Verdict::{Pass, Red, Unresolved};
+    assert_eq!(after([Red, Unresolved], [Pass, Pass]), [Red, Pass]);
+    assert_eq!(after([void(), Unresolved], [Pass, Red]), [void(), Red]);
+    assert_eq!(after([Unresolved, Pass], [Unresolved, Red]), [Unresolved, Pass]);
+}
+
+/// Two margins over the reading, up to the next 10 ns, never over the limit.
+#[test]
+fn a_pass_leaves_its_row_the_limit_it_earned() {
+    let [one, four] = PRICES;
+    for (price, limit, read_ns, owed) in [
+        (one, 2_000.0, 1_000.0, 1_100.0),
+        (one, 2_000.0, 1_001.0, 1_110.0),
+        (one, 2_000.0, 1_809.0, 1_990.0),
+        (one, 2_000.0, 1_810.0, 2_000.0),
+        (four, 2_000.0, 1_877.0, 1_990.0),
+        (four, 2_000.0, 1_886.0, 2_000.0),
+        (four, 1_990.0, 1_930.0, 1_990.0),
+        (four, 2_000.0, f64::NAN, 2_000.0),
+        (four, 2_000.0, -1.0, 2_000.0),
+    ] {
+        assert_eq!(price.owed(limit, read_ns), owed, "{} at {read_ns}", price.gate);
+    }
+}
+
+/// The path writes read 1.18 to 1.22 times the four-index row, which is no
+/// cheaper than the one-index row by more than a tenth. However cheap a tree
+/// becomes, they are red at the limit its session would leave either row.
+#[test]
+fn the_sized_plant_is_red_however_cheap_the_tree() {
+    for four in (1_200..=2_060).step_by(5).map(f64::from) {
+        for dearer in 100..=110 {
+            for share in [1.18, 1.20, 1.22] {
+                let rows = [four * 100.0 / f64::from(dearer), four];
+                for (price, read_ns) in PRICES.iter().zip(rows) {
+                    let bar = Bar { threshold: price.owed(2_000.0, read_ns), ..LIMITS[0] };
+                    let word = verdict(&clean(four * share), bar, price.budget(&PASS));
+                    assert_eq!(word, Verdict::Red, "{} at {read_ns:.0}, {share}", price.gate);
+                }
+            }
+        }
+    }
+}
+
+/// The plants of a session whose rows read one index's and four's price and
+/// whose path writes the third: what they say, and the faults they leave.
+fn planted(prices: [f64; 3], smoke: bool) -> (Vec<String>, Vec<String>) {
+    let [one, four, paths] = prices;
+    let plain = 1_400_000.0;
+    let mut read = read_at(&[[one, four]]);
+    // A session whose plain legs are apart is void, and its harness is whole.
+    read[0].control[1] = plain_leg(plain * 0.96);
+    let acked = Acked { indexed: [250_000; 4], ..Acked::default() };
+    let ops = 1.0 / (1.0 / plain + paths / 4.0e9);
+    let paths = [[plain_leg(plain), leg(Arm::Four, ops, acked, inserts(1_000_000))]];
+    let bars = LIMITS;
+    let plants = Plants { bars, read_ns: [one, four], replicates: &read, paths: &paths, smoke };
+    let eight = leg(
+        Arm::Eight,
+        1.0 / (1.0 / plain + four * 8.0 / 4.0e9),
+        Acked { documents: 100_000, ..Acked::default() },
+        inserts(800_000),
+    );
+    let mut log = Log::default();
+    let faults = plants.judged(&[plain_leg(plain), eight], &mut log);
+    (log.notes, faults)
+}
+
+/// Every plant reads its word by the rows' own estimator, on the tree of today
+/// and on one a third cheaper, and each is told by a name of its own.
+#[test]
+fn every_plant_of_the_price_rows_reads_its_word() {
+    for (one, four) in [(1_840.0, 1_952.0), (1_250.0, 1_300.0)] {
+        let (notes, faults) = planted([one, four, four * 1.19], false);
+        assert_eq!(faults, [""; 0], "{one} and {four}");
+        let told: Vec<&str> =
+            notes.iter().filter_map(|note| note.strip_prefix("planted, ")).collect();
+        let reds = told.iter().filter(|note| note.ends_with(", RED")).count();
+        let vacuous = told.iter().filter(|note| note.contains(", VACUOUS (docs0: 0 index")).count();
+        assert_eq!((reds, vacuous, told.len()), (4, 1, 5), "{told:?}");
+        let names: std::collections::BTreeSet<&str> =
+            told.iter().filter_map(|note| note.split(": ").next()).collect();
+        assert_eq!(names.len(), 5, "a name a plant: {names:?}");
+        assert!(notes.iter().any(|note| note.contains("1.190 of idx_pair_ns_4")), "{notes:?}");
+    }
+    let (notes, faults) = planted([1_840.0, 1_952.0, 1_952.0], false);
+    assert_eq!(faults.len(), 2, "path writes at the row's own price: {faults:?}");
+    assert!(faults.iter().all(|fault| fault.contains("path writes")), "{faults:?}");
+    assert!(notes.iter().any(|note| note.contains("1.000 of idx_pair_ns_4")), "{notes:?}");
+    // A smoke's one index costs more a pair than its four: the share decides.
+    let (_, faults) = planted([2_016.0, 1_314.0, 1_990.0], true);
+    assert_eq!(faults, [""; 0]);
+    let (_, faults) = planted([2_016.0, 1_314.0, 1_460.0], true);
+    let cheap = "planted: path writes must read 1.12 of idx_pair_ns_4, read 1.111";
+    assert_eq!(faults, [cheap]);
+    let (_, faults) = planted([2_016.0, f64::NAN, 1_990.0], true);
+    assert!(faults.iter().any(|fault| fault.ends_with("read NaN")), "no price: {faults:?}");
 }
 
 #[test]
@@ -259,13 +513,13 @@ fn a_verdict_that_decides_nothing_leaves_its_gate_unmeasured() {
         (Verdict::Invalid("fault".into()), 0.90, false, true),
     ] {
         let mut m = Measurements::new();
-        let rows = WRITE_GATES.map(|(gate, _)| Row {
-            gate,
+        let rows = PRICES.map(|price| Row {
+            gate: price.gate,
             reading: clean(value),
             verdict: verdict.clone(),
         });
         publish(&Session { rows: rows.into(), faults: Vec::new(), planted: Vec::new() }, &mut m);
-        for (gate, _) in WRITE_GATES {
+        for Price { gate, .. } in PRICES {
             assert_eq!(m.measured(&source(gate)), set.then_some(value), "{verdict}");
             assert_eq!(m.failures().iter().any(|why| why.contains(gate)), fails, "{verdict}");
         }
@@ -275,8 +529,13 @@ fn a_verdict_that_decides_nothing_leaves_its_gate_unmeasured() {
 /// A pass stands only beside planted reds that read red; a red one stands.
 #[test]
 fn a_planted_red_that_read_green_withholds_a_pass() {
-    let row = |(gate, _), verdict| Row { gate, reading: clean(0.9), verdict };
-    let rows = || [row(WRITE_GATES[0], Verdict::Pass), row(WRITE_GATES[1], Verdict::Red)];
+    let row = |gate, verdict| Row { gate, reading: clean(0.9), verdict };
+    let rows = || {
+        PRICES.map(|price| price.gate).map(|gate| match gate {
+            "idx_pair_ns_1" => row(gate, Verdict::Pass),
+            _ => row(gate, Verdict::Red),
+        })
+    };
     let mut kept = rows();
     withhold(&mut kept, &[]);
     assert_eq!(kept.map(|row| row.verdict), [Verdict::Pass, Verdict::Red]);
@@ -284,22 +543,6 @@ fn a_planted_red_that_read_green_withholds_a_pass() {
     withhold(&mut withheld, &["planted: read PASS".into()]);
     let invalid = Verdict::Invalid("planted: read PASS".into());
     assert_eq!(withheld.map(|row| row.verdict), [invalid, Verdict::Red]);
-}
-
-/// The gates file states each bar this module binds, by the source it sets.
-#[test]
-fn the_gates_file_states_the_write_bars() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/milestones/m4.5-gates.toml");
-    let gates = crate::gates::load(path).expect("the gates file parses");
-    for ((id, _), threshold) in WRITE_GATES.into_iter().zip([0.85, 0.70]) {
-        let bar = Bar::of(&gates, id).expect("a write gate");
-        assert_eq!((bar.side, bar.threshold), (Side::AtLeast, threshold), "{id}");
-        let gate = gates.iter().find(|gate| gate.id == id).expect("a write gate");
-        assert_eq!(gate.source, source(id));
-        assert_eq!(gate.tier, "linux-reference-box");
-        assert!(!gate.informational, "{id} binds");
-    }
-    assert!(Bar::of(&gates, "idx_write_3").is_err());
 }
 
 #[test]
@@ -361,8 +604,6 @@ fn every_rows_gate_is_in_the_gates_file() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/milestones/m4.5-gates.toml");
     let gates = crate::gates::load(path).expect("the gates file");
     let bars = [
-        ("idx_write_1", Side::AtLeast, 0.85),
-        ("idx_write_4", Side::AtLeast, 0.70),
         ("ql_point_p50_x", Side::AtMost, 2.5),
         ("ql_point_p99_ms", Side::AtMost, 1.0),
         ("ql_point_rate", Side::AtLeast, 500_000.0),
@@ -383,8 +624,20 @@ fn every_rows_gate_is_in_the_gates_file() {
             (&*source(id), "linux-reference-box")
         );
     }
+    // A price's limit only comes down, and its live number is the file's
+    // alone (ADR-0270 D3.3).
+    for price in PRICES {
+        let gate = gates.iter().find(|gate| gate.id == price.gate).expect(price.gate);
+        let bar = Bar::of(&gates, price.gate).expect(price.gate);
+        assert_eq!(bar.side, Side::AtMost, "{}", price.gate);
+        assert!(bar.threshold > 0.0 && bar.threshold <= 2_000.0, "{}", price.gate);
+        assert_eq!(gate.source, source(price.gate));
+        assert_eq!((gate.tier.as_str(), gate.informational), ("linux-reference-box", false));
+    }
     let bound = gates.iter().filter(|gate| gate.source.starts_with("index-rows:")).count();
-    assert_eq!(bound, bars.len(), "no gate waits for a row this harness has not");
+    let rows = bars.len() + PRICES.len();
+    assert_eq!(bound, rows, "no gate waits for a row this harness has not");
+    assert!(Bar::of(&gates, "idx_write_1").is_err(), "a share of the plain rate gates nothing");
 }
 
 /// A command the node does not answer `+OK` is told with its words.
@@ -406,4 +659,39 @@ fn a_refused_command_is_told() {
     assert_eq!(answering(b"+OK\r\n"), Ok(()));
     let refused = Err("INF.IDX DROP built: -ERR no such index".to_owned());
     assert_eq!(answering(b"-ERR no such index\r\n"), refused);
+}
+
+/// A session of the two price rows at 1,930.5 ns.
+pub(super) fn price_session(verdicts: [Verdict; 2], planted: &[&str]) -> Session {
+    let rows = PRICES.iter().zip(verdicts).map(|(price, verdict)| Row {
+        gate: price.gate,
+        reading: clean(1_930.5),
+        verdict,
+    });
+    let planted = planted.iter().map(|why| (*why).to_owned()).collect();
+    Session { rows: rows.collect(), faults: Vec::new(), planted }
+}
+
+/// A pass whose reading earns its row a lower limit says so; no other word
+/// does.
+#[test]
+fn a_pass_tells_the_limit_it_owes() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/milestones/m4.5-gates.toml");
+    let mut gates = crate::gates::load(path).expect("the gates file");
+    for gate in &mut gates {
+        gate.threshold = 2_000.0;
+    }
+    let told = |verdicts, read_ns| {
+        let mut session = price_session(verdicts, &[]);
+        for row in &mut session.rows {
+            row.reading.value = read_ns;
+        }
+        let mut m = Measurements::new();
+        count(&session, &gates, None, &mut m).expect("counted");
+        m.notes.join("; ")
+    };
+    let owed = "LIMIT OWED idx_pair_ns_1 1980; LIMIT OWED idx_pair_ns_4 1910";
+    assert_eq!(told([Verdict::Pass, Verdict::Pass], 1_800.0), owed);
+    assert_eq!(told([Verdict::Pass, Verdict::Red], 1_890.0), "", "it owes none");
+    assert_eq!(told([Verdict::Unresolved, Verdict::Red], 1_800.0), "", "no pass");
 }

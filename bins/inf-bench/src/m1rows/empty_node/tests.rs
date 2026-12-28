@@ -79,7 +79,7 @@ fn the_row_table_names_every_checked_in_row() {
     let gates = crate::gates::load(path).expect("m1 gates file parses");
     for row in Row::ALL {
         let gate = row.gate(&gates).unwrap_or_else(|| panic!("{row:?} has a row"));
-        assert!(gate.informational, "{row:?} is a measured baseline");
+        assert_eq!(gate.informational, row != Row::IdleRss, "{row:?}: the idle RSS row binds");
         assert_eq!(gate.comparator, "<=", "{row:?}");
         assert!(row.resolution() > 0.0 && row.spread_budget() > 0.0, "{row:?}");
     }
@@ -270,6 +270,7 @@ fn outcome_fixture(rss: Result<PinnedRss, PinUnproven>, block_bytes_max: u64) ->
     };
     let red = || PlantVerdict::Red("planted".into());
     Outcome {
+        host: Ok(Host::fixture()),
         a: set(),
         a_prime: set(),
         durable: Durable::Ran { io: Ok(SameIoProperties(())) },
@@ -330,8 +331,27 @@ fn unproven_preconditions_withhold_their_rows() {
 
     let mut outcome = outcome_fixture(Ok(PinnedRss { rss_bytes: 1 }), 4096);
     outcome.durable = Durable::Ran { io: Err(IoPropertiesDiffer("reprobed".into())) };
-    let input = row_input(Row::WarmBoot, &outcome.a, &outcome.a_prime, &outcome.durable);
+    let input = row_input(Row::WarmBoot, &outcome);
     assert!(matches!(input, RowInput::Withheld(Withholding::PreconditionUnproven(_))));
+}
+
+/// Where the host maps huge pages unasked, the idle RSS row alone is withheld,
+/// red plant and proven pins beside it: a note on a dev run, a failure on one
+/// that binds.
+#[test]
+fn huge_pages_by_the_host_withhold_the_idle_rss_row_alone() {
+    for (tier, fails) in [(Tier::Dev, false), (Tier::Binding, true)] {
+        let mut outcome = outcome_fixture(Ok(PinnedRss { rss_bytes: 80 << 20 }), 4096);
+        outcome.host = Err(NoVerdictReason::Withheld("huge pages [always]".into()));
+        let mut m = Measurements::new();
+        publish_rows(&mut m, tier, &outcome);
+        for row in Row::ALL {
+            assert_eq!(m.measured(row.key()).is_some(), row != Row::IdleRss, "{row:?}");
+        }
+        assert_eq!(!m.failures().is_empty(), fails, "{tier:?}: {:?}", m.failures());
+        let told = m.notes.iter().chain(m.failures()).any(|said| said.contains("[always]"));
+        assert!(told, "{tier:?} says which host");
+    }
 }
 
 // ---- the walk -----------------------------------------------------------

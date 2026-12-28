@@ -3,7 +3,7 @@
     reason = "bench target: the wall clock is the instrument and the environment its knob, not \
               cell code"
 )]
-//! The zero-index guard's falsifier (ADR-0139 A1.1 row 3): a numbered
+//! The zero-index guard's falsifier (ADR-0227 D3, falsifier 19): a numbered
 //! database with no index pays the bracket's guard on every command, which
 //! must cost no more than the row's budget B of instructions and nothing the
 //! row's time resolves. A run is one leg's: the candidate (the inline lane and
@@ -35,7 +35,9 @@
 //!   commands on every row. Else `VACUOUS`. Planted red:
 //!   `inf_canary_entry_skips_bracket`, both entries run `execute` bare, the
 //!   control's writes are refused and its commits read 0: `VACUOUS`.
-//! - A run reads `intel_pstate/no_turbo` at its start and its end.
+//! - A run reads `intel_pstate/no_turbo` at its start and its end, and its CPUs
+//!   at its end; the verdict and the sizing pass each run through
+//!   `claim::gate` (a smoke row or more than one CPU refused).
 //! - The verdict (`claim.rs`'s seeded reading) reads a claim's runs in
 //!   `claim_order`'s order and the count, and per row prints `REJECT` when the
 //!   count is past B or a judged call past its line and the count's own
@@ -82,7 +84,10 @@ mod paths;
 #[allow(dead_code, reason = "the store sweep's documents alone: one home for the pair")]
 #[path = "../../inf-store/benches/index_sweep/set.rs"]
 mod sweep;
-use claim::{Count, Judged, Link, RowLines, Run, SeededRow, cpus, no_turbo};
+use claim::{
+    Count, Judged, RowLines, Run, SeededRow, SeededRun as Seeded, cpus, leg_placement, no_turbo,
+    on_leg,
+};
 
 const ROUNDS: usize = 15;
 const COMMANDS_PER_ROUND: usize = 200_000;
@@ -388,65 +393,13 @@ fn row_name((entry, command): (Entry, Command)) -> String {
 /// The fields every run of a claim shares: the workload's counts and its CPUs.
 const SAME: [&str; 3] = ["commands", "rounds", "cpus"];
 
-/// A claim's run: its rows, its link's facts and its plain link's, and
-/// whether it read turbo off at its start and its end.
-struct Seeded {
-    run: Run,
-    leg: String,
-    seed: usize,
-    link: Link,
-    plain: Link,
-    turbo_off: bool,
-}
-
 fn refused(why: &str) -> ! {
-    panic!("verdict refused: {why}")
+    claim::refused(why)
 }
 
-/// A `# link`/`# plain` head's facts, as `link` prints them.
-fn read_link(fields: &[(&str, &str)]) -> Result<Link, String> {
-    let hex = |key| {
-        let value = claim::head_field(fields, key)?;
-        u64::from_str_radix(value, 16).map_err(|_| format!("{key}={value}: not hex"))
-    };
-    let addresses = claim::head_field(fields, "addresses")?.split(',');
-    let addresses = addresses.map(|a| a.parse().map_err(|_| format!("address {a}")));
-    Ok(Link {
-        order: hex("order")?,
-        code: hex("code")?,
-        addresses: addresses.collect::<Result<_, _>>()?,
-    })
-}
-
-/// A run's head and the binary's lines under it: the leg the runner's `# link`
-/// and `# plain` heads name is the one the binary printed, or the run is
-/// refused (a head written over another leg's binary).
+/// A run's heads and the binary's lines under them (`claim::seeded_run`).
 fn seeded(path: &str) -> Seeded {
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| refused(&format!("{path}: {e}")));
-    let head = |tag| claim::head(&text, tag, path).unwrap_or_else(|why| refused(&why));
-    let (link, plain, bench) = (head("link"), head("plain"), head("bracket_entry"));
-    let field = |fields: &[(&'_ str, &'_ str)], key| -> String {
-        let value = claim::head_field(fields, key);
-        value.unwrap_or_else(|why| refused(&format!("{path}: {why}"))).to_string()
-    };
-    let binary = field(&bench, "leg");
-    for (tag, named) in [("link", field(&link, "leg")), ("plain", field(&plain, "leg"))] {
-        if named != binary {
-            refused(&format!("{path}: its `# {tag}` head names leg {named}, its binary {binary}"));
-        }
-    }
-    let seed = field(&link, "seed").parse().unwrap_or_else(|_| refused(&format!("{path}: seed")));
-    let facts = |fields| read_link(fields).unwrap_or_else(|why| refused(&format!("{path}: {why}")));
-    let run = Run::parse(path, &text);
-    let end = run.get("run_end", "no_turbo").unwrap_or("unknown").to_string();
-    Seeded {
-        leg: field(&link, "leg"),
-        seed,
-        link: facts(&link),
-        plain: facts(&plain),
-        turbo_off: claim::turbo_off(&field(&bench, "no_turbo"), &end),
-        run,
-    }
+    claim::seeded_run(path, "bracket_entry")
 }
 
 /// A count run's rows, in `ROWS`' order: each row's commands a run and the
@@ -496,26 +449,6 @@ fn leg_counts(dir: &str, leg: &str) -> Vec<Count> {
         .collect()
 }
 
-/// A leg's runs at seeds 1 to `SEEDS`, past the A/A, in seed order.
-fn on_leg<'a>(runs: &'a [Seeded], leg: &str) -> Vec<&'a Seeded> {
-    runs[2..].iter().filter(|run| run.leg == leg).collect()
-}
-
-/// A leg's placement liveness: one plain link in every run, the A/A's link
-/// its seed 1's, and the seeds' links against the plain one.
-fn leg_placement(runs: &[Seeded], leg: &str) -> Result<(), String> {
-    let seeds = on_leg(runs, leg);
-    let plain = &seeds[0].plain;
-    if seeds.iter().any(|run| &run.plain != plain) {
-        return Err(format!("{leg}: its runs name two plain links"));
-    }
-    if leg == "candidate" && runs[..2].iter().any(|run| run.link != seeds[0].link) {
-        return Err("the A/A's link is not the candidate's seed 1".to_string());
-    }
-    let links: Vec<Link> = seeds.iter().map(|run| run.link.clone()).collect();
-    claim::placement(plain, &links).map_err(|why| format!("{leg}: {why}"))
-}
-
 /// Every run of a claim on one workload, the full count's: a smoke's figures
 /// are no claim's.
 fn same(runs: &[Seeded], row: &str) {
@@ -535,10 +468,12 @@ fn same(runs: &[Seeded], row: &str) {
 }
 
 fn verdict(count_dir: &str, paths: &[&str]) {
-    let runs: Vec<Seeded> = paths.iter().map(|path| seeded(path)).collect();
-    let order: Vec<(String, usize)> = runs.iter().map(|run| (run.leg.clone(), run.seed)).collect();
-    claim::in_order(&order, &claim::claim_order()).unwrap_or_else(|why| refused(&why));
-    let turbo_off = runs.iter().all(|run| run.turbo_off);
+    let mut runs: Vec<Seeded> = paths.iter().map(|path| seeded(path)).collect();
+    claim::slotted(&mut runs, &claim::claim_slots()).unwrap_or_else(|why| refused(&why));
+    let names: Vec<String> = ROWS.iter().map(|at| row_name(*at)).collect();
+    let rows: Vec<&str> = names.iter().map(String::as_str).collect();
+    let gated = runs.iter().map(|run| claim::gate(&run.run, &rows)).collect::<Result<Vec<_>, _>>();
+    let turbo_off = gated.unwrap_or_else(|why| refused(&why)).iter().all(|off| *off);
     let placement = claim::LEGS.iter().try_for_each(|leg| leg_placement(&runs, leg));
     let counts: Vec<Vec<Count>> = COUNT_LEGS.iter().map(|leg| leg_counts(count_dir, leg)).collect();
     println!(
@@ -685,8 +620,8 @@ fn sizing(paths: &[&str]) {
                 ));
             }
         }
-        let start = claim::head_field(&bench, "no_turbo").unwrap_or("unknown");
-        turbo_off &= claim::turbo_off(start, run.get("run_end", "no_turbo").unwrap_or("unknown"));
+        let rows = json_rows.each_ref().map(String::as_str);
+        turbo_off &= claim::gate(&run, &rows).unwrap_or_else(|why| refused(&why));
         by_step
             .entry(step.clone())
             .or_default()
@@ -831,7 +766,7 @@ fn run() {
         row(&mut rig, entry, command, (&counts, step_ns, control));
     }
     paths::run(&counts);
-    println!("row=run_end no_turbo={}", no_turbo());
+    println!("row=run_end no_turbo={} cpus={}", no_turbo(), cpus());
 }
 
 /// What this leg's plane counts: the one part a base checkout adapts. The

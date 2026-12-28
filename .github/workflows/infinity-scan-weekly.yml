@@ -1,0 +1,50 @@
+# InfinityDB weekly scan of the last published release's image (ADR-0254 D7).
+#
+# An advisory for the C library in the image can appear between two releases. The
+# release's own scan gate reads the image again here, each architecture's on its
+# own runner: its planted advisory first must turn it red, and the scanner's
+# database must be of the last three days. A red is answered by a patch release at
+# a newer archive date, or by an entry of deploy/trivy-ignore.yaml with its day.
+#
+# GitHub mails a red of a schedule to whoever last edited its hour, and stops a
+# schedule after 60 days without activity in the repository. Until a release is
+# published a run says that there is none, and is green.
+name: infinity-scan-weekly
+
+on:
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/infinitydb
+
+jobs:
+  scan:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: the last published release
+        id: last
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A token that only reads is shown no draft.
+          version=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=1" --jq '.[0].tag_name // ""')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "last published release: \`${version:-none}\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: scan its image
+        if: steps.last.outputs.version != ''
+        env:
+          VERSION: ${{ steps.last.outputs.version }}
+        run: |
+          docker pull "$IMAGE:$VERSION"
+          ./scripts/image-gates.sh scan "$IMAGE:$VERSION"

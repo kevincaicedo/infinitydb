@@ -19,7 +19,7 @@ use inf_log::manifest::{MANIFEST_FILE, MANIFEST_STAGING_FILE};
 use inf_log::{Lsn, SegmentId, UnitFixture, segment_file_name, write_unit};
 
 use super::super::commit;
-use super::forgetful::{COMMITTED, Client, ENDS_IN, Rig, is_held_dir, scenario};
+use super::forgetful::{COMMITTED, Client, ENDS_IN, Rig, scenario};
 use super::*;
 
 const SEEDS: u64 = 32;
@@ -36,10 +36,9 @@ fn shape(seed: u64) -> DurableScenario {
     }
 }
 
-/// The image's own barrier, held while the storm rotates past the footer, and
-/// the held directory's.
-fn is_image_or_held_dir(path: &Path) -> bool {
-    is_held_dir(path) || path.to_string_lossy().ends_with(".ick.new")
+/// The image's own barrier, held while the storm rotates past the footer.
+fn is_staged_image(path: &Path) -> bool {
+    path.to_string_lossy().ends_with(".ick.new")
 }
 
 /// The storm: what it wrote, and its unanswered sends.
@@ -65,7 +64,7 @@ impl Storm {
     }
 }
 
-/// When the log directory's held barriers are let through.
+/// When the log directory's held syncs are let through.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lands {
     AfterTheCommit,
@@ -112,7 +111,7 @@ fn run(seed: u64, lands: Lands) -> Run {
     // The last record before the footer is sealed by the first LOG step that
     // leaves no more staged than were staged since.
     let through = rig.stats().records_appended;
-    rig.fs.disk.hold_barriers(Some(is_image_or_held_dir));
+    rig.fs.disk.hold_barriers(Some(is_staged_image));
     let sealed = |rig: &Rig| rig.stats().records_appended - rig.stats().records_staged;
     while sealed(&rig) < through {
         storm.step(&mut rig, &mut client);
@@ -122,14 +121,14 @@ fn run(seed: u64, lands: Lands) -> Run {
     while rig.stats().last_durable_lsn < end {
         storm.step(&mut rig, &mut client);
     }
-    rig.fs.arm(|faults| faults.hold_dir = Some("log"));
+    rig.fs.disk.hold_directory_syncs(Some(|dir| dir.ends_with("log")));
     let by = rig.clock.now().saturating_add(Nanos(2_000_000_000));
     let rotations = rig.stats().segment_rotations;
     while rig.stats().segment_rotations < rotations + 2 && rig.clock.now() < by {
         storm.step(&mut rig, &mut client);
     }
     // The image's barrier alone is let through: the swap's own follow.
-    rig.fs.disk.hold_barriers(Some(is_held_dir));
+    rig.fs.disk.hold_barriers(None);
     let shard = PathBuf::from("node").join("shard-0");
     let staging = |rig: &Rig| commit::staged_list(&rig.fs.disk, &shard);
     assert!(rig.ends_in(ENDS_IN, |rig| staging(rig).is_some()), "seed {seed}: never staged");
@@ -137,16 +136,14 @@ fn run(seed: u64, lands: Lands) -> Run {
     let list = staging(&rig).expect("a staged list");
     let staged = commit::judge_staged(0, &list, &rig.fs.disk);
     if lands == Lands::AtTheStaging {
-        // The held barrier is a stand-in file's: what it stands for lands.
-        rig.fs.disk.sync_dir(&shard.join("log")).expect("the log directory's barrier");
-        rig.fs.disk.hold_barriers(None);
+        rig.fs.disk.hold_directory_syncs(None);
     }
     let committed = rig.ends_in(ENDS_IN, |rig| rig.published() == COMMITTED);
     assert!(committed, "seed {seed}: the swap never committed");
     let named = read_unit(&rig.fs.disk, &shard).expect("MANIFEST").expect("a MANIFEST");
     let commit = commit::judge(0, Some(end), end, &rig.fs.disk).map(|(_, what)| what);
     let owed = active_owed(&rig, &shard);
-    rig.fs.disk.hold_barriers(None);
+    rig.fs.disk.hold_directory_syncs(None);
     let boot = match rig.cut_and_reboot() {
         Ok(mut rig) => {
             rig.holds(&preload);
@@ -243,8 +240,7 @@ fn a_swap_waits_for_its_images_directory() {
         let mut storm = Storm { model: State::new(), sent: std::collections::VecDeque::new() };
         rig.ok(&mut client, &[b"INF.CKPT"]);
         rig.until("the walk", |rig| rig.stats().ckpt_in_progress == 1).expect("a served step");
-        rig.fs.arm(|faults| faults.hold_dir = Some("ckpt"));
-        rig.fs.disk.hold_barriers(Some(is_held_dir));
+        rig.fs.disk.hold_directory_syncs(Some(|dir| dir.ends_with("ckpt")));
         let (footers, rotations) = (rig.stats().ckpt_end_syncs, rig.stats().segment_rotations);
         while rig.stats().ckpt_end_syncs == footers {
             storm.step(&mut rig, &mut client);
@@ -260,7 +256,7 @@ fn a_swap_waits_for_its_images_directory() {
         assert!(stats.segment_rotations > at_footer.segment_rotations, "VACUOUS rotated-past");
         past_begin += u64::from(at_footer.segment_rotations > rotations);
         assert_eq!(rig.published(), 1, "seed {seed}: published with the image's name owed");
-        rig.fs.disk.hold_barriers(None);
+        rig.fs.disk.hold_directory_syncs(None);
         let mut rig = match rig.cut_and_reboot() {
             Ok(rig) => rig,
             Err(refused) => panic!("seed {seed}: the boot refused the old unit: {refused}"),

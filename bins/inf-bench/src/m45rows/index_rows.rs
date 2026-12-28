@@ -1,38 +1,42 @@
 //! The indexed rows on the wire, over one seeded corpus. This file holds what
 //! every row shares, the node, the verdict and the report, and the first row:
-//! what maintaining an index costs a write, as the rate of one write stream
-//! over an indexed namespace against the same stream over an unindexed one,
-//! on one node of four cells. The others are its children: a point's latency
-//! and rate ([`points`]), a page under writes and a mix of statements
-//! ([`pages`]), a build under a foreground ([`backfill`]) and a cold boot
-//! ([`boot`]).
+//! what one index update, an entry taken out and one put in, adds to a write
+//! (ADR-0270), read from the rates of one write stream over an indexed
+//! namespace and over an unindexed one, on one node of four cells. The others
+//! are its children: a point's latency and rate ([`points`]), a page under
+//! writes and a mix of statements ([`pages`]), a build under a foreground
+//! ([`backfill`]) and a cold boot ([`boot`]).
 //!
 //! Three namespaces of one corpus, in memory, hold 0, 1 and 4 indexes. In
 //! memory because an index writes no log record: a durable namespace adds the
-//! same bytes to every arm, can only raise the ratio, and its device could
-//! saturate before the cells do. A replicate runs the gate's mix on the
-//! unindexed namespace, on the two indexed ones and on the unindexed one
-//! again, every other replicate in the opposite order; a row reads the median
-//! over its replicates of its arm over the mean of that replicate's two
-//! control legs. The two pure classes, whole documents and path writes, are
-//! printed beside it and gated by nothing.
+//! same bytes to every arm, and its device could saturate before the cells do.
+//! A replicate runs the gate's mix on the unindexed namespace, on the two
+//! indexed ones and on the unindexed one again, every other replicate in the
+//! opposite order; a row reads the median over its replicates of the price
+//! against the mean of that replicate's two control legs. An indexed
+//! namespace's share of the unindexed rate, and the pure classes, whole
+//! documents and path writes, are printed beside it and gated by nothing.
 //!
 //! [`verdict`] reads a row in one order, the first condition that holds
 //! deciding: a fault, an index that did not move as the acknowledged writes
-//! owe, a generator that was the limit, a control pair apart by more than the
-//! budget, and only then the bar. The budget is fixed here, before a reading;
-//! the pair's own difference never decides, or one lucky pair would.
+//! owe, a control pair apart by more than the control's budget, a generator
+//! that was the limit, and only then the bar. A [`Budget`] is fixed here,
+//! before a reading; the pair's own difference never decides, or one lucky
+//! pair would.
 //!
-//! Every session reads two planted reds: whole documents under eight indexes,
-//! which must be `RED` against the four-index bar, and the unindexed leg read
-//! as the one-index one, which must be `VACUOUS`. No row passes beside one that
-//! reads otherwise.
+//! Every session reads five planted reds. Three ask the divisor: eight indexes
+//! priced by four's pairs and four by one's, which must be `RED`, and the
+//! unindexed leg read as the one-index one, which must be `VACUOUS`. Two ask
+//! whether a row sees a small loss: the path writes under four indexes, about
+//! a sixth dearer a pair, against either row's limit. No row passes beside one
+//! that reads otherwise. An exit asks three passes, which [`passes`] counts.
 //!
 //! `--smoke` runs every leg small, beside other work, and gives no verdict.
 
 mod backfill;
 mod boot;
 mod pages;
+mod passes;
 mod points;
 mod query_leg;
 
@@ -48,7 +52,7 @@ use crate::contention::PIN_STRIDE;
 use crate::gaterun::loop_scrape::LoopScraper;
 use crate::gaterun::saturation::{SENSITIVITY_PERCENT, probe_connections};
 use crate::gaterun::{
-    CLOCK_TICKS_PER_S, Measurements, ProcSample, ServerGuard, attributed_bytes, median,
+    CLOCK_TICKS_PER_S, EnvGate, Measurements, ProcSample, ServerGuard, attributed_bytes, median,
     spawn_serving, sum_field,
 };
 use crate::gates::Gate;
@@ -62,6 +66,8 @@ use crate::loop_histogram::LoadWindow;
 use super::ql_load::{Acked, PIPELINE, WriteLoad, WriteReport, fill};
 use super::ql_talk::{Order, Touched};
 use super::scan_storm::{HANG, call, create_ns, field};
+use passes::Book;
+use query_leg::{expect, vacuous_for};
 
 const CELLS: NonZeroUsize = NonZeroUsize::new(4).expect("cells");
 /// Every node's first cell is on CPU 0 and the next two CPUs on: a performance
@@ -70,9 +76,14 @@ pub(super) const NODE_PINS: [&str; 4] = ["--pin-start", "0", "--pin-stride", "2"
 const CONNECTIONS: usize = 64;
 /// `sqes/submit` under this on a closed-loop leg is a red tripwire.
 const SQES_PER_SUBMIT_MIN: f64 = 8.0;
-/// The write rows' budget: how far apart the control pair may read, and how
-/// far from its bar a row must read to decide.
-const WRITE_BUDGET_PERCENT: f64 = 1.0;
+/// How far apart the two plain legs of the price rows may read. It is no
+/// margin: a plain leg wrong by 1 % moves a price by up to 5 %.
+const PLAIN_LEGS_PERCENT: f64 = 1.0;
+/// How far a leg's pairs a write may stand from the mix's own.
+const PAIRS_PERCENT: f64 = 1.0;
+/// How much dearer the sized plant's pair must read than the four-index row's:
+/// under it the plant is no red that a cheaper tree keeps.
+const SIZED_SHARE_MIN: f64 = 1.12;
 /// The index inserts a leg owes, less the zipf values a write repeats, which
 /// move nothing: about 1 % of a zipf field's.
 const INSERTS_OWED_PERCENT: u64 = 98;
@@ -89,8 +100,67 @@ const OPEN_BUILDS: [&str; 5] = [
 /// The sections the index and statement counters are in.
 const COUNTERS: [&[u8]; 2] = [b"stats", b"tripwires"];
 
-/// The gates these rows bind, by their arm.
-const WRITE_GATES: [(&str, Arm); 2] = [("idx_write_1", Arm::One), ("idx_write_4", Arm::Four)];
+/// The price of one index update, and all that its row is read by but its
+/// limit, which the gates file holds alone (ADR-0270 D2, D3).
+#[derive(Clone, Copy)]
+struct Price {
+    gate: &'static str,
+    arm: Arm,
+    /// How far from its limit the price must read to decide.
+    margin_percent: f64,
+    /// The pairs a write of the gate's mix moves on this arm.
+    pairs_a_write: f64,
+}
+
+const PRICES: [Price; 2] = [
+    Price { gate: "idx_pair_ns_1", arm: Arm::One, margin_percent: 5.0, pairs_a_write: 0.5624 },
+    Price { gate: "idx_pair_ns_4", arm: Arm::Four, margin_percent: 3.0, pairs_a_write: 2.2376 },
+];
+
+impl Price {
+    fn budget(&self, size: &Size) -> Budget {
+        Budget {
+            control_percent: size.budget(PLAIN_LEGS_PERCENT),
+            margin_percent: size.budget(self.margin_percent),
+        }
+    }
+
+    /// The limit a reading leaves the row: two margins over it, up to the next
+    /// 10 ns, and never over the one it has (ADR-0270 D3.3).
+    fn owed(&self, limit: f64, read_ns: f64) -> f64 {
+        if read_ns > 0.0 {
+            let over = read_ns * (100.0 + 2.0 * self.margin_percent) / 100.0;
+            limit.min((over / 10.0).ceil() * 10.0)
+        } else {
+            limit
+        }
+    }
+
+    /// Why the pairs the node counted are not those the mix moves: a corpus or
+    /// a stream that changed under the row.
+    fn off_the_mix(&self, replicates: &[Compared<'_>], size: &Size) -> Option<String> {
+        let budget = size.budget(PAIRS_PERCENT) / 100.0;
+        let read = replicates.iter().map(|r| r.arm.pairs_a_write(Pairs::Counted));
+        let off = |read: &f64| (read / self.pairs_a_write - 1.0).abs() > budget;
+        read.filter(off)
+            .map(|read| {
+                format!(
+                    "{}: {read:.4} pairs a write, the mix moves {}",
+                    self.gate, self.pairs_a_write
+                )
+            })
+            .next()
+    }
+}
+
+/// What a price divides a write's added time by.
+#[derive(Clone, Copy, Debug)]
+enum Pairs {
+    /// The entries the node counted into its indexes; each took one out.
+    Counted,
+    /// Those a leg of this arm would owe for the same writes: a plant's.
+    OwedBy(Arm),
+}
 
 /// What a session runs.
 struct Size {
@@ -265,6 +335,16 @@ impl LegRead {
             return Some(format!("{of}: sqes/submit {read:.1}, under {SQES_PER_SUBMIT_MIN}"));
         }
         None
+    }
+
+    fn pairs_a_write(&self, pairs: Pairs) -> f64 {
+        let acked = &self.report.acked;
+        let writes = acked.documents + acked.indexed.iter().sum::<u64>() + acked.unindexed;
+        let moved = match pairs {
+            Pairs::Counted => self.moved.inserts,
+            Pairs::OwedBy(arm) => arm.owes(acked),
+        };
+        moved as f64 / writes as f64
     }
 
     /// What the index counters lack for a leg of `arm`: the writes the client
@@ -453,18 +533,31 @@ impl fmt::Display for Verdict {
     }
 }
 
+/// How far apart a row's control pair may read, and how far from its bar the
+/// row must read to decide. A row that names one number uses it for both.
+#[derive(Clone, Copy, Debug)]
+struct Budget {
+    control_percent: f64,
+    margin_percent: f64,
+}
+
+impl From<f64> for Budget {
+    fn from(percent: f64) -> Budget {
+        Budget { control_percent: percent, margin_percent: percent }
+    }
+}
+
 /// A row's verdict: the first condition that holds, in this order, decides.
-/// `budget_percent` bounds the control pair and is the margin the reading
-/// must leave its bar by.
-fn verdict(reading: &Reading, bar: Bar, budget_percent: f64) -> Verdict {
-    let budget = budget_percent / 100.0;
+fn verdict(reading: &Reading, bar: Bar, budget: impl Into<Budget>) -> Verdict {
+    let Budget { control_percent, margin_percent } = budget.into();
+    let budget = margin_percent / 100.0;
     let [first, second] = reading.control.samples();
     let read = [first, second, reading.value];
     let missing = !read.iter().all(|value| value.is_finite() && *value > 0.0);
     // A sample missing because its path did not run is told by what did not.
     let missing = missing && reading.short.is_none();
     let fault = reading.fault.clone().or(missing.then(|| "a missing sample".to_owned()));
-    let moved = reading.control.moved(budget_percent);
+    let moved = reading.control.moved(control_percent);
     let margin = bar.margin(reading.value);
     if let Some(why) = fault {
         Verdict::Invalid(why)
@@ -476,37 +569,64 @@ fn verdict(reading: &Reading, bar: Bar, budget_percent: f64) -> Verdict {
         Verdict::Red
     } else if let Some(why) = &reading.lifted {
         Verdict::Void(why.clone())
-    } else if margin <= budget {
+    } else if margin < budget {
         Verdict::Unresolved
     } else {
         Verdict::Pass
     }
 }
 
-/// One replicate as one row reads it: its arm between its two control legs.
+/// One replicate as one row reads it: its arm between its two control legs, a
+/// plant's between one plain leg taken twice.
 struct Compared<'a> {
     control: [&'a LegRead; 2],
     arm: &'a LegRead,
 }
 
-impl Compared<'_> {
-    /// `ops` over the mean of the two control legs'.
-    fn over_control(&self, ops: f64) -> f64 {
-        let [first, second] = self.control.map(|leg| leg.report.ops_per_s);
-        ops / ((first + second) / 2.0)
+impl<'a> Compared<'a> {
+    fn beside_one(plain: &'a LegRead, arm: &'a LegRead) -> Compared<'a> {
+        Compared { control: [plain; 2], arm }
     }
 
-    fn ratio(&self) -> f64 {
+    fn control_ops(&self) -> f64 {
+        let [first, second] = self.control.map(|leg| leg.report.ops_per_s);
+        (first + second) / 2.0
+    }
+
+    /// `ops` over the mean of the two control legs'.
+    fn over_control(&self, ops: f64) -> f64 {
+        ops / self.control_ops()
+    }
+
+    /// The arm's share of the plain rate.
+    fn share(&self) -> f64 {
         self.over_control(self.arm.report.ops_per_s)
+    }
+
+    /// The time of a cell that one pair adds to a write, all in, in ns: no
+    /// number where no pair moved, since there is nothing to divide by.
+    fn pair_ns(&self, pairs: Pairs) -> f64 {
+        let pairs = self.arm.pairs_a_write(pairs);
+        if pairs > 0.0 {
+            let added_s = 1.0 / self.arm.report.ops_per_s - 1.0 / self.control_ops();
+            CELLS.get() as f64 * added_s * 1e9 / pairs
+        } else {
+            f64::NAN
+        }
     }
 }
 
-/// The write rows' estimator: the median over `replicates` of the arm's rate
-/// over its replicate's control. `read_as` is the arm the engagement is read
+/// The price rows' estimator: the median over `replicates` of the arm's price
+/// against its replicate's control. `read_as` is the arm the engagement is read
 /// against, the leg's own but for a plant; `probe` is the control at half as
 /// many connections again, of the same mix: another mix's rate says nothing
-/// of the generator.
-fn reading(replicates: &[Compared<'_>], read_as: Arm, probe: &LegRead, size: &Size) -> Reading {
+/// of the generator. A plant has none: a red stands beside a bound generator.
+fn reading(
+    replicates: &[Compared<'_>],
+    (read_as, pairs): (Arm, Pairs),
+    probe: Option<&LegRead>,
+    size: &Size,
+) -> Reading {
     let legs = || replicates.iter().flat_map(|r| [r.control[0], r.control[1], r.arm]);
     let engaged = |r: &Compared<'_>| {
         let control = r.control.iter().find_map(|leg| leg.short_of(Arm::Zero));
@@ -521,23 +641,26 @@ fn reading(replicates: &[Compared<'_>], read_as: Arm, probe: &LegRead, size: &Si
     let control_ops = over(&|r: &Compared<'_>| r.control[0].report.ops_per_s);
     let generator_cores =
         legs().map(|leg| leg.report.generator_cores).fold(0.0, |most, cores| cores.max(most));
-    let mixed = legs().any(|leg| leg.report.mix != probe.report.mix);
+    let mixed = probe.is_some_and(|probe| legs().any(|leg| leg.report.mix != probe.report.mix));
     let mixed = mixed.then(|| "its legs and its probe ran two mixes".to_owned());
     Reading {
-        fault: mixed.or_else(|| legs().chain([probe]).find_map(LegRead::fault)),
+        fault: mixed.or_else(|| legs().chain(probe).find_map(LegRead::fault)),
         short: replicates.iter().find_map(engaged),
-        // It slows the ratio's control more than its arm.
-        lifted: generator_limit(
-            generator_cores,
-            generator_cpus(),
-            (probe.report.ops_per_s / control_ops - 1.0) * 100.0,
-            size.budget(WRITE_BUDGET_PERCENT),
-        ),
+        // It slows the plain legs more than the arm, so the price reads low.
+        lifted: probe.and_then(|probe| {
+            generator_limit(
+                generator_cores,
+                generator_cpus(),
+                (probe.report.ops_per_s / control_ops - 1.0) * 100.0,
+                size.budget(PLAIN_LEGS_PERCENT),
+            )
+        }),
         lowered: None,
         control: Control::Pair(control),
-        value: over(&|r: &Compared<'_>| r.ratio()),
-        range: [f64::min, f64::max]
-            .map(|pick| replicates.iter().map(Compared::ratio).reduce(pick).unwrap_or(f64::NAN)),
+        value: over(&|r: &Compared<'_>| r.pair_ns(pairs)),
+        range: [f64::min, f64::max].map(|pick| {
+            replicates.iter().map(|r| r.pair_ns(pairs)).reduce(pick).unwrap_or(f64::NAN)
+        }),
     }
 }
 
@@ -570,17 +693,33 @@ fn generator_took(cores: f64, cpus: usize) -> Option<String> {
 struct Log {
     notes: Vec<String>,
     legs: String,
+    /// What the terminal is not shown yet: a price seen before its word is on
+    /// file is one a person could end the run for.
+    held: Option<Held>,
+}
+
+/// A price session's lines so far, and the book its word goes to.
+struct Held {
+    lines: String,
+    book: Book,
 }
 
 impl Log {
+    fn show(&mut self, line: &str) {
+        match &mut self.held {
+            Some(held) => held.lines.extend([line, "\n"]),
+            None => println!("{line}"),
+        }
+    }
+
     fn note(&mut self, line: String) {
-        println!("index-rows: {line}");
+        self.show(&format!("index-rows: {line}"));
         self.notes.push(line);
     }
 
     fn leg(&mut self, what: &str, leg: impl fmt::Display) {
         let line = format!("{what}: {leg}");
-        println!("  {line}");
+        self.show(&format!("  {line}"));
         self.legs.push_str(&line);
         self.legs.push('\n');
     }
@@ -839,7 +978,7 @@ fn order(legs: usize, replicate: usize) -> Vec<usize> {
 /// One replicate of the gate's mix: its two control legs and an arm a gate.
 struct Replicate {
     control: [LegRead; 2],
-    arms: [LegRead; WRITE_GATES.len()],
+    arms: [LegRead; PRICES.len()],
 }
 
 /// Runs `count` replicates. The arms share the first control leg's ops; the
@@ -876,22 +1015,55 @@ struct Row {
     verdict: Verdict,
 }
 
+/// `replicates` as the row at `at` of [`PRICES`] reads them.
+fn compared(replicates: &[Replicate], at: usize) -> Vec<Compared<'_>> {
+    replicates
+        .iter()
+        .map(|r| Compared { control: [&r.control[0], &r.control[1]], arm: &r.arms[at] })
+        .collect()
+}
+
 fn judge(
     replicates: &[Replicate],
     probe: &LegRead,
-    bars: [Bar; WRITE_GATES.len()],
+    bars: [Bar; PRICES.len()],
     size: &Size,
-) -> [Row; WRITE_GATES.len()] {
+) -> [Row; PRICES.len()] {
     std::array::from_fn(|at| {
-        let (gate, arm) = WRITE_GATES[at];
-        let compared: Vec<Compared<'_>> = replicates
-            .iter()
-            .map(|r| Compared { control: [&r.control[0], &r.control[1]], arm: &r.arms[at] })
-            .collect();
-        let reading = reading(&compared, arm, probe, size);
-        let verdict = verdict(&reading, bars[at], size.budget(WRITE_BUDGET_PERCENT));
-        Row { gate, reading, verdict }
+        let price = &PRICES[at];
+        let compared = compared(replicates, at);
+        let mut reading = reading(&compared, (price.arm, Pairs::Counted), Some(probe), size);
+        // An index that did not move as the writes owe is told as that.
+        if reading.short.is_none() {
+            reading.fault = reading.fault.or_else(|| price.off_the_mix(&compared, size));
+        }
+        let verdict = verdict(&reading, bars[at], price.budget(size));
+        Row { gate: price.gate, reading, verdict }
     })
+}
+
+/// Whether a row is undecided and the replicates run once more: on file before
+/// the clock tells it.
+fn once_more(rows: &[Row], gates: &[Gate], log: &mut Log) -> Result<bool, String> {
+    if rows.iter().all(|row| row.verdict != Verdict::Unresolved) {
+        return Ok(false);
+    }
+    log.note("a row reads within its budget of its bar: its replicates run once more".into());
+    if let Some(held) = &mut log.held {
+        held.book.again(rows, gates)?;
+    }
+    Ok(true)
+}
+
+/// The rows after twice the replicates: only an undecided one takes the longer
+/// reading. A red that a second round turned green would be a retry.
+fn settled(mut rows: [Row; PRICES.len()], again: [Row; PRICES.len()]) -> [Row; PRICES.len()] {
+    for (row, again) in rows.iter_mut().zip(again) {
+        if row.verdict == Verdict::Unresolved {
+            *row = again;
+        }
+    }
+    rows
 }
 
 /// What a session read.
@@ -910,37 +1082,46 @@ fn write_session(
     size: &'static Size,
     log: &mut Log,
 ) -> Result<Session, String> {
-    let mut bars = [Bar { side: Side::AtLeast, threshold: 0.0 }; WRITE_GATES.len()];
-    for (bar, (gate, _)) in bars.iter_mut().zip(WRITE_GATES) {
-        *bar = Bar::of(gates, gate)?;
+    let mut bars = [Bar { side: Side::AtMost, threshold: 0.0 }; PRICES.len()];
+    for (bar, price) in bars.iter_mut().zip(PRICES) {
+        *bar = Bar::of(gates, price.gate)?;
     }
     let mut node = Node::up(infinityd, dir, size, log)?;
     let mut read = replicates(&mut node, 0, size.replicates, log)?;
     let probe = node.probe(WriteMix::GATE, log)?;
     let mut rows = judge(&read, &probe, bars, size);
-    if size.replicates > 1 && rows.iter().any(|row| row.verdict == Verdict::Unresolved) {
-        log.note("a row reads within its budget of its bar: its replicates run once more".into());
+    if size.replicates > 1 && once_more(&rows, gates, log)? {
         read.extend(replicates(&mut node, read.len(), size.replicates, log)?);
-        rows = judge(&read, &probe, bars, size);
+        rows = settled(rows, judge(&read, &probe, bars, size));
     }
     let header = RowHeader::of(&read[0].control[0].report.mix);
     log.note(format!(
-        "write overhead: {header}; {CONNECTIONS} connections x {PIPELINE}, closed loop, {CELLS} \
-         cells, {} documents, {} replicates",
+        "index write price: {header}; {CONNECTIONS} connections x {PIPELINE}, closed loop, \
+         {CELLS} cells, {} documents, {} replicates",
         size.documents,
         read.len()
     ));
-    for row in &rows {
+    note_prices(&rows, &read, log);
+    let Pure { faults, paths } = pure_classes(&mut node, log)?;
+    let read_ns = std::array::from_fn(|at| rows[at].reading.value);
+    let smoke = size.noise_percent.is_some();
+    let planted =
+        plants(&mut node, &Plants { bars, read_ns, replicates: &read, paths: &paths, smoke }, log)?;
+    Ok(Session { rows: rows.into(), faults, planted })
+}
+
+/// The prices with their spread, and beside each what a user sees of it.
+fn note_prices(rows: &[Row; PRICES.len()], read: &[Replicate], log: &mut Log) {
+    for (at, row) in rows.iter().enumerate() {
         let Reading { value, control, range: [least, most], .. } = row.reading;
+        let mut shares: Vec<f64> = compared(read, at).iter().map(Compared::share).collect();
         log.note(format!(
-            "{}: {value:.4} of the unindexed rate, {least:.4} to {most:.4} over the replicates, \
-             {control}",
-            row.gate
+            "{}: {value:.1} ns of a cell a pair, {least:.1} to {most:.1} over the replicates, \
+             {control}; {:.4} share of the plain rate, no gate",
+            row.gate,
+            median(&mut shares)
         ));
     }
-    let faults = pure_classes(&mut node, log)?;
-    let planted = plants(&mut node, bars, log)?;
-    Ok(Session { rows: rows.into(), faults, planted })
 }
 
 /// A verdict that was not seen to go red passes nothing: a pass stands only
@@ -952,9 +1133,16 @@ fn withhold(rows: &mut [Row], planted: &[String]) {
     }
 }
 
+/// What the pure classes read: why a leg of theirs is no reading, and a
+/// replicate's path writes with no index and with four.
+struct Pure {
+    faults: Vec<String>,
+    paths: Vec<[LegRead; 2]>,
+}
+
 /// The pure classes: each mix over an indexed namespace against the unindexed
 /// one, printed beside the gate's mix and gated by nothing.
-fn pure_classes(node: &mut Node, log: &mut Log) -> Result<Vec<String>, String> {
+fn pure_classes(node: &mut Node, log: &mut Log) -> Result<Pure, String> {
     let (documents, indexed, unindexed) =
         (WriteMix::DOCUMENTS, WriteMix::INDEXED_PATHS, WriteMix::UNINDEXED_PATHS);
     let mut read = Vec::new();
@@ -977,7 +1165,7 @@ fn pure_classes(node: &mut Node, log: &mut Log) -> Result<Vec<String>, String> {
             .map(|legs| legs[arm].report.ops_per_s / legs[control].report.ops_per_s)
             .collect();
         log.note(format!(
-            "gated by nothing, {}; indexes: {}; {:.4} of the unindexed rate",
+            "{}; indexes: {}; {:.4} share of the plain rate, no gate",
             RowHeader::of(&read[0][arm].report.mix),
             read[0][arm].arm.indexes(),
             median(&mut ratios)
@@ -986,29 +1174,113 @@ fn pure_classes(node: &mut Node, log: &mut Log) -> Result<Vec<String>, String> {
     let faults = read.iter().flatten().filter_map(|leg| {
         leg.fault().or_else(|| leg.short_of(leg.arm)).map(|why| format!("a pure leg: {why}"))
     });
-    Ok(faults.collect())
+    let faults = faults.collect();
+    let paths = read.into_iter().map(|[_, _, _, plain, four, _, _]| [plain, four]).collect();
+    Ok(Pure { faults, paths })
 }
 
-/// The planted reds, read by the rows' own estimator and verdict: whole
-/// documents under eight indexes against the four-index bar, and the
-/// unindexed leg read as the one-index one. The first indexes the twins of
-/// the four-index namespace, so it runs last.
-fn plants(
-    node: &mut Node,
-    bars: [Bar; WRITE_GATES.len()],
-    log: &mut Log,
-) -> Result<Vec<String>, String> {
+/// What the price rows' plants are read from: the limits, the prices the rows
+/// read, and the legs the session has run.
+struct Plants<'a> {
+    bars: [Bar; PRICES.len()],
+    read_ns: [f64; PRICES.len()],
+    replicates: &'a [Replicate],
+    /// Path writes with no index and with four.
+    paths: &'a [[LegRead; 2]],
+    smoke: bool,
+}
+
+impl Plants<'_> {
+    /// Why a planted red read otherwise, by the rows' own estimator and
+    /// verdict. Eight indexes read a pair at four's price, so the divisor is
+    /// what is planted: they are priced by four's pairs, and four by one's.
+    /// The path writes are the sized one.
+    fn judged(&self, [plain, eight]: &[LegRead; 2], log: &mut Log) -> Vec<String> {
+        let by = Pairs::OwedBy;
+        let eight = [Compared::beside_one(plain, eight)];
+        let four: Vec<Compared<'_>> = self
+            .replicates
+            .iter()
+            .map(|r| Compared::beside_one(&r.control[0], &r.arms[1]))
+            .collect();
+        let paths: Vec<Compared<'_>> =
+            self.paths.iter().map(|[plain, four]| Compared::beside_one(plain, four)).collect();
+        let mut faults = vec![
+            self.price("8 indexes by 4's pairs", 1, (&eight, Arm::Eight, by(Arm::Four)), log),
+            self.price("4 indexes by 1's pairs", 0, (&four, Arm::Four, by(Arm::One)), log),
+        ];
+        faults.extend(self.sized(&paths, log));
+        faults.push(unindexed_as_one(plain, self.bars[0], log));
+        faults.into_iter().flatten().collect()
+    }
+
+    /// The path writes beside either row. A smoke's trees are small, so its one
+    /// index costs more a pair than four and the session's price says nothing
+    /// of a sixth: there the share of the four-index row alone is asked.
+    fn sized(&self, paths: &[Compared<'_>], log: &mut Log) -> Vec<Option<String>> {
+        let mut read: Vec<f64> = paths.iter().map(|r| r.pair_ns(Pairs::Counted)).collect();
+        let share = median(&mut read) / self.read_ns[1];
+        let four = PRICES[1].gate;
+        log.note(format!(
+            "path writes under 4 indexes: {share:.3} of {four}, at least {SIZED_SHARE_MIN}"
+        ));
+        if self.smoke {
+            let cheap = share.is_nan() || share < SIZED_SHARE_MIN;
+            return vec![cheap.then(|| {
+                format!(
+                    "planted: path writes must read {SIZED_SHARE_MIN} of {four}, read {share:.3}"
+                )
+            })];
+        }
+        ["path writes, 1 index's row", "path writes, 4 indexes' row"]
+            .into_iter()
+            .enumerate()
+            .map(|(at, what)| self.price(what, at, (paths, Arm::Four, Pairs::Counted), log))
+            .collect()
+    }
+
+    /// A planted price beside the row at `at` of [`PRICES`]: why it is no red.
+    /// It has one plain leg a replicate, so no control, and the row's own
+    /// margin at every size. Its limit is the one this session would leave the
+    /// row: a planted price falls with the tree's, and beside a limit that
+    /// stayed, a gain would read as a harness that is broken (ADR-0270 D2.5).
+    fn price(
+        &self,
+        what: &str,
+        at: usize,
+        (legs, read_as, pairs): (&[Compared<'_>], Arm, Pairs),
+        log: &mut Log,
+    ) -> Option<String> {
+        let price = &PRICES[at];
+        let limit = price.owed(self.bars[at].threshold, self.read_ns[at]);
+        let bar = Bar { threshold: limit, ..self.bars[at] };
+        let reading = reading(legs, (read_as, pairs), None, &PASS);
+        let verdict = verdict(&reading, bar, price.budget(&PASS));
+        let row = Row { gate: price.gate, reading, verdict };
+        let what = format!("{what}, at most {limit:.0} ns");
+        expect(&what, &row, |verdict| *verdict == Verdict::Red, "RED", log)
+    }
+}
+
+/// Runs the plants' own legs and judges them all. The eight index the twins of
+/// the four-index namespace, so they run last.
+fn plants(node: &mut Node, plants: &Plants<'_>, log: &mut Log) -> Result<Vec<String>, String> {
     node.index(Arm::Eight.namespace(), &FIELDS[INDEXED..], node.documents)?;
-    let [eight, unindexed] =
-        decided(node.size, |at| planted(node, at, bars, log), |[eight, _]| eight)?;
-    let mut faults = Vec::new();
-    if eight != Verdict::Red {
-        faults.push(format!("planted: eight indexes must read RED, read {eight}"));
-    }
-    if !matches!(unindexed, Verdict::Vacuous(_)) {
-        faults.push(format!("planted: docs0 read as docs1 must read VACUOUS, read {unindexed}"));
-    }
-    Ok(faults)
+    let slot = node.slot();
+    let legs = [(Arm::Zero, WriteMix::DOCUMENTS, slot), (Arm::Eight, WriteMix::DOCUMENTS, slot)];
+    let legs = node.mirrored(0, legs, log)?;
+    Ok(plants.judged(&legs, log))
+}
+
+/// The unindexed leg read as the one-index one: no index moved, so there is
+/// nothing to divide by and no price.
+fn unindexed_as_one(plain: &LegRead, bar: Bar, log: &mut Log) -> Option<String> {
+    let legs = [Compared::beside_one(plain, plain)];
+    let reading = reading(&legs, (Arm::One, Pairs::Counted), None, &PASS);
+    let verdict = verdict(&reading, bar, PRICES[0].budget(&PASS));
+    let row = Row { gate: PRICES[0].gate, reading, verdict };
+    let vacuous = |verdict: &Verdict| vacuous_for(verdict, ": 0 index inserts");
+    expect("docs0 read as docs1", &row, vacuous, "VACUOUS", log)
 }
 
 /// Reads a plant until its verdict decides, [`Size::plant_readings`] times at
@@ -1027,33 +1299,6 @@ fn decided<T>(
         last = read(at)?;
     }
     Ok(last)
-}
-
-/// One reading of the two plants, in [`plants`]' order.
-fn planted(
-    node: &mut Node,
-    attempt: usize,
-    [one_bar, four_bar]: [Bar; WRITE_GATES.len()],
-    log: &mut Log,
-) -> Result<[Verdict; 2], String> {
-    let (slot, second) = (node.slot(), node.slot());
-    let legs = [
-        (Arm::Zero, WriteMix::DOCUMENTS, slot),
-        (Arm::Eight, WriteMix::DOCUMENTS, slot),
-        (Arm::Zero, WriteMix::DOCUMENTS, second),
-    ];
-    let [first, eight, last] = node.mirrored(attempt, legs, log)?;
-    let probe = node.probe(WriteMix::DOCUMENTS, log)?;
-    let read = |arm, read_as, bar| {
-        let compared = [Compared { control: [&first, &last], arm }];
-        let reading = reading(&compared, read_as, &probe, node.size);
-        (reading.value, verdict(&reading, bar, node.size.budget(WRITE_BUDGET_PERCENT)))
-    };
-    let (value, red) = read(&eight, Arm::Eight, four_bar);
-    log.note(format!("planted, whole documents under 8 indexes: {value:.4}, {red}"));
-    let (_, vacuous) = read(&first, Arm::One, one_bar);
-    log.note(format!("planted, docs0 read as docs1: {vacuous}"));
-    Ok([red, vacuous])
 }
 
 /// A part of the session: the rows of one node, run alone or in turn.
@@ -1151,15 +1396,28 @@ impl Run<'_> {
 }
 
 /// The rows at their gated size, into the report. A part that breaks leaves
-/// its gates unmeasured and the later parts run.
+/// its gates unmeasured and the later parts run. `citable` is the check of the
+/// box, where it lets a row be cited.
 pub(super) fn index_rows(
     flags: &Flags,
     infinityd: &str,
     data_root: &str,
     gates: &[Gate],
+    citable: Option<&EnvGate>,
     m: &mut Measurements,
 ) -> Result<(), String> {
     let parts = Part::of(flags)?;
+    let mut book = match (parts.contains(&Part::Writes), citable) {
+        (true, Some(_)) => Some(Book::open(flags, infinityd)?),
+        (true, None) => {
+            told(
+                "not a citable run: its prices enter no --price-log, no exit counts them".into(),
+                m,
+            );
+            None
+        }
+        (false, _) => None,
+    };
     m.row_open("indexed-corpus");
     m.row_write_amp("n/a (no log: every namespace but the boot row's is in memory)");
     m.note(
@@ -1171,20 +1429,90 @@ pub(super) fn index_rows(
         let generator = generator_beside(part.cells())?;
         let mut log = Log::default();
         log.note(format!("{}: generator on CPUs {generator}", part.name()));
-        let ended = run.part(part, &mut log);
-        for note in log.notes {
-            m.note(note);
+        let after = || citable.and_then(EnvGate::disturbed);
+        one_part(part, &mut book, gates, log, |log| run.part(part, log), after, m)?;
+    }
+    Ok(())
+}
+
+/// One part into the report. The price rows are not read where the book shuts
+/// one, and are written to it; `after` reads the box once the legs ended, and
+/// what it names takes the word of any part's session.
+fn one_part(
+    part: Part,
+    book: &mut Option<Book>,
+    gates: &[Gate],
+    mut log: Log,
+    read: impl FnOnce(&mut Log) -> Result<Session, String>,
+    after: impl FnOnce() -> Option<String>,
+    m: &mut Measurements,
+) -> Result<(), String> {
+    let prices = part == Part::Writes;
+    if prices && book.as_ref().is_some_and(|book| refused(book, gates, m)) {
+        return Ok(());
+    }
+    let read = |log: &mut Log| {
+        let mut session = read(log)?;
+        if let Some(why) = after() {
+            disturbed(&mut session, &why);
         }
-        m.raw_section(&format!("indexed rows, {}, a line a leg", part.name()), &log.legs);
-        match ended {
-            Ok(session) => publish(&session, m),
-            Err(why) => {
-                println!("index-rows-verdict: {}: INVALID ({why})", part.name());
-                m.fail(format!("indexed rows, {}: INVALID ({why})", part.name()));
+        Ok(session)
+    };
+    let ended = match book.take_if(|_| prices) {
+        Some(kept) => {
+            let (kept, ended) = on_file(kept, gates, &mut log, read, |lines| print!("{lines}"))?;
+            *book = Some(kept);
+            ended
+        }
+        None => read(&mut log),
+    };
+    for note in log.notes {
+        m.note(note);
+    }
+    m.raw_section(&format!("indexed rows, {}, a line a leg", part.name()), &log.legs);
+    match ended {
+        Ok(session) => {
+            publish(&session, m);
+            if prices {
+                count(&session, gates, book.as_ref(), m)?;
             }
+        }
+        Err(why) => {
+            println!("index-rows-verdict: {}: INVALID ({why})", part.name());
+            m.fail(format!("indexed rows, {}: INVALID ({why})", part.name()));
         }
     }
     Ok(())
+}
+
+/// A session of the price rows, from its line in the book to its word there:
+/// nothing it reads is given to `show` between the two.
+fn on_file(
+    mut book: Book,
+    gates: &[Gate],
+    log: &mut Log,
+    read: impl FnOnce(&mut Log) -> Result<Session, String>,
+    show: impl FnOnce(&str),
+) -> Result<(Book, Result<Session, String>), String> {
+    book.begin()?;
+    println!("index-rows: no figure is shown before its word is in --price-log");
+    log.held = Some(Held { lines: String::new(), book });
+    let ended = read(log);
+    let Held { lines, mut book } = log.held.take().ok_or("the session's book is gone")?;
+    if let Ok(session) = &ended {
+        book.end(session, gates)?;
+    }
+    show(&lines);
+    Ok((book, ended))
+}
+
+/// Takes every word from a session under which the box did not stay as it was
+/// checked, a red's too. Its plants say nothing of the harness then.
+fn disturbed(session: &mut Session, why: &str) {
+    for row in &mut session.rows {
+        row.verdict = Verdict::Void(why.to_owned());
+    }
+    session.faults.append(&mut session.planted);
 }
 
 /// A session's verdicts into the report. A gate's key is set by a verdict
@@ -1210,6 +1538,53 @@ fn publish(session: &Session, m: &mut Measurements) {
         println!("index-rows-verdict: {fault}");
         m.fail(fault.clone());
     }
+}
+
+/// A price row that its earlier passes shut is not read again, nor the other
+/// beside it: an exit reads both on one server binary, which will be another.
+fn refused(book: &Book, gates: &[Gate], m: &mut Measurements) -> bool {
+    let shut = PRICES.map(|price| book.standing(price.gate, gates).err());
+    if shut.iter().all(Option::is_none) {
+        return false;
+    }
+    for (price, shut) in PRICES.iter().zip(shut) {
+        let why =
+            shut.map_or_else(|| "beside a shut row".to_owned(), |why| format!("SHUT ({why})"));
+        let line = format!("{}: not read, {why}", price.gate);
+        println!("index-rows-verdict: {line}");
+        m.fail(line);
+    }
+    true
+}
+
+/// What a pass leaves its limit, and how the rows stand after the session.
+fn count(
+    session: &Session,
+    gates: &[Gate],
+    book: Option<&Book>,
+    m: &mut Measurements,
+) -> Result<(), String> {
+    for (price, row) in PRICES.iter().zip(&session.rows) {
+        let limit = Bar::of(gates, price.gate)?.threshold;
+        let owed = price.owed(limit, row.reading.value);
+        if row.verdict == Verdict::Pass && owed < limit {
+            told(format!("LIMIT OWED {} {owed:.0}", price.gate), m);
+        }
+    }
+    let Some(book) = book else { return Ok(()) };
+    for price in PRICES {
+        let stands = match book.standing(price.gate, gates) {
+            Ok(passes) => format!("{passes} of {} passes", passes::ASKED),
+            Err(why) => format!("SHUT ({why})"),
+        };
+        told(format!("{} stands at {stands}", price.gate), m);
+    }
+    Ok(())
+}
+
+fn told(line: String, m: &mut Measurements) {
+    println!("index-rows: {line}");
+    m.note(line);
 }
 
 fn source(gate: &str) -> String {

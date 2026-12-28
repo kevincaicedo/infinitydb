@@ -1382,6 +1382,58 @@ mod tests {
         shows(&mut cx, [1, 9, 4]);
     }
 
+    /// The node's `everysec` age is its oldest cell's, subtracted by whoever
+    /// answers from the mark that cell published, and the maximum is never
+    /// under it. Both lines are there on a node with no board.
+    #[test]
+    fn info_persistence_folds_the_cells_everysec_ages() {
+        let mut cx = ConnCx::try_default().expect("fixture cache allocation");
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        // The answering cell's clock stands at its origin, Unix 5,000 ms.
+        cx.node.wall_anchor.set((0, 5_000));
+        let mut shows = |cx: &mut ConnCx, want: [u64; 2]| {
+            let text = run(cx, &mut store, &[b"INFO", b"persistence"]);
+            let text = String::from_utf8(text).expect("ascii");
+            let names = ["everysec_uncovered_age_ms:", "everysec_uncovered_age_ms_max:"];
+            let read = names.map(|name| {
+                let value = text.lines().find_map(|line| line.strip_prefix(name));
+                value.unwrap_or_else(|| panic!("no {name} in {text}")).parse::<u64>()
+            });
+            assert_eq!(read, want.map(Ok));
+        };
+        shows(&mut cx, [0, 0]);
+        let board = std::sync::Arc::new(crate::control::MemoryBoard::new(3));
+        *cx.node.memory_board.borrow_mut() = Some(std::sync::Arc::clone(&board));
+        // What a cell says by its own clock, whose origin is another instant.
+        let says = |cx: &ConnCx, cell: u16, oldest_unix_ms: Option<u64>, age_ms_max: u64| {
+            let answering = (cx.node.cell.replace(cell), cx.node.wall_anchor.get());
+            cx.node.wall_anchor.set((0, 4_000));
+            let since = |at: u64| inf_foundation::time::Nanos::from_millis(at - 4_000);
+            let oldest = oldest_unix_ms.map(since);
+            cx.node.publish_everysec_mark(crate::durable::EverysecMark { oldest, age_ms_max });
+            cx.node.cell.set(answering.0);
+            cx.node.wall_anchor.set(answering.1);
+        };
+        shows(&mut cx, [0, 0]);
+        says(&cx, 1, Some(4_300), 0);
+        shows(&mut cx, [700, 700]);
+        says(&cx, 2, Some(4_100), 40);
+        shows(&mut cx, [900, 900]);
+        says(&cx, 2, None, 950);
+        shows(&mut cx, [700, 950]);
+        // A peer whose clock runs ahead of the answering cell's reads 0.
+        says(&cx, 1, Some(5_001), 0);
+        shows(&mut cx, [0, 950]);
+        // The first millisecond of a clock that starts at 0 is an instant.
+        board.slot(1).publish_everysec(Some(0), 0);
+        shows(&mut cx, [4_999, 4_999]);
+        board.slot(1).publish_everysec(None, 0);
+        shows(&mut cx, [0, 950]);
+    }
+
     /// The node's count of discarded frames is its cells' sum, whichever cell
     /// answers, and 0 where nothing is durable.
     #[test]
@@ -1962,6 +2014,14 @@ mod tests {
             "tiering_stall_seals",
             // No table, no file that a long record holds.
             "tiering_long_kept",
+            // No table, no emptied file that waits for a landing.
+            "tiering_disk_waiting_bytes",
+            // No boot of one gave a stored record an extent.
+            "tiering_long_to_extent",
+            // Nor one whose dead bytes a crash left uncounted.
+            "tiering_measured_bytes",
+            "tiering_measure_passed",
+            "tiering_measure_disagreed",
             // M4.5-S30 (ADR-0085 D6): no table, no promotion path — the
             // read-promotion observables and the filter's L5 term read
             // zero for the same structural reason.
@@ -2127,6 +2187,24 @@ mod tests {
         let text =
             String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"persistence"])).expect("ascii");
         assert!(text.contains("log_admission_busy:31260000"), "{text}");
+    }
+
+    /// The checkpoints that disk pressure began show in `INFO persistence`, with
+    /// what is left of the pause to the next (ADR-0236 A2.3).
+    #[test]
+    fn info_persistence_renders_the_pressure_checkpoints() {
+        let mut cx = ConnCx::try_default().expect("fixture cache allocation");
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let stats = crate::ckpt::PressureStats { requests: 7, attempts: 5, aborts: 2, wait_ms: 31 };
+        cx.node.ckpt_pressure.set(stats);
+        let text =
+            String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"persistence"])).expect("ascii");
+        let want = "ckpt_pressure_requests:7\r\nckpt_pressure_attempts:5\r\n\
+                    ckpt_pressure_aborts:2\r\nckpt_pressure_wait_ms:31\r\n";
+        assert!(text.contains(want), "{text}");
     }
 
     /// v0.4.0-alpha RSS-attribution gauges: the recycle-pool residency

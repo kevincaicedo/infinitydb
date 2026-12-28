@@ -1046,6 +1046,7 @@ pub(crate) fn record_receipt(cold: &ColdReads, completion: Completion, now_us: u
         | CompletionResult::Sent { .. }
         | CompletionResult::LogWritten
         | CompletionResult::Synced
+        | CompletionResult::TierOpened { .. }
         | CompletionResult::Closed) => panic!("a tier read completed as {other:?}"),
     };
     cold.record_completion(completion.token, outcome, now_us)

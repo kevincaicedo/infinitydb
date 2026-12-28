@@ -41,6 +41,7 @@ fn timed(size: &Size, ask: Ask, offered: u64, connections: usize) -> Leg {
         connections,
         placement: crate::load::split::Placement::Balance,
         timed: true,
+        turns: crate::m45rows::ql_load::Turns::Alike,
         writes: None,
         duration: size.leg,
     }

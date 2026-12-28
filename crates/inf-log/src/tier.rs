@@ -39,7 +39,7 @@ use crate::record::NsId;
 
 mod round;
 
-pub use round::{OpState, RoundEffect, RoundEffects, TierOpView, TierRound};
+pub use round::{OpState, RoundEffect, RoundEffects, TierBarrier, TierOp, TierOpView, TierRound};
 pub(crate) use round::{
     PlannedWrites, PooledWindow, Reservation, WindowKind, WindowNeeds, WindowPool,
 };
@@ -776,6 +776,15 @@ impl<F: SegmentFs> TierWriter<F> {
     /// unsealed on disk (no footer or a torn one): no unit names it, and
     /// the next boot removes it (ADR-0247 D4.3).
     pub fn seal(mut self, reason: SealReason) -> Result<(SealOutcome, F::File), TierWriteFailure> {
+        self.write_footer(reason)?;
+        self.seal_barrier()
+    }
+
+    /// The seal's writes: the last frames, then the footer block. A refused
+    /// one leaves the writer whole, and the same call again writes the same
+    /// bytes at the same positions, so a seal refused for space is asked
+    /// again once there is some.
+    pub(crate) fn write_footer(&mut self, reason: SealReason) -> Result<(), TierWriteFailure> {
         self.flush_batch().map_err(TierWriteFailure::Write)?;
         if self.tail_fill > 0 {
             self.write_tail_frame().map_err(TierWriteFailure::Write)?;
@@ -802,6 +811,11 @@ impl<F: SegmentFs> TierWriter<F> {
         }
         self.file.write_at(footer_at, footer).map_err(TierWriteFailure::Write)?;
         self.device_bytes += TIER_FOOTER_BYTES as u64;
+        Ok(())
+    }
+
+    /// The seal's barrier, behind [`write_footer`](Self::write_footer).
+    pub(crate) fn seal_barrier(mut self) -> Result<(SealOutcome, F::File), TierWriteFailure> {
         if inf_foundation::fault::fire(crate::fault::TIER_FSYNC_ERR) {
             // fsync-fail-stop-allow: tier_fsync_err injection (seal): constructs and returns typed
             return Err(TierWriteFailure::Fsync(crate::fault::injected(
@@ -1021,7 +1035,7 @@ impl<F: SegmentFs> TierWriter<F> {
         if self.tail_fill > 0 {
             self.stage_tail_frame_queued(round, pool, writes);
         }
-        round.push_barrier(self.queued_fd());
+        round.push_barrier(TierBarrier::File(self.queued_fd()));
         round.push_effect(RoundEffect::DurableTo { data_len: self.data_len });
     }
 
@@ -1047,7 +1061,7 @@ impl<F: SegmentFs> TierWriter<F> {
         encode_tier_footer(pool.staging_mut(&window).frame_mut(), self.data_len, reason);
         round.push_write(self.queued_fd(), writes.next(footer_at), window, 1);
         self.device_bytes += TIER_FOOTER_BYTES as u64;
-        round.push_barrier(self.queued_fd());
+        round.push_barrier(TierBarrier::File(self.queued_fd()));
         QueuedSeal {
             outcome: SealOutcome {
                 data_len: self.data_len,
@@ -1415,7 +1429,7 @@ mod tests {
             inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0));
         let mut round = TierRound::new(&census).expect("the holders");
         for _ in 0..=crate::limits::TIER_ROUND_BARRIERS_MAX {
-            round.push_barrier(0);
+            round.push_barrier(TierBarrier::File(0));
         }
     }
 

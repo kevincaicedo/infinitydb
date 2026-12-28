@@ -804,6 +804,8 @@ pub struct NodeState {
     /// ADR-0221 D3: MAINTAIN slices that found a checkpoint due and no
     /// place for its begin marker (cell scope).
     pub ckpt_begins_unplaced: Cell<u64>,
+    /// The checkpoints that a tiered table's disk pressure began (cell scope).
+    pub ckpt_pressure: Cell<crate::ckpt::PressureStats>,
     /// ADR-0221 D3: attempts that began at an ended attempt's marker.
     pub ckpt_marker_reuses: Cell<u64>,
     /// The publication gate and the footer's sync (ADR-0221 D2, D6).
@@ -880,6 +882,11 @@ pub struct NodeState {
     /// the same seam).
     #[cfg(feature = "doc")]
     pub json_ingest_buf: RefCell<Vec<u8>>,
+    /// Commands the planted zero-index tax ran (`inf_canary_zero_index_tax`,
+    /// its build alone), cumulative per boot, population this cell: the
+    /// plant's engagement, read by a bench's handle and by `INFO`.
+    #[cfg(inf_canary_zero_index_tax)]
+    pub(crate) zero_index_tax: Cell<u64>,
     /// Present only around an admitted durable JSON write. Presence is the
     /// capture flag and carries the exact aggregate/single-record limits,
     /// so stale limits without capture are unrepresentable (ADR-0043 D8).
@@ -1059,6 +1066,21 @@ impl NodeInfo {
         let board = board.as_ref()?;
         board.slot(self.cell.get()).publish(gauges);
         Some(board.totals())
+    }
+
+    /// Publish this cell's `everysec` mark to the node board as a wall
+    /// instant (ADR-0263 D3).
+    pub(crate) fn publish_everysec_mark(&self, mark: crate::durable::EverysecMark) {
+        if let Some(board) = self.memory_board.borrow().as_ref() {
+            let oldest_unix_ms = mark.oldest.map(|since| wall_ms(self, since));
+            board.slot(self.cell.get()).publish_everysec(oldest_unix_ms, mark.age_ms_max);
+        }
+    }
+
+    /// The node's `everysec` ages at `now`; both 0 on a node with no board.
+    pub(crate) fn everysec_ages(&self, now: Nanos) -> crate::control::EverysecAges {
+        let board = self.memory_board.borrow();
+        board.as_ref().map(|board| board.everysec_ages(wall_ms(self, now))).unwrap_or_default()
     }
 
     /// Add the document pools that are owned once per cell rather than once

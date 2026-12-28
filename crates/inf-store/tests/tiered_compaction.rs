@@ -218,6 +218,13 @@ impl Rig {
                         self.maintain();
                     }
                 }
+                CompactionWork::Measure { file_id, addr, len } => {
+                    let bytes = self
+                        .read_cold(addr.to_raw(), usize::try_from(len).expect("fits"))
+                        .expect("chunk readable");
+                    let applied = self.table.measure_apply(file_id, addr, &bytes);
+                    budget = if applied.need > 0 { applied.need } else { PAGE * 2 };
+                }
                 CompactionWork::Idle => break,
             }
         }
@@ -285,7 +292,7 @@ impl Rig {
     fn assert_byte_exact_identity(&self) {
         for f in self.table.live_set().files() {
             assert!(f.dead_bytes <= f.data_len, "dead within file bytes");
-            if f.byte_exact {
+            if f.is_byte_exact() {
                 let live: u64 = self
                     .model
                     .iter()
@@ -416,7 +423,7 @@ fn copy_forward_relocates_live_verbatim_and_finalizes() {
         .expect("still tracked until retirement")
         .clone();
     assert!(f.is_dead(), "fully scanned means fully dead");
-    assert!(f.byte_exact, "finalization heals byte exactness");
+    assert!(f.is_byte_exact(), "finalization heals byte exactness");
     assert_eq!(f.dead_bytes, f.data_len);
 
     // Every record — including relocated ones — still serves, with its
@@ -756,7 +763,7 @@ fn pressure_widens_the_trigger() {
         CompactionWork::Read { file_id, .. } => {
             assert_eq!(file_id, first.id, "pressure picks the highest dead ratio");
         }
-        CompactionWork::Idle => panic!("pressure widens eligibility to any dead bytes"),
+        work => panic!("pressure widens eligibility to any dead bytes: {work:?}"),
     }
 }
 
@@ -832,9 +839,7 @@ fn publish_c0(rig: &mut Rig, under_the_walk: impl FnOnce(&mut Rig)) {
             break;
         }
     }
-    for f in rig.table.live_set().files() {
-        writer.append_live_set(NS.0, f.id, f.data_len, f.dead_bytes, f.byte_exact).expect("0x04");
-    }
+    write_live_set(&mut writer, NS, &rig.table);
     writer.finish().expect("finish");
     rig.table.end_ckpt_walk();
     rig.table.flush_commit_seal(&mut rig.flush).expect("the commit's seal");
@@ -915,6 +920,55 @@ fn crash_and_boot(rig: Rig) -> (MemFs, TieredTable, TierFlush<MemFs>) {
     replay_tail(&mut ks, &mut spill, &tail);
     let (flush, _handles) = handed(finish_boot(&mut ks, &mut spill, NS));
     (fs, take_table(&mut ks, NS), flush)
+}
+
+/// Deletes between a checkpoint and a `SIGKILL` leave the boot their places and
+/// no lengths. The files they emptied by half count a floor (ADR-0058 A1.2): too
+/// little for the dead-ratio arm, and enough for a table under disk pressure,
+/// which takes the one with the most slots gone first, and leaves a file that
+/// nobody deleted from. The next landing gives both back. Red under
+/// `inf_canary_replay_floor_left_out`: pressure finds nothing dead.
+#[test]
+fn under_pressure_a_table_takes_back_the_files_a_crash_left_half_dead() {
+    let mut rig = Rig::new();
+    fill_cold(&mut rig, 4500);
+    publish_c0(&mut rig, |_| {});
+    rig.tail.clear();
+    let files = rig.table.live_set().files().to_vec();
+    let [third, half, whole] = [&files[0], &files[1], &files[2]];
+    for (file, share) in [(third, 3), (half, 2)] {
+        let held = keys_in_file(&rig, file.base, file.data_len);
+        for key in held.iter().step_by(share) {
+            rig.del(key);
+        }
+    }
+    let model = rig.model.clone();
+    let (fs, table, flush) = crash_and_boot(rig);
+    let mut rig = Rig {
+        table,
+        fs,
+        flush,
+        model,
+        tail: Vec::new(),
+        begun: false,
+        emit_origins: true,
+        verify_versions: false,
+    };
+    match rig.table.compaction_work(&rig.flush, false, PAGE) {
+        CompactionWork::Measure { file_id, .. } => assert_eq!(file_id, half.id, "most slots gone"),
+        work => panic!("a floor is no half: it is counted before it is copied: {work:?}"),
+    }
+    match rig.table.compaction_work(&rig.flush, true, PAGE) {
+        CompactionWork::Read { file_id, .. } => assert_eq!(file_id, half.id, "most slots gone"),
+        work => panic!("UNSEEN: pressure finds nothing dead after a crash: {work:?}"),
+    }
+    let (relocated, scanned, _) = rig.compact_burst(true, 4096);
+    assert!(relocated > 0, "VACUOUS: nothing lived in them");
+    assert!(scanned >= 2, "both files were read whole: {scanned}");
+    let retired = rig.publish_cycle(2);
+    assert!(retired.contains(&third.id) && retired.contains(&half.id), "given back: {retired:?}");
+    assert!(!retired.contains(&whole.id), "nobody deleted from file {}", whole.id);
+    rig.audit();
 }
 
 /// Recovers the D9 scenario and checks slot exactness. With markers:

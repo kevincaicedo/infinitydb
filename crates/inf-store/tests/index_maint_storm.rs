@@ -34,8 +34,9 @@ use inf_store::KeyHasher;
 use inf_store::NoSpill;
 use inf_store::{
     AttachState, BackfillBudget, EvictBudget, EvictionPolicy, ExpiryBudget, IndexId, IndexKeyBuf,
-    IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, NsId, OrderedCursor, PathMutation,
-    PressureConfig, SetOptions, StoreConfig, TrimAllowance, WriteClass, index_key_encode,
+    IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, NsId, OrderedCursor,
+    OrderedMapMemory, PathMutation, PressureConfig, SetOptions, StoreConfig, TrimAllowance,
+    WriteClass, index_key_encode,
 };
 
 // ---- deterministic driver ---------------------------------------------------
@@ -924,7 +925,9 @@ fn replay_of_an_earlier_builds_log_keeps_every_entry() {
 /// share, so every tree has reserved when the admit refuses: forty tags need
 /// more leaves than `$.tags[*]`'s first chunk owns, and the chunk goes back.
 /// The write fails typed at its admit; the document, every tree, its chunks
-/// and the accounting are as before, and the bracket commits cleanly.
+/// and the accounting are as before, but that a table of a pool's chunks which
+/// the need made larger stays, once however often the write is refused; and
+/// the bracket commits cleanly.
 #[test]
 fn reservation_refusal_is_typed_and_mutates_nothing() {
     use inf_foundation::fault::{self, FaultSpec};
@@ -943,10 +946,11 @@ fn reservation_refusal_is_typed_and_mutates_nothing() {
     });
     let trees_before: Vec<_> =
         INDEXES.iter().map(|&(id, ..)| tree_entries(&ks, ns, IndexId(id))).collect();
-    let memory_before: Vec<_> = INDEXES
-        .iter()
-        .map(|&(id, ..)| ks.idx_tree(ns, IndexId(id)).expect("attached").memory())
-        .collect();
+    let memory = |ks: &Keyspace| -> Vec<(u64, OrderedMapMemory)> {
+        let tree = |id| ks.idx_tree(ns, IndexId(id)).expect("attached");
+        INDEXES.iter().map(|&(id, ..)| (tree(id).chunks(), tree(id).memory())).collect()
+    };
+    let memory_before = memory(&ks);
     let counters_before = ks.idx_counters_total();
     let used_before = ks.used_bytes();
 
@@ -954,23 +958,41 @@ fn reservation_refusal_is_typed_and_mutates_nothing() {
     let doc2 = format!(r#"{{"price":6.5,"name":"post","qty":2,"tags":[{}]}}"#, tags.join(","));
     let doc2 = parse(&doc2);
     let doc2 = CanonicalDoc::validate(&doc2).expect("canonical fixture");
-    fault::arm(inf_store::fault::IDX_RESERVE_REFUSE, FaultSpec::Nth(4));
-    let refused = bracketed(&mut ks, ns, &[b"doc:new".as_slice()], None, |s| {
-        s.json_set(b"doc:new", &doc2, Default::default(), now)
-    });
-    let reached = fault::occurrences(inf_store::fault::IDX_RESERVE_REFUSE);
-    fault::disarm(inf_store::fault::IDX_RESERVE_REFUSE);
-    let refusal = inf_store::IdxMaintRefusal::ReserveMemory;
-    assert_eq!(refused.map(drop), Err(inf_store::OpError::IndexMaintenance(refusal)));
-    assert!(reached >= 4, "VACUOUS: the point was reached at {reached} tree(s), not four");
+    let refuse = |ks: &mut Keyspace| {
+        fault::arm(inf_store::fault::IDX_RESERVE_REFUSE, FaultSpec::Nth(4));
+        let refused = bracketed(ks, ns, &[b"doc:new".as_slice()], None, |s| {
+            s.json_set(b"doc:new", &doc2, Default::default(), now)
+        });
+        let reached = fault::occurrences(inf_store::fault::IDX_RESERVE_REFUSE);
+        fault::disarm(inf_store::fault::IDX_RESERVE_REFUSE);
+        let refusal = inf_store::IdxMaintRefusal::ReserveMemory;
+        assert_eq!(refused.map(drop), Err(inf_store::OpError::IndexMaintenance(refusal)));
+        assert!(reached >= 4, "VACUOUS: the point was reached at {reached} tree(s), not four");
+    };
+    refuse(&mut ks);
 
     // Refused at the admit, before the record: document absent, trees, their
     // chunks and the accounting all unchanged.
     assert!(ks.db_mut(0).get(b"doc:new", now).is_none());
     for (i, &(id, ..)) in INDEXES.iter().enumerate() {
         assert_eq!(tree_entries(&ks, ns, IndexId(id)), trees_before[i], "tree {id} unchanged");
-        let memory = ks.idx_tree(ns, IndexId(id)).expect("attached").memory();
-        assert_eq!(memory, memory_before[i], "tree {id}: what the admit took is back");
+        let ((chunks, before), (left, after)) = (&memory_before[i], memory(&ks)[i]);
+        let held = |of: &OrderedMapMemory| (of.slack_bytes, of.entries);
+        assert_eq!(
+            (left, held(&after)),
+            (*chunks, held(before)),
+            "tree {id}: what it took is back"
+        );
+        // Forty inserts ask for ten chunks of a pool at most: whole headers,
+        // sixteen of them, so neither a chunk nor the heap's heads.
+        for (was, is, header) in [
+            (before.leaf_bytes, after.leaf_bytes, 24),
+            (before.internal_bytes, after.internal_bytes, 24),
+            (before.heap_bytes, after.heap_bytes, 40),
+        ] {
+            let kept = is - was;
+            assert!(kept % header == 0 && kept <= 16 * header, "tree {id}: {kept} B kept");
+        }
     }
     let counters = ks.idx_counters_total();
     let took = counters.reserve_chunks - counters_before.reserve_chunks;
@@ -978,7 +1000,13 @@ fn reservation_refusal_is_typed_and_mutates_nothing() {
     assert_eq!(counters.reserve_refused, counters_before.reserve_refused + 1, "counted");
     assert_eq!(counters.degraded_trips, counters_before.degraded_trips, "nothing degraded");
     assert_eq!(counters.maint_inserts, counters_before.maint_inserts, "nothing inserted");
-    assert_eq!(ks.used_bytes(), used_before, "accounting unchanged");
+    let memory_after = memory(&ks);
+    let bytes =
+        |of: &[(u64, OrderedMapMemory)]| of.iter().map(|(_, m)| m.total_bytes()).sum::<u64>();
+    let kept = bytes(&memory_after) - bytes(&memory_before);
+    assert_eq!(ks.used_bytes(), used_before + kept, "accounting: the tables kept and no more");
+    refuse(&mut ks);
+    assert_eq!(memory(&ks), memory_after, "a second refusal kept more than the first");
 
     // The bracket closed cleanly — the next mutation maintains normally.
     bracketed(&mut ks, ns, &[b"doc:new".as_slice()], None, |s| {

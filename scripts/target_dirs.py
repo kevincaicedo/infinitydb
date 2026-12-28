@@ -51,6 +51,9 @@ or review hold the rest:
   pass-through  a harness passing its own running target directory: review
   config        a cargo config file below the checkout, read only by a call
                 from under it, or a line that writes or names one: review
+  other         no setting of a checkout's build: another program's --target, or
+                CARGO_HOME read or set inside an image, and no other name of the
+                list: review holds the rest
   comment       a comment that states the rule: the text starts with # or //
 
 Usage: python3 -I scripts/target_dirs.py [<checkout> [<table>]] (default: the
@@ -76,7 +79,7 @@ SKIPPED = ["*.md", "scripts/target-root.sh", "scripts/check-scripts-selftest.sh"
 PATHSPECS = ["."] + [f":(exclude){path}" for path in SKIPPED]
 CONFIGS = [":(glob)**/.cargo/config", ":(glob)**/.cargo/config.toml"]
 KINDS = ["export", "root", "kept", "per-run", "fresh", "triple", "pass-through", "config",
-         "comment"]
+         "other", "comment"]
 TOKEN = "target-dirs census"
 
 
@@ -133,6 +136,8 @@ def read_table(path):
                  "root": "$TARGET_ROOT" in body or "a root row's text holds $TARGET_ROOT",
                  "fresh": "target_root_cargo_fresh" in body
                           or "a fresh row's text holds target_root_cargo_fresh",
+                 "other": all(name in ("--target", "CARGO_HOME") for name in NAMES if name in body)
+                          or "an other row's text names --target or CARGO_HOME alone",
                  "comment": body.startswith(("#", "//"))
                             or "a comment row's text starts with # or //",
                  "config": body != "" or int(count) == 1

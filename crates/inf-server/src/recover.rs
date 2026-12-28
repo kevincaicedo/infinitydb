@@ -76,6 +76,7 @@ use crate::durable::DurableConfig;
 
 mod frame_walk;
 mod hand_over;
+mod long_records;
 mod section_walk;
 mod tier_map;
 mod unattested;
@@ -527,8 +528,8 @@ pub const RECOVERY_UNITS: [RecoveryUnit; UNIT_PHASES] = [
         phase: UnitPhase::Ick,
         entry: UnitEntry::Section,
         budgeted: true,
-        unit: "one record with its settle reads, one checkpoint entry, one demote step's flush, \
-               or one index-sidecar section whole",
+        unit: "one record with its settle reads or the extent of one too long for the ring, one \
+               checkpoint entry, one demote step's flush, or one index-sidecar section whole",
     },
     RecoveryUnit {
         phase: UnitPhase::CkptEnd,
@@ -540,7 +541,8 @@ pub const RECOVERY_UNITS: [RecoveryUnit; UNIT_PHASES] = [
         phase: UnitPhase::Replay,
         entry: UnitEntry::Frame,
         budgeted: true,
-        unit: "one record with its settle reads, or one demote step's flush",
+        unit: "one record with its settle reads or the extent of one too long for the ring, or \
+               one demote step's flush",
     },
     RecoveryUnit {
         phase: UnitPhase::Audit,
@@ -572,7 +574,8 @@ pub const RECOVERY_UNITS: [RecoveryUnit; UNIT_PHASES] = [
         budgeted: true,
         unit: "one parked replay death stamped, one listed or quarantined extent id seeded, one \
                revive rename, one probe group the ticket rebuild scans, with the slot it returns \
-               settled, or one machine's hand-over with its drain's seal",
+               settled, or one machine's hand-over with its drain's seal and its extents' \
+               directories synced",
     },
     RecoveryUnit {
         phase: UnitPhase::Reconcile,
@@ -1062,6 +1065,11 @@ pub struct Recovery<F: SegmentFs> {
     /// flush pipeline + open sealed-file handles + the extent sweep
     /// seed — installed into the plane's tier state at completion.
     recovered_tiers: Vec<RecoveredTierNs<F>>,
+    /// The checkpoint the tier maps were made for, 0 with none: it names the
+    /// extents this start makes. `None` until there is a map.
+    mapped_ckpt: Option<u64>,
+    /// The records the handed-over namespaces left in extents of this start.
+    moved: Vec<long_records::MovedRecords>,
     /// Replay has ended: set once by `end_replay`, at the finish step
     /// that declines the lift; its debug assertion that replay ends once
     /// reads it.
@@ -1136,7 +1144,8 @@ impl<F: SegmentFs> RecoveringTiers<F> {
 
 /// The recovery step budget's charge for a machine's drained boot I/O
 /// (ADR-0174 R10; D6's gauge): its tier writes at [`tier_write_charge`],
-/// and the settle reads and walked bytes at the store's prices, which its
+/// its extents' file calls at the tier map's price, and the settle reads
+/// and walked bytes at the store's prices, which its
 /// end settle walk yields on
 /// ([`settle_charge_bytes`](inf_store::ReplayWork::settle_charge_bytes)).
 /// Saturating: a yield test and a gauge, never an account that balances.
@@ -1145,7 +1154,9 @@ fn boot_io_charge(work: inf_store::ReplayWork) -> u64 {
         // The planted canary charges no boot I/O to the step budget.
         return 0;
     }
-    tier_write_charge(work.tier_bytes, work.barriers).saturating_add(work.settle_charge_bytes())
+    tier_write_charge(work.tier_bytes, work.barriers)
+        .saturating_add(work.settle_charge_bytes())
+        .saturating_add(work.file_ops.saturating_mul(crate::limits::BOOT_FILE_OP_CHARGE_BYTES))
 }
 
 /// A boot's tier writes at the step budget's prices (ADR-0174 A1.2): bytes
@@ -1249,6 +1260,8 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             last_unit: UnitPhase::Start,
             step_work: 0,
             recovered_tiers: Vec::new(),
+            mapped_ckpt: None,
+            moved: Vec::new(),
             tier_replay_checked: false,
             #[cfg(feature = "doc")]
             sidecar: None,
@@ -1457,7 +1470,17 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         }
         self.stats.budget_asks = self.stats.budget_asks.saturating_add(budget.asks);
         self.last_unit = unit;
+        match &progress {
+            Err(_) => self.give_back_extents(ks),
+            Ok(RecoveryProgress::Complete) => self.say_moved(ks),
+            Ok(RecoveryProgress::Working) => {}
+        }
         progress
+    }
+
+    /// The directory of namespace `ns` in this shard's.
+    fn ns_dir(&self, ns: inf_log::NsId) -> PathBuf {
+        self.shard_dir.join(format!("ns-{}", ns.0))
     }
 
     /// The row of [`RECOVERY_UNITS`] the last [`step`](Self::step) ran —

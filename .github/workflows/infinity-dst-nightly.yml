@@ -43,7 +43,6 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 defaults:
   run:
@@ -71,7 +70,7 @@ jobs:
       - name: fetch every locked crate
         run: cargo fetch --locked
       - name: crash matrix (expanded seeds)
-        run: CRASH_MATRIX_SEEDS=256 cargo test -p crash-matrix -- --nocapture
+        run: CRASH_MATRIX_SEEDS=256 cargo test -p crash-matrix --no-fail-fast -- --nocapture
 
   # ADR-0129: every planted-bug canary the workspace admits is built, run
   # red, and its plain build run green — a canary nobody plants proves
@@ -81,15 +80,18 @@ jobs:
   # ticket), hours on a 4-vCPU runner: past one job's limit. Eight shards
   # split it by cfg, so a cfg's planted build is made in one shard and the
   # eight together run every row once (`INF_CANARY_SHARD`, self-tested in
-  # check-scripts-selftest.sh). Not yet timed on a live runner: the runner's
-  # time sets the bound, never a dev box's, so a shard runs to the hosted
-  # runner's job limit, 360 minutes, until a live run is timed; the bound is
-  # then 1.5 times the slowest shard's time, at most 360.
+  # check-scripts-selftest.sh). A shard of a 1,266-row table took 97 to 170
+  # minutes on the hosted runner (2026-12-24, 25). The runner's time sets the
+  # bound, never a dev box's: its job limit, 360 minutes, until this longer
+  # table is timed there, then 1.5 times the slowest shard's, at most 360.
   canaries:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:
       fail-fast: false
+      # Two at once leave a pull request machines beside the fuzz nightly's 14
+      # and the fleet's: the eight shards then take 10 to 11 h, inside the day.
+      max-parallel: 2
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
@@ -116,6 +118,9 @@ jobs:
 
   ql-sweep:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
     # INF.QL's DST and the dispatch paths' pair run (ADR-0258 D3), 200 seeds of
     # each scenario, every seed twice (a sweep runs
     # its determinism twin) on four shards at once: about 1 s a life on one
@@ -123,8 +128,8 @@ jobs:
     # 2-vCPU runner's 7 GB; eight would not be needed.
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: 1.95.0
       - name: build (release)
@@ -150,7 +155,7 @@ jobs:
 
       - name: upload the ql sweep log
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ql-sweep-log
           path: /tmp/ql-sweep.log
@@ -177,6 +182,9 @@ jobs:
 
   equiv-sweep:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
     # The secondary indexes against the documents they index, 2,000 seeds of
     # m45-index-equiv, every seed twice (a sweep runs its determinism twin) on
     # four shards at once: about 0.08 s a life on one core of the dev box, so
@@ -184,8 +192,8 @@ jobs:
     # life ten times as long.
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: 1.95.0
       - name: build (release)
@@ -201,7 +209,7 @@ jobs:
 
       - name: upload the equivalence sweep log
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: equiv-sweep-log
           path: /tmp/equiv-sweep.log
@@ -223,21 +231,17 @@ jobs:
 
   fleet:
     runs-on: ubuntu-24.04
-    # The five sweeps run every seed twice (a sweep always runs its
-    # determinism twin), which doubles their time: one shard of each, timed
-    # on one core of a 24-core x86-64 machine, took 77 s (m2-durable), 22 s
-    # (m3-document), 15 s (m2-combined), 356 s (m4-tiered) and 103 s
-    # (m45-ddl-cut, beside other builds) twinned. An
-    # estimate, which rests on the runner's vCPU count: eight shards run in
-    # waves of one shard per vCPU. GitHub's standard ubuntu runner has 4 vCPUs for a
-    # public repository: two waves, about 19 min for the five sweeps, 38 min
-    # if its cores are half as fast. Otherwise it has 2: four waves, about
-    # 38 min, 76 min at half speed. Both fit this bound; the job has not yet
-    # run on a live runner.
-    timeout-minutes: 120
+    permissions:
+      contents: read
+      issues: write
+    # Every sweep runs each seed twice (its determinism twin), eight shards on
+    # the hosted runner's 4 vCPUs. The job took 90 to 106 minutes there on two
+    # nights and was cut at 120 on a third (2026-12-24 to 26), the tiered sweep
+    # 74 to over 98 of them: the bound is twice the longest seen.
+    timeout-minutes: 240
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: 1.95.0
       - name: build (release)
@@ -339,32 +343,6 @@ jobs:
             exit 1
           fi
 
-      - name: tiered command sweep (the wired data plane under power cuts, drop races, DISKFULL)
-        run: |
-          base=$(( ${{ github.run_id }} % 0xFFFFFFFF ))
-          echo "tiered sweep seed base: $base" | tee -a /tmp/fleet.log
-          # 4,000 m4-tiered seeds nightly (about 0.35 s a seed, 0.7 s with the
-          # determinism twin, on one core of the machine timed above): the command-driven
-          # tiered node — RESP through the sim net against the wired plane,
-          # seeded cut → recovery → durability-class command audit → re-pressure flush
-          # liveness → DISKFULL clamp/reopen → the namespace-drop race. The
-          # manifest discloses demotion/cold/blob/refusal coverage.
-          for i in 0 1 2 3 4 5 6 7; do
-            ./target/release/inf-sim --scenario m4-tiered --sweep 4000 --seed "$base" \
-              --shard "$i/8" --out /tmp/tiered-sweep >> /tmp/fleet.log 2>&1 &
-          done
-          wait
-          fail=0
-          for i in 0 1 2 3 4 5 6 7; do
-            grep -q " violations=0 " /tmp/tiered-sweep/manifest-shard-$i.txt || {
-              echo "tiered sweep shard $i has violations" | tee -a /tmp/fleet.log
-              grep VIOLATION /tmp/tiered-sweep/results-shard-$i.txt | head -5 >> /tmp/failures.txt || true
-              fail=1
-            }
-          done
-          cat /tmp/tiered-sweep/manifest-shard-*.txt | tee -a /tmp/fleet.log
-          exit $fail
-
       - name: corpus replay (full size)
         run: |
           # A gate that cannot go red is not a gate: without pipefail a
@@ -435,6 +413,33 @@ jobs:
           done
           exit $fail
 
+      # The longest step, behind the short ones: a red step ends the job's later ones
+      # with no verdict.
+      - name: tiered command sweep (the wired data plane under power cuts, drop races, DISKFULL)
+        run: |
+          base=$(( ${{ github.run_id }} % 0xFFFFFFFF ))
+          echo "tiered sweep seed base: $base" | tee -a /tmp/fleet.log
+          # 4,000 m4-tiered seeds nightly: the command-driven tiered node —
+          # RESP through the sim net against the wired plane,
+          # seeded cut → recovery → durability-class command audit → re-pressure flush
+          # liveness → DISKFULL clamp/reopen → the namespace-drop race. The
+          # manifest discloses demotion/cold/blob/refusal coverage.
+          for i in 0 1 2 3 4 5 6 7; do
+            ./target/release/inf-sim --scenario m4-tiered --sweep 4000 --seed "$base" \
+              --shard "$i/8" --out /tmp/tiered-sweep >> /tmp/fleet.log 2>&1 &
+          done
+          wait
+          fail=0
+          for i in 0 1 2 3 4 5 6 7; do
+            grep -q " violations=0 " /tmp/tiered-sweep/manifest-shard-$i.txt || {
+              echo "tiered sweep shard $i has violations" | tee -a /tmp/fleet.log
+              grep VIOLATION /tmp/tiered-sweep/results-shard-$i.txt | head -5 >> /tmp/failures.txt || true
+              fail=1
+            }
+          done
+          cat /tmp/tiered-sweep/manifest-shard-*.txt | tee -a /tmp/fleet.log
+          exit $fail
+
       - name: sim-seconds budget gate (≥ 1M, every line instrument-emitted)
         run: |
           # Every `sim_seconds=` line comes from inf-sim's virtual clock or
@@ -448,7 +453,7 @@ jobs:
 
       - name: upload trace bundles
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dst-failure-traces
           path: /tmp/trace-*.bin

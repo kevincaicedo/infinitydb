@@ -42,6 +42,11 @@
 #                         nothing else changes, and the retry / boot
 #                         GC / sweep re-drive it (M4-S15 ADR-0059 D3;
 #                         M4-S17 ADR-0061 D5)
+#   boot-refuses-typed  — a call a boot makes for the extent of a record
+#                         longer than half its ring fails (ADR-0257 D2):
+#                         the start refuses in the operator's words,
+#                         leaves none of its extents, and the next serves
+#                         every value
 #   blob-write-fails-typed — a failed extent device write or fdatasync
 #                         surfaces typed and the extent is ABANDONED:
 #                         never referenced, id quarantined, file left
@@ -262,6 +267,38 @@ point = "tier_close_fail"
 tier = "node"
 test = "crash-matrix::tier::tier_close_fail_releases_the_handle_and_the_boot_sweep_removes_the_file"
 expect = "handle-released-file-swept-at-boot"
+
+# ---- A tier file's driver operations (ADR-0255 D7, D8) ----
+#
+# Each fault fires at the end of its operation on the simulated driver, and a
+# power cut then shows what the directory holds. A create refused before its
+# file leaves none; one refused after it leaves a name its asker unlinks or a
+# boot sweeps; an open refused changes nothing; a directory sync that failed
+# ends every name not yet durable, a tier file's beside an extent's, and no
+# later sync proves one.
+[[row]]
+point = "tier_create_fail"
+tier = "node"
+test = "crash-matrix::driver_tier_ops::a_create_refused_by_the_device_leaves_no_file"
+expect = "op-refused-no-file"
+
+[[row]]
+point = "tier_create_post_fail"
+tier = "node"
+test = "crash-matrix::driver_tier_ops::a_create_refused_after_its_file_leaves_the_name_to_its_asker"
+expect = "op-refused-name-left-to-its-asker"
+
+[[row]]
+point = "tier_open_fail"
+tier = "node"
+test = "crash-matrix::driver_tier_ops::an_open_refused_leaves_its_file_whole_and_the_next_serves"
+expect = "op-refused-file-whole"
+
+[[row]]
+point = "tier_dir_sync_fail"
+tier = "node"
+test = "crash-matrix::driver_tier_ops::a_failed_directory_sync_ends_the_tier_file_beside_the_extent"
+expect = "dirty-names-proved-by-no-later-sync"
 
 # ADR-0174 D3: the boot settle read's one fault point — a cold twin's
 # key window unreadable at a replayed DEL.
@@ -504,3 +541,37 @@ point = "ckpt_create_fail"
 tier = "node"
 test = "crash-matrix::ckpt_create::a_refused_staging_create_aborts_its_walk_and_a_cut_recovers"
 expect = "walk-aborted-unit-kept"
+
+# ---- the extents a boot writes (ADR-0257 D2, D3) ----
+# The kills and the power cuts of a converting boot are this test's
+# neighbours in `tests/boot_extents.rs`, by effect and not by point.
+
+[[row]]
+point = "dir_fsync_fail"
+tier = "node"
+test = "crash-matrix::boot_extents::a_fault_in_a_boots_extents_refuses_the_boot_and_loses_nothing"
+expect = "boot-refuses-typed"
+
+[[row]]
+point = "blob_short_write"
+tier = "node"
+test = "crash-matrix::boot_extents::a_fault_in_a_boots_extents_refuses_the_boot_and_loses_nothing"
+expect = "boot-refuses-typed"
+
+[[row]]
+point = "blob_write_nospace"
+tier = "node"
+test = "crash-matrix::boot_extents::a_fault_in_a_boots_extents_refuses_the_boot_and_loses_nothing"
+expect = "boot-refuses-typed"
+
+[[row]]
+point = "blob_fsync_err"
+tier = "node"
+test = "crash-matrix::boot_extents::a_fault_in_a_boots_extents_refuses_the_boot_and_loses_nothing"
+expect = "boot-refuses-typed"
+
+[[row]]
+point = "blob_unlink_fail"
+tier = "node"
+test = "crash-matrix::boot_extents::a_fault_in_a_boots_extents_refuses_the_boot_and_loses_nothing"
+expect = "boot-refuses-typed"

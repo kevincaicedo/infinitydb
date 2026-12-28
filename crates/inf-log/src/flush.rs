@@ -27,16 +27,18 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use inf_foundation::LogicalAddr;
 use inf_foundation::bounded::{CapCensus, CapError, CappedDeque, Reserve};
 use inf_foundation::limits::FILE_OFFSET_BYTES_MAX;
+use inf_foundation::{DirFd, LogicalAddr};
 
-use crate::fs::{SegmentFile, SegmentFs, TierIoMode};
+use crate::blob::{StartExtents, StartIo};
+use crate::fs::{SegmentDir, SegmentFile, SegmentFs, TierIoMode};
 use crate::limits::{TIER_PENDING_SEALS, TIER_ROUND_DIR_HOLDS_MAX, TIER_SPAN_BYTES_MAX};
 use crate::record::NsId;
 use crate::tier::{
-    FrameStaging, OpState, RoundEffects, SealReason, TIER_KEY_WINDOW_BYTES, TierOpView, TierRound,
-    TierWriteFailure, TierWriter, WindowPool, tier_extract, tier_frame_offset, tier_frame_span,
+    FrameStaging, OpState, RoundEffects, SealReason, TIER_KEY_WINDOW_BYTES, TierBarrier, TierOp,
+    TierOpView, TierRound, TierWriteFailure, TierWriter, WindowPool, tier_extract,
+    tier_frame_offset, tier_frame_span,
 };
 
 mod plan;
@@ -365,7 +367,7 @@ pub struct TierFlush<F: SegmentFs> {
     /// dir-fsync barriers target: one value, held from the file's stage
     /// until the round finishes (the fds must outlive the ops). `None`
     /// while no round that created a file is staged.
-    round_dir_holds: Option<[F::File; TIER_ROUND_DIR_HOLDS_MAX as usize]>,
+    round_dir_holds: Option<[SegmentDir<F::File>; TIER_ROUND_DIR_HOLDS_MAX as usize]>,
     /// Files whose seal is staged in the in-flight round: catalog
     /// commit happens at the barrier completion ([`RoundEffect::
     /// SealCommit`]); until then the open handle serves cold reads on
@@ -575,22 +577,24 @@ impl<F: SegmentFs> TierFlush<F> {
     /// closed (or reused) fd (review 2026-08-30, F-L01-02).
     #[must_use]
     pub fn round_handles_owned(&self) -> bool {
-        let owned = |fd: std::os::fd::RawFd| {
+        let file = |fd: std::os::fd::RawFd| {
             self.writer.as_ref().and_then(TierWriter::raw_fd) == Some(fd)
                 || self.pending_seals.iter().any(|s| s.file.raw_fd() == Some(fd))
-                || self
-                    .round_dir_holds
-                    .as_ref()
-                    .is_some_and(|holds| holds.iter().any(|h| h.raw_fd() == Some(fd)))
+        };
+        let held = |dir: DirFd| {
+            self.round_dir_holds.iter().flatten().any(|hold| hold.dir_fd() == Some(dir))
+        };
+        let owned = |op: TierOp<'_>| match op {
+            TierOp::Write { fd, .. } | TierOp::Barrier(TierBarrier::File(fd)) => file(fd),
+            TierOp::Barrier(TierBarrier::Dir(dir)) => held(dir),
         };
         (0..self.round.op_count())
-            .all(|i| self.round.op(i, &self.pool).is_some_and(|op| owned(op.fd)))
+            .all(|i| self.round.op(i, &self.pool).is_some_and(|view| owned(view.op)))
     }
 
     /// The round op at `index`, its state included — the plane converts
-    /// writes to `IoOp::LogWrite` and barriers to `IoOp::Fdatasync`. The
-    /// returned window bytes stay valid (pool-owned, heap-stable) until
-    /// [`finish_round`](Self::finish_round).
+    /// each to its `IoOp` ([`TierOp`]). The returned window bytes stay valid (pool-owned,
+    /// heap-stable) until [`finish_round`](Self::finish_round).
     ///
     /// # Panics
     /// Panics past the round's op count: the plane reads only the ops its
@@ -1226,13 +1230,18 @@ impl<F: SegmentFs> TierFlush<F> {
 
     fn seal_writer(
         &mut self,
-        writer: TierWriter<F>,
+        mut writer: TierWriter<F>,
         reason: SealReason,
     ) -> Result<(), TierFlushError> {
         let base = writer.base();
         let path_hint = writer.path().to_path_buf();
-        let (sealed, handle) =
-            writer.seal(reason).map_err(|failure| classify(failure, path_hint))?;
+        if let Err(failure) = writer.write_footer(reason) {
+            // Still the active file: its bytes are nowhere else.
+            self.writer = Some(writer);
+            return Err(classify(failure, path_hint));
+        }
+        let sealed = writer.seal_barrier();
+        let (sealed, handle) = sealed.map_err(|failure| classify(failure, path_hint))?;
         self.sealed_device_bytes += sealed.device_bytes;
         self.sealed_handles.push((self.active_id, handle));
         self.sealed.push(TierFileMeta {
@@ -1428,6 +1437,32 @@ impl<F: SegmentFs> BootFlush<F> {
             window: FrameStaging::new(SETTLE_WINDOW_FRAMES),
             extracted: Vec::with_capacity(TIER_KEY_WINDOW_BYTES),
         }
+    }
+
+    /// The filesystem the pipeline writes through.
+    #[must_use]
+    pub fn fs(&self) -> &F {
+        &self.flush.fs
+    }
+
+    /// The extents of this start in the pipeline's namespace, none made yet
+    /// (ADR-0257 D2): beside its tier files, under the checkpoint `ckpt_id`
+    /// the start read, 0 with none.
+    #[must_use]
+    pub fn start_extents(&self, ckpt_id: u64) -> StartExtents {
+        let cfg = &self.flush.config;
+        let ns_dir = cfg.shard_dir.clone();
+        // The namespace's directory is a name in the shard's, beside the
+        // manifest.
+        let unit_dir = ns_dir.parent().unwrap_or(&ns_dir).to_path_buf();
+        StartExtents::new(StartIo {
+            unit_dir,
+            ns_dir,
+            cell: cfg.cell,
+            ns: cfg.ns,
+            mode: cfg.mode,
+            ckpt_id,
+        })
     }
 
     /// The settle read's locate and read steps (ADR-0174 D3): the frames
@@ -1894,23 +1929,23 @@ mod tests {
     }
 
     /// Executes a staged round the plane's way — every write, then every
-    /// barrier (fdatasync covers only completed writes), each op sent and
+    /// barrier (which covers only completed writes), each op sent and
     /// completed through the round's own states — and returns the deferred
     /// effects.
     fn run_round(disk: &SimDisk, flush: &mut TierFlush<SimDisk>) -> Vec<RoundEffect> {
         let writes = flush.round_write_count();
         for index in 0..writes {
-            let op = flush.round_op(index);
-            assert!(!op.is_barrier, "writes lead the op list");
-            assert_eq!(op.state, OpState::Unsent);
-            disk.driver_write_at(op.fd, op.offset, op.bytes).expect("driver write");
+            let view = flush.round_op(index);
+            assert!(!view.is_barrier(), "writes lead the op list");
+            assert_eq!(view.state, OpState::Unsent);
+            disk.driver_round_op(view.op).expect("driver write");
             assert!(flush.mark_op_sent(index));
             assert!(flush.complete_op(index, false));
         }
         for index in writes..flush.round_op_count() {
-            let op = flush.round_op(index);
-            assert!(op.is_barrier, "barriers trail the op list");
-            disk.driver_fdatasync(op.fd).expect("driver barrier");
+            let view = flush.round_op(index);
+            assert!(view.is_barrier(), "barriers trail the op list");
+            disk.driver_round_op(view.op).expect("driver barrier");
             assert!(flush.mark_op_sent(index));
             assert!(flush.complete_op(index, false));
         }
@@ -1942,6 +1977,28 @@ mod tests {
             read += n;
         }
         bytes
+    }
+
+    /// A seal the device has no space for leaves its file active, with every
+    /// byte it took: the retry seals the same file.
+    #[test]
+    fn a_seam_seal_refused_for_space_keeps_the_active_file() {
+        use inf_foundation::fault::{self, FaultSpec};
+        let disk = SimDisk::new();
+        let mut flush = sim_seam_pipeline(&disk, 1 << 20);
+        flush.append_range(LogicalAddr::ZERO, &[0xB0; 600]).expect("append");
+        let path = flush.active().map(|(.., path)| path.to_path_buf()).expect("an active file");
+        fault::arm(crate::fault::TIER_WRITE_NOSPACE, FaultSpec::Nth(1));
+        let refused = flush.seal_shutdown().expect_err("no space for the last frame");
+        fault::disarm_all();
+        assert!(refused.is_storage_full(), "{refused:?}");
+        let active = flush.active().map(|(id, .., path)| (id, path.to_path_buf()));
+        assert_eq!(active, Some((0, path.clone())), "THE ACTIVE FILE WENT WITH ITS SEAL");
+        flush.seal_shutdown().expect("the retry seals");
+        assert_eq!(flush.sealed().len(), 1);
+        let summary = inspect_tier_bytes(&image(&disk, &path)).expect("a sealed image");
+        assert_eq!(summary.sealed.expect("sealed").data_len, 600);
+        assert_eq!(summary.first_bad_frame, None);
     }
 
     /// A planned round performs no device I/O at stage time and advances
@@ -2526,7 +2583,7 @@ mod tests {
         let batches = a.div_ceil(Q) as usize;
         let writes = flush.round_write_count();
         let barriers = flush.round_barrier_count();
-        let device: u64 = (0..writes).map(|i| flush.round_op(i).bytes.len() as u64).sum();
+        let device: u64 = (0..writes).map(|i| flush.round_op(i).bytes().len() as u64).sum();
         let windows = flush.pool_outstanding();
         assert!(windows <= batches + 5, "{case}: {windows} windows past ceil(A/Q) + 5");
         assert!(writes <= batches + 5, "{case}: {writes} writes");
@@ -2671,14 +2728,15 @@ mod tests {
         let payload = vec![0x6C; 3 * TIER_FRAME_DATA + 10];
         stage(&mut flush, span(0, payload.len(), None), &payload).expect("stage");
         let writes = flush.round_write_count();
-        let staged: Vec<Vec<u8>> = (0..writes).map(|i| flush.round_op(i).bytes.to_vec()).collect();
+        let staged: Vec<Vec<u8>> =
+            (0..writes).map(|i| flush.round_op(i).bytes().to_vec()).collect();
         for index in 0..writes {
             assert!(flush.mark_op_sent(index), "write {index} sent");
         }
         flush.pool.overwrite_free(0xEE);
         for (index, bytes) in staged.iter().enumerate() {
             assert!(
-                flush.round_op(index).bytes == &bytes[..],
+                flush.round_op(index).bytes() == &bytes[..],
                 "write {index}: a held completion reads a recycled window"
             );
         }
@@ -2704,13 +2762,13 @@ mod tests {
         assert!(!flush.complete_op(0, false), "an unsent op cannot complete");
         assert!(flush.mark_op_sent(0));
         assert!(!flush.mark_op_sent(0), "a sent op is not sent twice");
-        let bytes = flush.round_op(0).bytes.to_vec();
+        let bytes = flush.round_op(0).bytes().to_vec();
         assert!(flush.complete_op(0, true));
         assert_eq!(flush.round_op(0).state, OpState::Failed);
         assert!(!flush.complete_op(0, false), "a repeated completion changes nothing");
         assert_eq!(flush.retry_failed_writes(), 1);
         assert_eq!(flush.round_op(0).state, OpState::Unsent);
-        assert_eq!(flush.round_op(0).bytes, &bytes[..], "the retry is byte-identical");
+        assert_eq!(flush.round_op(0).bytes(), &bytes[..], "the retry is byte-identical");
     }
 
     /// The pool's own state is no refusal: a plan made while an earlier

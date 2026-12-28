@@ -111,7 +111,10 @@ use audit::{
 // ---- shared data definitions (behaviour lives in the child modules) ----------
 
 /// The everysec loss window plus scheduler slop (virtual time): a write
-/// acked this long before the cut must survive it (§8.2).
+/// acked this long before the cut must survive it. The 100 ms over the
+/// tick's period is a choice for stalls of up to 90 ms, [`m2_stall_config`]'s
+/// longest, and not ADR-0263 D1's sum, which is 1.27 s and two writes' landing
+/// there. A longer flush is `m2-everysec-slow-disk`'s, whose bound is D1's own.
 pub(crate) const EVERYSEC_WINDOW: Nanos = Nanos(1_100_000_000);
 
 /// Scheduler steps with zero progress before a stall verdict.
@@ -2744,7 +2747,6 @@ impl Node {
 
     /// `cell`'s loop, read between scheduler steps (its timer set's phases
     /// and earliest deadline).
-    #[cfg(test)]
     pub(crate) fn cell_loop(&self, cell: usize) -> &SimLoop {
         &self.cells[cell].0
     }

@@ -61,14 +61,17 @@ use inf_log::blob::ExtentId;
 use inf_log::flush::PendingSealView;
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::limits::{TIER_GROUP_BYTES_MAX, TIER_GROUP_OPS_MAX};
-use inf_log::{NsId, OpState, TierDrive, TierFileMeta, TierFlush, TierFlushConfig, TierFlushError};
+use inf_log::{
+    NsId, OpState, TierBarrier, TierDrive, TierFileMeta, TierFlush, TierFlushConfig,
+    TierFlushError, TierOp,
+};
 use inf_runtime::{
     ColdReadConfig, ColdReads, CompletionToken, IoOp, Issue, LifetimeId, PinKey, TierFileId,
     TokenClass, WaitList, WaitNodes, WriteBarrier,
 };
-use inf_store::{Keyspace, LogicalAddr, TierSpec, TieredTable};
+use inf_store::{CompactionWork, Keyspace, LandingOwed, LogicalAddr, TierSpec, TieredTable};
 
-use crate::ckpt::RETRY_BACKOFF_SLICES;
+use crate::ckpt::{DiskNeed, RETRY_BACKOFF_SLICES};
 use crate::control::RetireWake;
 use crate::durable::ack_class::AckClasses;
 use crate::limits::{TIER_ISSUE_OPS_PER_TURN, TIER_PLANS_PER_TURN};
@@ -533,6 +536,9 @@ pub(crate) struct TierCell<F: SegmentFs> {
     /// The cell's wait nodes: each namespace's stall list takes them at its
     /// install (ADR-0177 D5).
     nodes: WaitNodes,
+    /// Bytes of tier files and extents that an unlink gave back in this life,
+    /// a dropped namespace's among them (ADR-0236 A2.2).
+    given: u64,
 }
 
 /// One grant position on this cell (ADR-0148 D3).
@@ -689,14 +695,24 @@ pub(crate) struct InstallPermit {
     round_seq: u32,
 }
 
+/// Which scan of a table a read chain feeds: the two share the chain, by turns.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum TierScan {
+    /// Copy-forward (ADR-0059 D2).
+    Copy,
+    /// The measure (ADR-0058 A1.4).
+    Measure,
+}
+
 /// One compaction cold-read chain for the plane to issue
-/// (`ReadClass::Maintain`; ADR-0059 D2 — chunks feed
-/// `TieredTable::compaction_apply` back through the exact cursor).
+/// (`ReadClass::Maintain`; ADR-0059 D2 — chunks feed the `scan`'s own apply
+/// back through the exact cursor).
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct CompactRead {
     /// The owner's grant position: the chain's end resolves by it and the id.
     pub pos: GrantPos,
     pub ns: NsId,
+    pub scan: TierScan,
     pub file_id: u32,
     pub addr: LogicalAddr,
     pub len: u64,
@@ -783,8 +799,9 @@ impl<F: SegmentFs> TierNs<F> {
     /// result is consumed. Disk admission and compaction pressure both read
     /// it, so a file that left the live set still holds its bytes until it
     /// is gone.
-    pub fn tier_file_bytes(&self) -> u64 {
-        self.flush.disk_bytes() + self.retiring.bytes() + self.out_bytes
+    pub fn tier_file_bytes(&self) -> inf_store::TierFileBytes {
+        let unlinking = self.retiring.bytes() + self.out_bytes;
+        inf_store::TierFileBytes { used: self.flush.disk_bytes() + unlinking, unlinking }
     }
 
     /// The swap's commit for this owner (ADR-0059 D3): every sealed file
@@ -1085,6 +1102,25 @@ impl<F: SegmentFs> TierCell<F> {
 }
 
 impl<F: SegmentFs> TierCell<F> {
+    /// What the checkpoint's trigger reads of the cell's tiered tables (ADR-0236
+    /// A2.1, A2.2): O(1) a table.
+    pub(crate) fn disk_need(&self, ks: &Keyspace) -> DiskNeed {
+        let mut need = DiskNeed { given: self.given, ..DiskNeed::default() };
+        for t in self.live() {
+            let Some(table) = ks.tiered_store(t.ns) else { continue };
+            need.copied += table.write_accounting().compaction_bytes;
+            need.emptied += table.emptied_net_bytes();
+            need.files = need.files.max(t.flush.sealed().len());
+            let both = |of: LandingOwed| need.owed.map_or(of, |owed| owed.with(of));
+            need.owed = table.landing_owed().map(both).or(need.owed);
+            // Canary: the first table answers for the cell.
+            if cfg!(inf_canary_pressure_reads_one_table) {
+                break;
+            }
+        }
+        need
+    }
+
     /// The swap's commit (ADR-0059 D3 phases 2–3): every Live owner's files
     /// the checkpoint retired leave its live set, its catalog and its
     /// handles in one pass each and join its retirement list, eligible at
@@ -1144,6 +1180,7 @@ impl<F: SegmentFs + Clone> TierCell<F> {
             shadow_paced: None,
             census,
             nodes,
+            given: 0,
         }
     }
 
@@ -1350,7 +1387,7 @@ impl<F: SegmentFs + Clone> TierCell<F> {
         if let Some(durable) = durable {
             t.epoch_marks.tick(table.wal_epoch(), durable);
         }
-        units += reclaim_extents(&self.fs, table, t);
+        units += reclaim_extents(&self.fs, table, t, &mut self.given);
 
         // ---- compaction (ADR-0059): one read chain in flight; the
         // caller spawns it with `ReadClass::Maintain`, under a permit of
@@ -1359,12 +1396,19 @@ impl<F: SegmentFs + Clone> TierCell<F> {
         // store's candidate, the state it holds between two chains.
         let mut compact = None;
         if !t.compact_inflight {
-            let pressure = table.compaction_pressure(t.tier_file_bytes());
+            let pressure = table.compaction_pressure(t.tier_file_bytes().used);
             let slice = table.compaction_config().slice_bytes;
-            if let inf_store::CompactionWork::Read { file_id, addr, len } =
-                table.compaction_work(&t.flush, pressure, slice)
-            {
-                let read = CompactRead { pos: t.pos, ns: t.ns, file_id, addr, len };
+            let work = match table.compaction_work(&t.flush, pressure, slice) {
+                CompactionWork::Read { file_id, addr, len } => {
+                    Some((TierScan::Copy, file_id, addr, len))
+                }
+                CompactionWork::Measure { file_id, addr, len } => {
+                    Some((TierScan::Measure, file_id, addr, len))
+                }
+                CompactionWork::Idle => None,
+            };
+            if let Some((scan, file_id, addr, len)) = work {
+                let read = CompactRead { pos: t.pos, ns: t.ns, scan, file_id, addr, len };
                 compact = take_compact(room, &mut t.compact_inflight, read);
             }
         }
@@ -1790,8 +1834,14 @@ fn visit_namespace<F: SegmentFs>(
 
 /// The extent-reclaim leg of one namespace's MAINTAIN (ADR-0061 D5,
 /// ADR-0096 D2/D4): at most [`EXTENT_RECLAIM_PER_SLICE`] candidates, each
-/// unlinked, quarantined or deferred by its origin. Returns the units.
-fn reclaim_extents<F: SegmentFs>(fs: &F, table: &mut TieredTable, t: &TierNs<F>) -> u32 {
+/// unlinked, quarantined or deferred by its origin. Returns the units, and adds
+/// the bytes that left the disk to `given`.
+fn reclaim_extents<F: SegmentFs>(
+    fs: &F,
+    table: &mut TieredTable,
+    t: &TierNs<F>,
+    given: &mut u64,
+) -> u32 {
     /// How one candidate's disposal ended (drives the store ack).
     enum Disposal {
         Unlinked,
@@ -1847,7 +1897,7 @@ fn reclaim_extents<F: SegmentFs>(fs: &F, table: &mut TieredTable, t: &TierNs<F>)
             }
         };
         match outcome {
-            Ok(Disposal::Unlinked) => table.extent_reclaim_done(extent_id),
+            Ok(Disposal::Unlinked) => *given += table.extent_reclaim_done(extent_id),
             Ok(Disposal::Quarantined) => table.extent_reclaim_quarantined(extent_id),
             // Non-fatal by contract (ADR-0061 D5): counted,
             // re-offered with its origin intact, boot-sweep
@@ -2022,7 +2072,7 @@ fn next_group<F: SegmentFs>(
         }
         group.visits += 1;
         let view = flush.round_op(index);
-        let bytes = if view.is_barrier { 0 } else { view.bytes.len() as u64 };
+        let bytes = view.bytes().len() as u64;
         // A planted canary: the group is every unsent write — the one
         // burst the bounds exist to split (the attainable oracle must
         // read an offer above the class cap).
@@ -2074,20 +2124,23 @@ fn emit_group<F: SegmentFs>(
         }
         let view = flush.round_op(index);
         let slot = round_slot(lane, index);
-        if view.is_barrier {
-            let token = CompletionToken::new(TokenClass::TierFlushSync, slot, round.round_seq);
-            ops.push(IoOp::Fdatasync { fd: view.fd, token });
-        } else {
-            let token = CompletionToken::new(TokenClass::TierFlushWrite, slot, round.round_seq);
+        let token = |class| CompletionToken::new(class, slot, round.round_seq);
+        ops.push(match view.op {
             // The position is the round plan's, parsed once (ADR-0167 A1).
-            ops.push(IoOp::LogWrite {
-                fd: view.fd,
-                offset: view.offset,
+            TierOp::Write { fd, offset, .. } => IoOp::LogWrite {
+                fd,
+                offset,
                 data: crate::log_bytes::tier_round_bytes(&view),
-                token,
+                token: token(TokenClass::TierFlushWrite),
                 barrier: WriteBarrier::None,
-            });
-        }
+            },
+            TierOp::Barrier(TierBarrier::File(fd)) => {
+                IoOp::Fdatasync { fd, token: token(TokenClass::TierFlushSync) }
+            }
+            TierOp::Barrier(TierBarrier::Dir(fd)) => {
+                IoOp::DirSync { fd, token: token(TokenClass::TierFlushSync) }
+            }
+        });
         let sent = flush.mark_op_sent(index);
         debug_assert!(sent, "an unsent op is sent once");
         round.pending += 1;

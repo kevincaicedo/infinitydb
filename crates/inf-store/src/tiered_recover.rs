@@ -42,7 +42,9 @@ use std::rc::Rc;
 use inf_foundation::bounded::CapCensus;
 use inf_foundation::{KeyHasher, LogicalAddr};
 use inf_log::TierNames;
-use inf_log::blob::{parse_extent_file_name, parse_quarantined_file_name};
+use inf_log::blob::{
+    ExtentId, LifeExtentId, StartExtentIds, parse_extent_file_name, parse_quarantined_file_name,
+};
 use inf_log::ckpt::{IckBlobRefSection, IckLiveSetSection, IckRefSection};
 use inf_log::flush::{BootFlush, TierFileMeta, TierFlush, TierFlushConfig};
 use inf_log::fs::{ListingUnit, ListingWalk, OpenedDir, Removal, SegmentFs, remove_listed};
@@ -166,7 +168,8 @@ impl FromIterator<u64> for IdChunks {
 pub struct TierRecoverStats {
     /// Named files accepted: each sealed, its range its own.
     pub files_sealed: u32,
-    /// Un-manifested dead-life files deleted from the cold dir.
+    /// Un-manifested dead-life files deleted from the cold dir, the extents
+    /// of dead starts of the same checkpoint among them.
     pub files_removed: u32,
 }
 
@@ -523,10 +526,19 @@ impl<F: SegmentFs> NsTierMap<F> {
     fn list_name(&mut self, tier: &TierNames, name: &OsStr, work: &mut MapWork) -> io::Result<()> {
         let Some(name) = name.to_str() else { return Ok(()) };
         if let Some(extent_id) = parse_extent_file_name(name) {
+            if self.made_by_a_dead_start(extent_id) {
+                return self.remove_name(name, work);
+            }
             self.extents_listed.push(extent_id.0);
             return Ok(());
         }
         if let Some(extent_id) = parse_quarantined_file_name(name) {
+            // The planted canary leaves the set-aside form, which a new
+            // extent of the same id would be mistaken for.
+            let kept = cfg!(inf_canary_start_set_aside_stays);
+            if self.made_by_a_dead_start(extent_id) && !kept {
+                return self.remove_name(name, work);
+            }
             self.extents_quarantined.push(extent_id.0);
             return Ok(());
         }
@@ -536,18 +548,38 @@ impl<F: SegmentFs> NsTierMap<F> {
         if cfg!(inf_canary_replay_no_section_gc) && tier.files.is_empty() {
             return Ok(());
         }
-        if !tier.names(id) {
-            work.file_ops += 1;
-            #[allow(
-                clippy::disallowed_methods,
-                reason = "unlink: no receipt yet: the MANIFEST read may be in the cache alone, \
-                          until the root's open"
-            )]
-            let removal = remove_listed(&self.fs, &self.cold_dir.join(name))?;
-            // The planted canary counts a `Gone` as a removal of its own.
-            if removal == Removal::Removed || cfg!(inf_canary_recover_map_gone_counted) {
-                self.stats.files_removed += 1;
-            }
+        if tier.names(id) { Ok(()) } else { self.remove_name(name, work) }
+    }
+
+    /// Whether an earlier start made `id` having read the checkpoint this one
+    /// reads. While the manifest names that checkpoint nothing else names the
+    /// file: a life that read it writes a later checkpoint, and no log record
+    /// names a start's extent (ADR-0257 D3). An older checkpoint's extents
+    /// may be this one's own.
+    fn made_by_a_dead_start(&self, id: ExtentId) -> bool {
+        if cfg!(inf_canary_start_dead_starts_stay) {
+            // The planted canary removes none of them.
+            return false;
+        }
+        if cfg!(inf_canary_start_listing_takes_older) {
+            // The planted canary removes every start's.
+            return LifeExtentId::of(id).is_none();
+        }
+        StartExtentIds::of(self.boot_ckpt_id).is_some_and(|ids| ids.made(id))
+    }
+
+    /// Removes a listed name nothing durable names.
+    fn remove_name(&mut self, name: &str, work: &mut MapWork) -> io::Result<()> {
+        work.file_ops += 1;
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "unlink: no receipt yet: the MANIFEST read may be in the cache alone, \
+                      until the root's open"
+        )]
+        let removal = remove_listed(&self.fs, &self.cold_dir.join(name))?;
+        // The planted canary counts a `Gone` as a removal of its own.
+        if removal == Removal::Removed || cfg!(inf_canary_recover_map_gone_counted) {
+            self.stats.files_removed += 1;
         }
         Ok(())
     }
@@ -606,7 +638,7 @@ impl<F: SegmentFs> NsTierMap<F> {
         // section arrives ([`apply_live_set_section`]).
         table.seed_recovered_files(&catalog, boot_ckpt_id);
         let flush = TierFlush::with_catalog(fs, flush_config, next_id, catalog, &census);
-        let replay = TierReplay::new(BootFlush::new(flush, handles), &table);
+        let replay = TierReplay::new(BootFlush::new(flush, handles), &table, boot_ckpt_id);
         let recovered = RecoveredTier { table, replay, extents_listed, extents_quarantined, stats };
         Ok((recovered, work))
     }
@@ -950,12 +982,21 @@ mod tests {
         fs: &inf_log::fs::mem::MemFs,
         tier: &TierNames,
     ) -> NsTierMap<inf_log::fs::mem::MemFs> {
+        map_at(fs, tier, 1)
+    }
+
+    /// The map of a start that reads checkpoint `ckpt_id`.
+    fn map_at(
+        fs: &inf_log::fs::mem::MemFs,
+        tier: &TierNames,
+        ckpt_id: u64,
+    ) -> NsTierMap<inf_log::fs::mem::MemFs> {
         let demote = DemotionConfig::for_budget(1 << 20, 4 << 10);
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         NsTierMap::new(
             fs.clone(),
             tier,
-            1,
+            ckpt_id,
             TierFlushConfig {
                 shard_dir: std::path::PathBuf::from("shard-0/ns-17"),
                 cell: 0,
@@ -1026,6 +1067,78 @@ mod tests {
                 .map(|name| fs.contents(&std::path::Path::new("shard-0/ns-17/cold").join(name)))
         };
         assert_eq!(left(&fs), left(&whole_fs), "the directory left, byte for byte");
+    }
+
+    /// The listing removes the extents of dead starts of the checkpoint it
+    /// reads, set aside or not, and no other: an older checkpoint's may be
+    /// this one's own, a life's may be the log's (ADR-0257 D3).
+    #[test]
+    fn the_listing_removes_the_extents_of_dead_starts_of_its_checkpoint() {
+        let fs = inf_log::fs::mem::MemFs::new();
+        let tier = TierNames::from(&mapped_unit(&fs));
+        let cold = std::path::Path::new("shard-0/ns-17/cold");
+        use inf_log::blob::{extent_file_name, quarantined_file_name};
+        let id = |ckpt, count| StartExtentIds::of(ckpt).expect("31 bits").id(count);
+        for name in [
+            extent_file_name(id(1, 1)),
+            extent_file_name(id(1, u32::MAX)),
+            quarantined_file_name(id(1, 2)),
+            extent_file_name(id(0, 1)),
+            quarantined_file_name(id(0, 2)),
+            extent_file_name(id(2, 1)),
+        ] {
+            fs.create_meta(&cold.join(name)).expect("a name");
+        }
+        // A start that read `ckpt_id`: what it built and its file operations.
+        let start = |ckpt_id| {
+            let (mut map, mut file_ops) = (map_at(&fs, &tier, ckpt_id), 0);
+            let ended = loop {
+                match map.step(&tier).expect("a unit") {
+                    MapStep::Ran(work) => {
+                        assert!(work.file_ops <= 2, "{work:?}");
+                        file_ops += work.file_ops;
+                    }
+                    MapStep::Mapped(ended) => break ended,
+                }
+            };
+            let (built, _) = map.build(&tier, ended, &mut InstanceIssuer::new()).expect("builds");
+            assert_eq!(built.replay.start_extents().ids(), StartExtentIds::of(ckpt_id));
+            (built, file_ops)
+        };
+        let (built, file_ops) = start(1);
+        assert_eq!(built.stats.files_removed, 1 + 3, "a tier file and three extents");
+        let sorted = |ids: &IdChunks| {
+            let mut ids = ids.to_vec();
+            ids.sort_unstable();
+            ids
+        };
+        let listed = sorted(&built.extents_listed);
+        assert_eq!(listed[listed.len() - 2..], [id(0, 1).0, id(2, 1).0]);
+        assert!(sorted(&built.extents_quarantined).contains(&id(0, 2).0));
+        let left = inf_log::blob::list_extent_ids(&fs, std::path::Path::new("shard-0/ns-17"));
+        assert!(!left.expect("lists").contains(&id(1, 1)), "gone from the disk");
+        let (again, fewer) = start(1);
+        assert_eq!((again.stats.files_removed, file_ops - fewer), (0, 4), "an unlink a file");
+        // The start after the next checkpoint: its own dead start's alone.
+        let (next, _) = start(2);
+        assert_eq!(next.stats.files_removed, 1);
+        assert!(sorted(&next.extents_listed).ends_with(&[id(0, 1).0]));
+
+        // A directory that holds one name, met by one start and the next.
+        let fs = inf_log::fs::mem::MemFs::new();
+        fs.create_dir_all(cold).expect("cold");
+        fs.create_meta(&cold.join(extent_file_name(id(5, 1)))).expect("a name");
+        let tier = TierNames::none(inf_log::NsId(17));
+        for (ckpt_id, removed) in [(4, 0), (5, 1)] {
+            let mut map = map_at(&fs, &tier, ckpt_id);
+            let ended = loop {
+                if let MapStep::Mapped(ended) = map.step(&tier).expect("a unit") {
+                    break ended;
+                }
+            };
+            let (built, _) = map.build(&tier, ended, &mut InstanceIssuer::new()).expect("builds");
+            assert_eq!(built.stats.files_removed, removed, "read {ckpt_id}");
+        }
     }
 
     /// ADR-0202 D3: under the simulated disk's repeat mode a listing

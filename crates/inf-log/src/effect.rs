@@ -13,6 +13,7 @@
 //! into the mutation path. `inf-log` still never sees keyspace semantics:
 //! an effect is bytes, a namespace id, and a deadline.
 
+use crate::blob::LifeExtentId;
 use crate::record::{DocLineage, NsId, RecordView};
 
 /// One durable fact emitted by the mutation path during EXECUTE, borrowing
@@ -58,7 +59,7 @@ pub enum MutationEffect<'a> {
     /// [`SealedExtent`](crate::SealedExtent): "extent durable before the
     /// referencing ack" is kept by the extent's barrier in the commit ledger,
     /// registered before this record stages, not by this type.
-    StringSetExtent { ns: NsId, key: &'a [u8], extent_id: u64, offset: u64, len: u64 },
+    StringSetExtent { ns: NsId, key: &'a [u8], extent_id: LifeExtentId, offset: u64, len: u64 },
     /// Cold-displacement marker (ADR-0057 D4, staged by M4-S26 command
     /// wiring): names one logical address an un-superseded recovery unit
     /// may still reference the displaced record by. Staged — one per
@@ -108,7 +109,7 @@ impl<'a> MutationEffect<'a> {
                 RecordView::DocFull { ns, key, lineage, version, idoc }
             }
             MutationEffect::StringSetExtent { ns, key, extent_id, offset, len } => {
-                RecordView::StringExtentRef { ns, key, extent_id, offset, len }
+                RecordView::StringExtentRef { ns, key, extent_id: extent_id.id().0, offset, len }
             }
             MutationEffect::ColdDisplace { ns, old_addr } => {
                 RecordView::ColdDisplace { ns, old_addr }
@@ -158,7 +159,7 @@ mod tests {
             MutationEffect::StringSetExtent {
                 ns: NsId(5),
                 key: b"big",
-                extent_id: 42,
+                extent_id: LifeExtentId::of(crate::ExtentId(42)).expect("a life's"),
                 offset: 0,
                 len: 1 << 30,
             },

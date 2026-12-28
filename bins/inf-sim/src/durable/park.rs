@@ -498,6 +498,75 @@ impl Quiet {
     }
 }
 
+/// The entries of a tiered table held in RAM, so a checkpoint's reference pass
+/// stages nothing for any of them; and its control leg's, which one slice
+/// visits. The records are of one length and either count of them fills an
+/// image's first section, so the legs stage the same slices of images.
+const RAM_KEYS: usize = 16 << 10;
+const RAM_KEYS_FEW: usize = 2816;
+const RAM_VALUE: [u8; 128] = [b'v'; 128];
+
+/// The iterations of an idle 1-cell node, and the parks among them, from the
+/// write of a checkpoint's header to that of its first section: `keys` stand in
+/// one tiered table, none of them out of RAM.
+fn header_to_first_section(keys: usize) -> (u64, u64) {
+    let staging = |path: &std::path::Path| path.to_string_lossy().ends_with(".ick.new");
+    let mut quiet = Quiet::boot(1, 0, 0);
+    let mut client = MiniClient::connect(&mut quiet.node, 0);
+    let create: &[&[u8]] = &[
+        b"INF.NS",
+        b"CREATE",
+        b"ram",
+        b"MODE",
+        b"durable",
+        b"FSYNC",
+        b"everysec",
+        b"MEM-BUDGET",
+        b"64mb",
+    ];
+    assert_eq!(quiet.call(&mut client, create, "the tiered CREATE"), b"+OK\r\n");
+    let use_ns: &[&[u8]] = &[b"INF.NS", b"USE", b"ram"];
+    assert_eq!(quiet.call(&mut client, use_ns, "USE"), b"+OK\r\n");
+    for n in 0..keys {
+        let set: &[&[u8]] = &[b"SET", &cold_key(n), &RAM_VALUE];
+        assert_eq!(quiet.call(&mut client, set, "SET"), b"+OK\r\n");
+    }
+    assert_eq!(quiet.call(&mut client, &[b"INF.CKPT"], "INF.CKPT"), b"+OK\r\n");
+    let mut header = None;
+    for _ in 0..STEPS_MAX {
+        quiet.step_watched();
+        let names = quiet.disk.names_where(staging);
+        let written =
+            names.first().and_then(|name| quiet.disk.contents(name)).map_or(0, |c| c.len());
+        match header {
+            None if written > 0 => {
+                header = Some((written, quiet.iterations_read, quiet.parks_read))
+            }
+            Some((len, iterations, parks)) if written > len => {
+                return (quiet.iterations_read - iterations, quiet.parks_read - parks);
+            }
+            _ => {}
+        }
+    }
+    panic!("no first section in {STEPS_MAX} steps: header {header:?}");
+}
+
+/// A slice of a walk that stops at its visits has pushed no write whose
+/// completion would wake the cell, so the cell does not park before the next
+/// one (ADR-0221 D11): on an idle node the parks from an image's header to its
+/// first section do not grow with the entries visited between the two.
+#[test]
+fn a_walk_that_stages_nothing_does_not_park_between_its_slices() {
+    let (few, control) = header_to_first_section(RAM_KEYS_FEW);
+    let (many, parks) = header_to_first_section(RAM_KEYS);
+    let read = format!("{parks} parks of {many} iterations, the control {control} of {few}");
+    assert!(many >= few + 4, "VACUOUS: one slice visits either table: {read}");
+    assert!(control > 0, "VACUOUS: the instrument read no park: {read}");
+    // One more: the pass's last slice goes on into the images, which moves where
+    // the slices of images are cut.
+    assert!(parks <= control + 1, "the walk parked between its slices: {read}");
+}
+
 /// The park veto on the shipped plane (ADR-0181 R2): at `spin_iters: 0`, a
 /// cell whose turn left cold-read members to visit begins no iteration
 /// parked, and it parks once none waits. A 1-cell node makes a tiered

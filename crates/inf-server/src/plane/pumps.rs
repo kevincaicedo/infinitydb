@@ -11,6 +11,7 @@ use super::ns_applies::{LaneStep, TakenApply};
 use super::tiered::{LeftBy, MayWait, OnPump, Seat};
 use super::*;
 use crate::limits::GATED_REPLIES_PER_POLL;
+use crate::tier_cell::TierScan;
 
 /// What an origin's apply pump does.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -457,10 +458,27 @@ fn chain_enqueue(
     asked
 }
 
+/// The chunk of `read`'s scan at `cursor` came back bad. The measure gives a
+/// file up after a few (ADR-0058 A1.4); compaction asks again at its next turn.
+fn chunk_came_back_bad<O: PlaneObserver, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    read: &crate::tier_cell::CompactRead,
+    cursor: u64,
+) {
+    let mut ks = shared.store.borrow_mut();
+    if read.scan == TierScan::Measure
+        && let Some(table) = ks.tiered_store_mut(read.ns)
+        && let Some(addr) = inf_store::LogicalAddr::from_raw(cursor)
+    {
+        table.measure_read_bad(read.file_id, addr);
+    }
+}
+
 /// One compaction read chain (M4-S26 driving ADR-0059 D2): chunked cold
 /// reads of the candidate through `ColdReads` (`ReadClass::Maintain`),
-/// each chunk fed to `TieredTable::compaction_apply` at the exact scan
-/// cursor. The chain ends on slice exhaustion, a tail stall, scan
+/// each chunk fed at the exact scan cursor to `TieredTable::compaction_apply`,
+/// or to `measure_apply` where the turn is the measure's (ADR-0058 A1.4).
+/// The chain ends on slice exhaustion, a tail stall, scan
 /// completion, a stale chunk (a checkpoint retired its file during the
 /// read), a checkpoint's walk begun meanwhile (nothing unlogged moves under
 /// one, ADR-0260 D8), or a read refusal/error — the cursor persists and the next
@@ -492,12 +510,17 @@ pub(super) async fn compact_pump<O: PlaneObserver + 'static, F: SegmentFs + Clon
                 // `cold_read_p99_us` pair).
                 let now_us = shared.now.get().as_micros();
                 let Ok(wait) = chain_enqueue(&cold, fd, key, offset, len, now_us) else {
+                    // The planted canary has a full queue for a bad read.
+                    if cfg!(inf_canary_measure_counts_refused) {
+                        chunk_came_back_bad(&shared, &read, cursor);
+                    }
                     break 'chain;
                 };
                 (wait, frames, skip)
             };
             let done = wait.await;
             if done.outcome().is_err() {
+                chunk_came_back_bad(&shared, &read, cursor);
                 break 'chain; // typed read failure: cursor persists, retried
             }
             let extracted = done.bytes(|window| {
@@ -512,7 +535,10 @@ pub(super) async fn compact_pump<O: PlaneObserver + 'static, F: SegmentFs + Clon
                 // Frame CRC failure: the chain ends here. A foreground read
                 // surfaces it typed when the failure is in the record's first
                 // window; in a later window it retries without a bound.
-                None => break 'chain,
+                None => {
+                    chunk_came_back_bad(&shared, &read, cursor);
+                    break 'chain;
+                }
             }
             if need == 0 || chunk.len() >= need {
                 break;
@@ -522,7 +548,10 @@ pub(super) async fn compact_pump<O: PlaneObserver + 'static, F: SegmentFs + Clon
             let mut ks = shared.store.borrow_mut();
             let Some(table) = ks.tiered_store_mut(read.ns) else { break 'chain };
             let Some(addr) = inf_store::LogicalAddr::from_raw(cursor) else { break 'chain };
-            table.compaction_apply(read.file_id, addr, &chunk)
+            match read.scan {
+                TierScan::Copy => table.compaction_apply(read.file_id, addr, &chunk),
+                TierScan::Measure => table.measure_apply(read.file_id, addr, &chunk),
+            }
         };
         if applied.consumed > 0 {
             cursor += applied.consumed;

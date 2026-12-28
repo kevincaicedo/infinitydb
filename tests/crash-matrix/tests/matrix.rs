@@ -152,6 +152,16 @@ fn matrix_kill_and_recover() {
     eprintln!("crash matrix: {runs} kill-and-recover runs green ({seeds} seeds/combination)");
 }
 
+/// The fixture's ring holds one of the shape's longest records, not a whole batch
+/// of them: on this seed six are drawn before the batch's own boundary, and the
+/// batch ends at the record the ring might not hold.
+#[test]
+fn a_batch_ends_where_its_ring_is_full() {
+    let def = load_matrix(&matrix_path());
+    let row = def.rows.iter().find(|row| row.point == "torn_frame").expect("the row");
+    run_one(row, "always", "rotation_heavy", 0x0BAD_5F8E);
+}
+
 fn run_one(row: &MatrixRow, policy_name: &str, workload_name: &str, seed: u64) {
     let ctx = format!(
         "row {{point {}, policy {policy_name}, workload {workload_name}, seed {seed:#x}}}",

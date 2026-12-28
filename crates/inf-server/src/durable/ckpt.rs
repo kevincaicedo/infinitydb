@@ -6,10 +6,10 @@ use super::*;
 
 use inf_foundation::FileOffsetRefused;
 use inf_log::fs::DueUnlink;
-use inf_log::{IckStream, SectionLease, SegmentId};
+use inf_log::{IckStream, LiveSetFileEntry, SectionLease, SegmentId};
 
 use super::ack_class::AckClasses;
-use crate::ckpt::{Finish, Landed};
+use crate::ckpt::{DiskNeed, Finish, Landed};
 
 // ---- tiered checkpoint walk (M4-S26; ADR-0057 D1/D3, ADR-0059 D3) ----
 
@@ -29,6 +29,17 @@ enum TierStep {
 
 /// Entries pulled per `ckpt_walk_slice` call (home-group granular).
 const TIER_WALK_CHUNK: usize = 256;
+
+/// What a visit weighs in a slice where nothing is staged for it: an address
+/// reference's bytes, so a slice visits at most the entries that one full of
+/// references names.
+const VISIT_BYTES: u32 = 24;
+
+/// Whether a step over a tiered table's index stopped at its entry count, which
+/// its visits then reached; one that ended its pass made fewer.
+fn stopped_at_count(step: &TierStep, tier_pass: u8, cursor: u64) -> bool {
+    matches!(step, TierStep::Progress) && tier_pass <= 1 && cursor != 0
+}
 
 /// One bounded step of a tiered namespace's hybrid walk. Passes: 0 =
 /// address refs (cold majority, zero record touches), 1 = RAM images,
@@ -74,7 +85,7 @@ fn tier_walk_step<F: SegmentFs>(
                 TIER_WALK_CHUNK,
                 |hash, addr| {
                     stream.stage_addr_ref(ns.0, w, hash, addr.to_raw());
-                    *emitted = emitted.saturating_add(24);
+                    *emitted = emitted.saturating_add(VISIT_BYTES);
                 },
                 |_image| {},
             );
@@ -134,23 +145,18 @@ fn tier_walk_step<F: SegmentFs>(
             // shrinks at `commit_retirement` — which the swap sequences
             // strictly after the walk — but that ordering is a coupling,
             // not an invariant, and an id-keyed resume costs nothing.
-            let files: Vec<_> = table
-                .live_set()
-                .files()
-                .iter()
-                .filter(|f| u64::from(f.id) >= *cursor)
-                .take(TIER_WALK_CHUNK)
-                .map(|f| (f.id, f.data_len, f.dead_bytes, f.byte_exact))
-                .collect();
-            if files.is_empty() {
+            let from = u32::try_from(*cursor).ok();
+            let mut files = from.map(|from| table.live_set_entries(from)).into_iter().flatten();
+            let Some(first) = files.next() else {
                 *cursor = 0;
                 *tier_pass = 3;
                 return TierStep::Progress;
-            }
-            for (file_id, data_len, dead_bytes, byte_exact) in &files {
-                stream.stage_live_set(ns.0, *file_id, *data_len, *dead_bytes, *byte_exact);
+            };
+            for entry in core::iter::once(first).chain(files).take(TIER_WALK_CHUNK) {
+                let LiveSetFileEntry { file_id, data_len, dead_bytes, byte_exact } = entry;
+                stream.stage_live_set(ns.0, file_id, data_len, dead_bytes, byte_exact);
                 *emitted = emitted.saturating_add(24);
-                *cursor = u64::from(*file_id) + 1;
+                *cursor = u64::from(file_id) + 1;
                 if stream.section_full() || *emitted >= slice_cap {
                     break;
                 }
@@ -471,6 +477,43 @@ impl<F: SegmentFs> DurableCell<F> {
         self.ckpt.phase = CkptPhase::AwaitBeginLsn { id, at };
     }
 
+    /// The trigger, where no walk is out: a cause that is due begins the next
+    /// checkpoint, once the last one's commit is over. `need` reads the tiered
+    /// tables, asked only where a checkpoint may begin.
+    fn begin_where_due(&mut self, now: Nanos, need: impl FnOnce() -> DiskNeed) {
+        // ADR-0088 D4: the accumulator is on-disk frame bytes (header,
+        // trailer, v3 padding — what the device saw); the record cap
+        // rides beside it; before the first checkpoint the interval is
+        // the floor alone (the published file's size is the only
+        // measurement — a content estimate chased a growing dataset
+        // and never fired, the node_e2e threshold test's finding).
+        let total = self.commit.stats().frame_bytes_queued;
+        let idle = self.manifest.idle();
+        if idle {
+            self.ckpt.at_rest(now);
+        }
+        if self.ckpt.tick_backoff() || !idle {
+            return;
+        }
+        let need = need();
+        let owed = self.ckpt.pressure.due(now, &need);
+        let Some(cause) = self.ckpt.should_begin(total, self.records_appended, owed) else {
+            return;
+        };
+        let id = self.ckpt.pending_id();
+        if !self.ckpt.begin_at_kept_marker(id, self.records_appended) {
+            let effect = MutationEffect::CkptBegin { ckpt_id: id };
+            match self.admit_marker(effect.encoded_len()) {
+                LogAdmission::Fits => self.stage_marker(id, &effect, total),
+                LogAdmission::Oversized | LogAdmission::Full | LogAdmission::NoSpace => {
+                    self.ckpt.note_begin_unplaced();
+                    return;
+                }
+            }
+        }
+        self.ckpt.begun(now, cause, &need);
+    }
+
     /// One fuzzy-checkpoint slice (M2-S10, ADR-0221 D11): runs under the
     /// `GroupClass::Checkpoint` deficit — `budget_units` convert at
     /// 1 unit ≈ 1 KiB streamed, hard-capped by `CkptConfig::slice_bytes`.
@@ -496,29 +539,12 @@ impl<F: SegmentFs> DurableCell<F> {
         // directory that cannot be opened, or no block for `MANIFEST.new`,
         // holds it, and the trigger, until an operator cures that.
         if matches!(self.ckpt.phase, CkptPhase::Idle) {
-            // ADR-0088 D4: the accumulator is on-disk frame bytes (header,
-            // trailer, v3 padding — what the device saw); the record cap
-            // rides beside it; before the first checkpoint the interval is
-            // the floor alone (the published file's size is the only
-            // measurement — a content estimate chased a growing dataset
-            // and never fired, the node_e2e threshold test's finding).
-            let total = self.commit.stats().frame_bytes_queued;
-            if self.ckpt.tick_backoff() {
-                return 0;
-            }
-            if self.manifest.idle() && self.ckpt.should_begin(total, self.records_appended) {
-                let id = self.ckpt.pending_id();
-                if self.ckpt.begin_at_kept_marker(id, self.records_appended) {
-                    return 0;
-                }
-                let effect = MutationEffect::CkptBegin { ckpt_id: id };
-                match self.admit_marker(effect.encoded_len()) {
-                    LogAdmission::Fits => self.stage_marker(id, &effect, total),
-                    LogAdmission::Oversized | LogAdmission::Full | LogAdmission::NoSpace => {
-                        self.ckpt.note_begin_unplaced();
-                    }
-                }
-            }
+            let tier = tier.as_deref();
+            let need = || tier.map(|tier| tier.disk_need(ks)).unwrap_or_default();
+            // Canary: the tables are read only in a turn that ran a command.
+            #[cfg(inf_canary_pressure_check_needs_traffic)]
+            let need = || if cx.commands() > 0 { need() } else { DiskNeed::default() };
+            self.begin_where_due(cx.now, need);
             return 0;
         }
         // Begin LSN resolves at LOG (`on_frame_sealed`); nothing to do yet.
@@ -594,6 +620,7 @@ impl<F: SegmentFs> DurableCell<F> {
             bound_splits: walk_bound_splits,
             tier_pass,
             walk_done,
+            stopped_at_visits,
             v2,
             sidecar_plan,
             sidecar_at,
@@ -609,6 +636,8 @@ impl<F: SegmentFs> DurableCell<F> {
             streamed_bytes,
             ..
         } = &mut **st;
+        // Set again below: a slice the device or the pace holds waits for it.
+        *stopped_at_visits = false;
         // One section in flight max: wait for its completion.
         if in_flight.is_some() {
             return 0;
@@ -650,11 +679,19 @@ impl<F: SegmentFs> DurableCell<F> {
         // Fill: pull post-images under the byte budget (the walker — the
         // resize-stable SCAN cursor, ADR-0221 D8).
         let mut emitted: u32 = 0;
+        // The weight of visits that staged less than a reference each: a pass
+        // names one class, and a step over the others stages nothing.
+        let mut unstaged: u32 = 0;
+        let mut visits: u64 = 0;
         let mut force_seal = false;
         let mut bound_splits = 0u64;
         let slice_cap = cfg.slice_bytes.min(budget_units.saturating_mul(1024)).max(1);
         if !*walk_done {
-            while emitted < slice_cap && !*walk_done && !stream.section_full() && !force_seal {
+            while emitted.saturating_add(unstaged) < slice_cap
+                && !*walk_done
+                && !stream.section_full()
+                && !force_seal
+            {
                 let Some(&ns_raw) = ns_ids.get(*ns_idx) else {
                     *walk_done = true;
                     break;
@@ -663,6 +700,7 @@ impl<F: SegmentFs> DurableCell<F> {
                 // Tiered namespaces walk the ADR-0057 hybrid (M4-S26):
                 // refs, images, live-set + blob sections, retirement scan.
                 if ks.is_tiered(ns) {
+                    let before = emitted;
                     let step = match (ks.tiered_store_mut(ns), tier.as_deref_mut()) {
                         (Some(table), Some(tc)) => match tc.ns_mut(ns) {
                             Some(t) => tier_walk_step(
@@ -683,6 +721,14 @@ impl<F: SegmentFs> DurableCell<F> {
                         // — unreachable when tiered namespaces exist).
                         _ => TierStep::NsDone,
                     };
+                    if stopped_at_count(&step, *tier_pass, *cursor) {
+                        visits += TIER_WALK_CHUNK as u64;
+                        // Canary: a visit that stages nothing weighs nothing.
+                        if !cfg!(inf_canary_walk_visits_unweighed) {
+                            let floor = TIER_WALK_CHUNK as u32 * VISIT_BYTES;
+                            unstaged += floor.saturating_sub(emitted - before);
+                        }
+                    }
                     match step {
                         TierStep::Progress => {}
                         TierStep::SealFirst => force_seal = true,
@@ -754,6 +800,8 @@ impl<F: SegmentFs> DurableCell<F> {
                     }
                 }
             }
+            *stopped_at_visits =
+                emitted < slice_cap && !*walk_done && !stream.section_full() && !force_seal;
         } else if !*sidecar_done {
             // Sidecar phase (M4.5-S06, ADR-0250 D1): derived data last —
             // converged trees stream after every record image. A v1
@@ -823,10 +871,11 @@ impl<F: SegmentFs> DurableCell<F> {
             }
         }
         *streamed_bytes += u64::from(emitted);
+        self.ckpt.note_slice_visits(visits);
         // Canary: the footer's sync is owed in every walk slice.
         #[cfg(inf_canary_ckpt_sync_each_slice)]
         self.commit.owe_through_now(SyncAsker::Footer);
-        emitted.div_ceil(1024).max(1)
+        emitted.saturating_add(unstaged).div_ceil(1024).max(1)
     }
 
     /// REAP: a checkpoint section/header/footer write completed — release
@@ -927,10 +976,12 @@ impl<F: SegmentFs> DurableCell<F> {
         // A MANIFEST just committed (dir-fsync durable): publish the
         // control-board slot — the `INF.CKPT WAIT`/`LASTSAVE` observable
         // (M2-S20, ADR-0021 D6).
-        if let Some((epoch, ckpt_id)) = self.manifest.take_published()
-            && let Some(control) = control
-        {
-            control.ckpt_board().slot(self.manifest.cell()).publish(epoch, ckpt_id, unix_now_ms);
+        if let Some((epoch, ckpt_id)) = self.manifest.take_published() {
+            self.ckpt.pressure.landed();
+            if let Some(control) = control {
+                let slot = control.ckpt_board().slot(self.manifest.cell());
+                slot.publish(epoch, ckpt_id, unix_now_ms);
+            }
         }
         if let Some(floor) = self.manifest.floor() {
             // Adaptive drain (M2.5-S11, ADR-0022 D8.4): the budget follows
@@ -1016,8 +1067,34 @@ impl<F: SegmentFs> DurableCell<F> {
         self.ckpt.req_epoch = self.ckpt.req_epoch.max(epoch);
     }
 
+    /// The stop's barrier passed: no table's disk pressure begins a checkpoint
+    /// from here (ADR-0236 A2.3).
+    pub fn close_pressure(&mut self) {
+        self.ckpt.pressure.close();
+    }
+
     /// Checkpoint gauges for the MAINTAIN stats flush.
     pub fn ckpt_stats(&self) -> CkptStats {
         self.ckpt.stats(self.records_appended)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A step weighs its whole count where it stopped at it: inside either pass
+    /// over the index, never where the pass ended or a section seals first, nor
+    /// in a pass that stages what it visits.
+    #[test]
+    fn a_step_weighs_its_count_only_where_it_stopped_there() {
+        for (pass, over_the_index) in [(0, true), (1, true), (2, false), (3, false), (4, false)] {
+            let inside = stopped_at_count(&TierStep::Progress, pass, 7);
+            assert_eq!(inside, over_the_index, "pass {pass}");
+            assert!(!stopped_at_count(&TierStep::Progress, pass, 0), "pass {pass}, ended");
+            for step in [TierStep::SealFirst, TierStep::SealForBound, TierStep::NsDone] {
+                assert!(!stopped_at_count(&step, pass, 7), "pass {pass}, a step that ends early");
+            }
+        }
     }
 }

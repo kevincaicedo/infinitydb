@@ -265,6 +265,20 @@ pub(crate) struct Consumed {
     pub(crate) outcome: RetireOutcome,
 }
 
+impl Consumed {
+    /// The bytes that left the disk: a retired file's, once it is gone. A failed
+    /// create's residue counts none, or a full device would answer each barren
+    /// attempt with room.
+    pub(crate) fn given_bytes(&self) -> u64 {
+        match (self.kind, self.outcome) {
+            (JobKind::Residue, _) | (JobKind::Retired, RetireOutcome::Retry(_)) => 0,
+            (JobKind::Retired, RetireOutcome::Unlinked | RetireOutcome::AlreadyAbsent) => {
+                self.meta.disk_bytes()
+            }
+        }
+    }
+}
+
 // ---- the cell's part ----------------------------------------------------
 
 /// Where a cell's transport stands in its stop.

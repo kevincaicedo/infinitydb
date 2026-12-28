@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use inf_foundation::fault::{self, FaultSpec, HoldGate};
-use inf_log::fs::{OpenedDir, SegmentFs, StdSegmentFile, StdSegmentFs, TierIoMode};
+use inf_log::fs::{OpenedDir, SegmentDir, SegmentFs, StdSegmentFile, StdSegmentFs, TierIoMode};
 use inf_server::{CkptSpace, ControlHandle, ControlInbox, load_catalog};
 use inf_store::ddl::{Answer, CreatePersisted, DdlRefusal, Receipt, Requested, TombstoneHeld};
 use inf_store::{FsyncClass, IndexCatalog, NsCatalog, NsExport, NsId, NsMode, NsSpec};
@@ -181,7 +181,7 @@ impl SegmentFs for RecordingFs {
         self.note("create", path);
         StdSegmentFs.create_meta_direct(path)
     }
-    fn open_dir(&self, dir: &Path) -> std::io::Result<StdSegmentFile> {
+    fn open_dir(&self, dir: &Path) -> std::io::Result<SegmentDir<StdSegmentFile>> {
         StdSegmentFs.open_dir(dir)
     }
     fn open_write(&self, path: &Path) -> std::io::Result<StdSegmentFile> {

@@ -7,8 +7,8 @@
 
 use std::os::fd::RawFd;
 
-use inf_foundation::FileOffset;
 use inf_foundation::time::Nanos;
+use inf_foundation::{DirFd, FileOffset};
 use inf_log::root::{RootFrameBuffer, RootFrameLease};
 use inf_runtime::{CompletionToken, IoOp, WriteBarrier};
 
@@ -337,11 +337,11 @@ impl NameSent {
     /// op: the one way to a `NameSent`.
     pub(super) fn push<H: RootHands>(
         buffer: RootFrameBuffer,
-        directory: RawFd,
+        directory: DirFd,
         token: CompletionToken,
         slice: &mut RootSlice<'_, '_, H>,
     ) -> NameSent {
-        slice.hands.push(IoOp::Fdatasync { fd: directory, token });
+        slice.hands.push(IoOp::DirSync { fd: directory, token });
         slice.charge.charge(0, 1);
         NameSent { buffer, token }
     }

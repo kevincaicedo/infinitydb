@@ -2,7 +2,7 @@
 //! no stamp attests, and the active segment's, at the ledger's head.
 
 use inf_foundation::time::Nanos;
-use inf_log::fs::{SegmentFile, SegmentFs};
+use inf_log::fs::{SegmentDir, SegmentFile, SegmentFs};
 use inf_log::limits::LEDGER_BOOT_RUN_ENTRIES;
 use inf_log::{BootDirs, FsyncTicket, LedgerClass, Lsn, SegmentId};
 use inf_runtime::{IoClass, IoOp, LoopCx};
@@ -182,7 +182,7 @@ impl<F: SegmentFs> DurableCell<F> {
         let nothing = Lsn::new(SegmentId(0), 0);
         let ahead = if cfg!(inf_canary_boot_floor_at_first_fold) { end } else { nothing };
         for handle in dirs.into_iter().flat_map(BootDirs::into_handles) {
-            self.arm_boot_barrier(cx, ahead, handle);
+            self.arm_boot_dir_barrier(cx, ahead, handle);
         }
         self.boot.armed_at = cx.now;
         self.boot.segments = unattested.segments();
@@ -196,7 +196,7 @@ impl<F: SegmentFs> DurableCell<F> {
         if let Some(fd) = self.rotor.active_raw_fd() {
             run.rest = rest;
             let ticket = self.commit.register_boot_barrier(end, None, cx.now);
-            self.push_boot_sync(cx, fd, ticket);
+            self.push_boot_sync(cx, IoOp::Fdatasync { fd, token: fsync_token(ticket) });
         }
         self.boot.state = BootState::Out(run);
         self.settle_boot_barriers(cx.now);
@@ -227,13 +227,21 @@ impl<F: SegmentFs> DurableCell<F> {
     ) -> Option<FsyncTicket> {
         let fd = file.raw_fd()?;
         let ticket = self.commit.register_boot_barrier(covers, Some(file), cx.now);
-        self.push_boot_sync(cx, fd, ticket);
+        self.push_boot_sync(cx, IoOp::Fdatasync { fd, token: fsync_token(ticket) });
         Some(ticket)
     }
 
-    fn push_boot_sync(&mut self, cx: &mut LoopCx<'_>, fd: std::os::fd::RawFd, ticket: FsyncTicket) {
+    /// As [`Self::arm_boot_barrier`], one on a boot directory: a full sync,
+    /// routed with the ledger's others (ADR-0261 D1).
+    fn arm_boot_dir_barrier(&mut self, cx: &mut LoopCx<'_>, covers: Lsn, dir: SegmentDir<F::File>) {
+        let Some(fd) = dir.dir_fd() else { return };
+        let ticket = self.commit.register_boot_dir_barrier(covers, dir, cx.now);
+        self.push_boot_sync(cx, IoOp::DirSync { fd, token: fsync_token(ticket) });
+    }
+
+    fn push_boot_sync(&mut self, cx: &mut LoopCx<'_>, sync: IoOp) {
         self.budget.charge(IoClass::LogFrame, 0, 1); // ledger-class barrier (ADR-0088 D7)
-        cx.push(IoOp::Fdatasync { fd, token: fsync_token(ticket) });
+        cx.push(sync);
     }
 
     /// Whether `ticket`'s sync was one of the run's with a segment still
@@ -263,7 +271,7 @@ impl<F: SegmentFs> DurableCell<F> {
                 self.fail_stop("boot segment open", "the file has no descriptor");
             };
             self.commit.hold_boot_segment(ticket, file);
-            self.push_boot_sync(cx, fd, ticket);
+            self.push_boot_sync(cx, IoOp::Fdatasync { fd, token: fsync_token(ticket) });
             if let Some(run) = self.boot.run_mut() {
                 run.entries[slot] = Some(RunEntry::Sync(ticket));
             }

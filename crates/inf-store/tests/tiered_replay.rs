@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use inf_foundation::fault::{self, FaultSpec};
-use inf_log::blob::{ExtentId, ExtentWriter};
+use inf_log::blob::ExtentWriter;
 use inf_log::fs::SegmentFs;
 use inf_log::fs::mem::{MemFile, MemFs};
 use inf_log::tier::{SealReason, probe_tier_file};
@@ -38,9 +38,10 @@ use inf_log::{
 };
 use inf_store::KeyHasher;
 use inf_store::{
-    BlobConfig, ColdKeyError, DemotionConfig, InstanceIssuer, LogicalAddr, RecoveredTier,
-    ReplayCounters, ReplayPhase, ReplayRefusal, SettleProgress, TierReplay, TieredLookup,
-    TieredTable, TypeTag, apply_ref_section, forced_collision_pair, recover_tiered_ns,
+    BlobConfig, ColdKeyError, CompactionWork, DemotionConfig, InstanceIssuer, LogicalAddr,
+    RecoveredTier, ReplayCounters, ReplayPhase, ReplayRefusal, SettleProgress, TierReplay,
+    TieredLookup, TieredTable, TypeTag, apply_ref_section, forced_collision_pair,
+    recover_tiered_ns,
 };
 use inf_store::{Keyspace, ReplayError};
 
@@ -219,7 +220,7 @@ impl Life {
         if let Some((addr, _, _)) = old {
             self.stage_markers(key, addr);
         }
-        let extent_id = ExtentId(self.table.allocate_extent_id());
+        let extent_id = self.table.allocate_extent_id().id();
         let mut w = ExtentWriter::create(
             &self.fs,
             Path::new(SHARD),
@@ -432,11 +433,7 @@ impl Life {
             }
         }
         after_images(self);
-        for f in self.table.live_set().files().to_vec() {
-            writer
-                .append_live_set(NS.0, f.id, f.data_len, f.dead_bytes, f.byte_exact)
-                .expect("0x04");
-        }
+        write_live_set(&mut writer, NS, &self.table);
         let blob_entries: Vec<(u64, u64, u64)> = self.table.extent_ckpt_entries().collect();
         for (addr, extent_id, len) in blob_entries {
             writer.append_blob_ref(NS.0, addr, extent_id, len).expect("0x05");
@@ -818,7 +815,7 @@ impl Ready {
                     f.dead_bytes
                 );
             } else {
-                assert!(f.byte_exact, "boot file {} is byte-exact (R11)", f.id);
+                assert!(f.is_byte_exact(), "boot file {} is byte-exact (R11)", f.id);
                 assert_eq!(f.dead_bytes, truth, "boot file {} dead bytes are exact", f.id);
             }
         }
@@ -1554,6 +1551,116 @@ fn a_death_the_crashed_life_charged_by_a_del_of_a_blind_set_pair_is_not_charged_
     next.checkpoint(2, |_| {});
 }
 
+// ---- the floor of a recovered file (ADR-0058 A1.2) -------------------------
+
+/// Where the crashed life deletes, beside its one checkpoint.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Deletes {
+    /// Behind the references and ahead of the live-set section: the entry
+    /// holds each death's length, and the tail its marker.
+    UnderTheWalk,
+    /// After it: the tail's markers alone tell of them, with no length.
+    AfterIt,
+}
+
+/// The shortest records there are, half of them deleted, then the crash and the
+/// boot. The empty key's record is 8 bytes long and every other 9.
+fn shortest_records_boot(deletes: Deletes) -> Ready {
+    let mut life = Life::new(DemotionConfig::for_budget(BUDGET, PAGE));
+    let short = |byte: u8| [byte];
+    life.set(b"", b"");
+    for byte in 0..200 {
+        life.set(&short(byte), b"");
+    }
+    for i in 0..1400u64 {
+        life.set(&format!("cold:{i:05}").into_bytes(), &[0x11; 900]);
+        if i.is_multiple_of(64) {
+            life.maintain();
+        }
+    }
+    life.maintain();
+    let delete = |life: &mut Life| {
+        life.del(b"");
+        for byte in 0..100 {
+            life.del(&short(byte));
+        }
+    };
+    life.checkpoint(1, |life| {
+        if deletes == Deletes::UnderTheWalk {
+            delete(life);
+        }
+    });
+    if deletes == Deletes::AfterIt {
+        delete(&mut life);
+    }
+    let durable = life.crash();
+    let mut boot = durable.boot();
+    boot.replay_tail(&durable.tail);
+    let ready = boot.finish();
+    // The oracle first: a count above the bytes that no slot names.
+    ready.audit(&durable.model, false);
+    let file = &ready.table.live_set().files()[0];
+    assert!(file.recovered && file.base == 0, "VACUOUS: the short records are not in it");
+    ready
+}
+
+/// The first file's dead bytes as the boot counts them and as its slots leave
+/// them, and how many records were deleted.
+fn shortest_records_deleted(ready: &Ready) -> (u64, u64, u64) {
+    let file = &ready.table.live_set().files()[0];
+    let live: u64 = ready
+        .slots()
+        .iter()
+        .filter(|slot| slot.addr.to_raw() < file.data_len)
+        .map(|slot| slot.len)
+        .sum();
+    (file.dead_bytes, file.data_len - live, 101)
+}
+
+/// Replay takes a slot by its marker, which has no length: the file counts the
+/// shortest record there is, so it is seen, and never more than is dead. Red
+/// under `inf_canary_replay_floor_left_out`: nothing counted.
+#[test]
+fn a_file_counts_the_shortest_record_for_each_slot_that_replay_took() {
+    let ready = shortest_records_boot(Deletes::AfterIt);
+    let (dead, truth, taken) = shortest_records_deleted(&ready);
+    assert_eq!(truth, 8 + 100 * 9, "VACUOUS: the file has other dead bytes");
+    assert_eq!(dead, 8 * taken, "UNSEEN: a taken slot counts the shortest record");
+}
+
+/// A death that the entry and a marker both tell is one: the greater of the
+/// two bounds stands. On the shortest records the entry's bytes are the whole
+/// truth, so any sum is above it. Red under `inf_canary_replay_floor_adds`: the
+/// census finds the file above its true dead bytes.
+#[test]
+fn a_death_the_entry_and_a_marker_both_tell_counts_once_on_the_shortest_records() {
+    let ready = shortest_records_boot(Deletes::UnderTheWalk);
+    let (dead, truth, _) = shortest_records_deleted(&ready);
+    assert_eq!(truth, 8 + 100 * 9, "VACUOUS: the file has other dead bytes");
+    assert_eq!(dead, truth, "the entry held each death with its length");
+}
+
+/// The measure reads the file to its last byte, whatever a turn reads: first the
+/// record of eight bytes alone, a header and nothing behind it. Its count is
+/// then every byte that no slot names (ADR-0058 A1.4).
+#[test]
+fn a_measure_counts_the_shortest_records_there_are() {
+    let mut ready = shortest_records_boot(Deletes::AfterIt);
+    let mut turn = 8;
+    while let CompactionWork::Measure { file_id: 0, addr, len } =
+        ready.table.compaction_work(&ready.flush, false, turn)
+    {
+        let len = usize::try_from(len).expect("fits");
+        let chunk = read_cold(&ready.flush, &ready.fs, addr.to_raw(), len).expect("chunk");
+        let applied = ready.table.measure_apply(0, addr, &chunk);
+        assert!(turn != 8 || applied.consumed == 8, "the header alone is the record");
+        turn = if applied.consumed == 0 { applied.need } else { 512 };
+    }
+    let (dead, truth, _) = shortest_records_deleted(&ready);
+    assert_eq!((dead, truth), (truth, 8 + 100 * 9));
+    assert!(ready.table.live_set().files()[0].is_byte_exact());
+}
+
 // ---- a live-set entry for an unmanifested file (R11) -----------------------
 
 /// ADR-0174 R11 at its narrowest: a live-set entry whose id names
@@ -1591,7 +1698,7 @@ fn a_live_set_entry_naming_a_boot_file_restores_nothing() {
     let after =
         ready.table.live_set().files().iter().find(|f| f.id == boot_file.id).expect("filed");
     assert_eq!(after.dead_bytes, boot_file.dead_bytes, "a boot file's counters are its own (R11)");
-    assert!(after.byte_exact);
+    assert!(after.is_byte_exact());
 }
 
 /// The crashed life's last file filed under one frame and never named
@@ -1638,7 +1745,10 @@ fn an_unmanifested_file_reused_by_the_boot_stays_byte_exact() {
     let ready = boot.finish();
     ready.audit(&durable.model, true);
     let reused = ready.table.live_set().files().iter().find(|f| f.id == unnamed_id).expect("filed");
-    assert!(reused.byte_exact && !reused.recovered, "the boot file's counters are its own (R11)");
+    assert!(
+        reused.is_byte_exact() && !reused.recovered,
+        "the boot file's counters are its own (R11)"
+    );
 }
 
 // ---- input no engine writes; the identity row -----------------------------
@@ -2377,6 +2487,11 @@ fn a_blob_ref_settled_during_image_load_is_released_at_the_end_of_the_checkpoint
 /// rounds, so the record is cold; returns its address.
 fn demote_one(life: &mut Life, key: &[u8]) -> LogicalAddr {
     life.set(key, &[0x44; 300]);
+    demoted(life, key)
+}
+
+/// The same of the record `key` has.
+fn demoted(life: &mut Life, key: &[u8]) -> LogicalAddr {
     for i in 0..600u64 {
         life.set(&format!("cold:{i:05}").into_bytes(), &[0x11; 900]);
         if i.is_multiple_of(64) {
@@ -2449,6 +2564,31 @@ fn an_imaged_ticket_winner_is_not_also_a_blob_reference_entry() {
     let ready = boot.finish();
     ready.audit(&durable.model, false);
     assert_eq!(counters.demote_steps, 0, "VACUOUS: the boot demoted; this row needs one that fits");
+}
+
+/// A walk images the winner of an open ticket, flushed or not: the next life
+/// has the record elsewhere, and its place here is dead then with no marker to
+/// tell it. So the entry of its file calls no count exact, though the file ends
+/// below the walk's watermark, and every other such file's does (ADR-0058 A1.3).
+#[test]
+fn a_file_that_holds_a_tickets_winner_has_no_exact_entry() {
+    let mut life = Life::new(DemotionConfig::for_budget(BUDGET, PAGE));
+    life.table.set_shadow_enabled(true);
+    demote_one(&mut life, b"victim");
+    life.shadow_set(b"victim", b"newer");
+    let found = life.table.lookup(b"victim", Life::hash(b"victim"), &[]);
+    let TieredLookup::Ram(winner) = found else { panic!("VACUOUS: not in RAM") };
+    // A file's length on, so that the winner's file ends below the watermark.
+    flush_past(&mut life, winner, FILE_CAPACITY);
+    let watermark = life.table.begin_ckpt_walk(1).to_raw();
+    let files = life.table.live_set().files().iter();
+    let below = files.filter(|f| f.base + f.data_len <= watermark);
+    let holds = below.map(|f| (f.base..f.base + f.data_len).contains(&winner.to_raw()));
+    let holds: Vec<bool> = holds.collect();
+    assert!(holds.contains(&true) && holds.contains(&false), "VACUOUS: {holds:?}");
+    let entries = life.table.live_set_entries(0).take(holds.len());
+    let inexact: Vec<bool> = entries.map(|entry| !entry.byte_exact).collect();
+    assert_eq!(inexact, holds, "WINNER: the files that hold it, and those that say so");
 }
 
 /// Where in the walk a ticket ends.
@@ -2527,6 +2667,122 @@ fn a_ticket_that_ends_before_the_images_keeps_its_winner_imaged() {
 #[test]
 fn a_ticket_that_ends_after_the_images_keeps_its_blob_entry_out_of_the_section() {
     a_ticket_ends_mid_walk(TicketEnds::AfterTheImages);
+}
+
+/// Where a ticket's winner lies as it settles under a walk (ADR-0260 D1).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum WinnerAt {
+    /// Below the flushed watermark: latched, so imaged.
+    BelowTheWatermark,
+    /// From the watermark to the cut.
+    BelowTheCut,
+    /// Written under the walk: in the log alone.
+    AboveTheCut,
+}
+
+/// A ticket of `key` settles under the walk as its passes stand `stage`
+/// through: `0` before the reference pass, `1` between the two index passes,
+/// `2` behind the images. The checkpoint lands, and a boot that fits makes of
+/// the pair what the unit and the log hold.
+///
+/// The oracle first: a boot whose image names the twin settles the pair again
+/// and charges the death itself, so a live-set section that held the bytes
+/// too has the recovered file above its true dead bytes. With a `blob_twin`
+/// the settle releases an extent the reference pass may have named: the 0x05
+/// section leaves it out, and the boot's count of it is its slots'.
+fn a_ticket_settles_under_a_walk(winner_at: WinnerAt, stage: usize, blob_twin: bool) {
+    let row = format!("winner {winner_at:?}, stage {stage}, blob twin {blob_twin}");
+    let demote = DemotionConfig::for_budget(BUDGET, PAGE);
+    let blob = BlobConfig { threshold_bytes: 2048, max_bytes: 1 << 20 };
+    let (key, hash) = (b"victim".as_slice(), Life::hash(b"victim"));
+    let mut life = Life::new(demote);
+    life.table.set_blob_config(blob);
+    life.table.set_shadow_enabled(true);
+    if blob_twin {
+        life.set_blob(key, &[0x99; 4096]);
+    } else {
+        life.set(key, &[0x44; 300]);
+    }
+    let cold = demoted(&mut life, key);
+    if winner_at != WinnerAt::AboveTheCut {
+        life.shadow_set(key, b"newer");
+    }
+    if winner_at == WinnerAt::BelowTheWatermark {
+        let TieredLookup::Ram(winner) = life.table.lookup(key, hash, &[]) else {
+            panic!("VACUOUS: the winner is not in RAM");
+        };
+        flush_past(&mut life, winner, 0);
+    }
+    let twin_file = |table: &TieredTable| {
+        let files = table.live_set().files();
+        let at = files.partition_point(|f| f.base + f.data_len <= cold.to_raw());
+        (files[at].dead_bytes, files[at].unref_stamp)
+    };
+    let twin = |flush: &TierFlush<MemFs>, fs: &MemFs| {
+        let head = read_cold(flush, fs, cold.to_raw(), 8).expect("header");
+        let len = TieredTable::record_len_from_header(&head);
+        read_cold(flush, fs, cold.to_raw(), len).expect("twin")
+    };
+    let mut under = None;
+    let mut settle = |life: &mut Life, now: usize| {
+        if now == 0 && winner_at == WinnerAt::AboveTheCut {
+            life.shadow_set(key, b"newer");
+        }
+        if now == stage {
+            let before = twin_file(&life.table).0;
+            let image = twin(&life.flush, &life.fs);
+            let verdict = life.table.resolve_shadow(hash, cold, &image);
+            let (dead, stamp) = twin_file(&life.table);
+            under = Some((verdict, dead - before, stamp, before + image.len() as u64));
+        }
+    };
+    let steps = std::cell::RefCell::new(&mut settle);
+    life.checkpoint_staged(
+        1,
+        |life| steps.borrow_mut()(life, 0),
+        |life| steps.borrow_mut()(life, 1),
+        &[],
+        &[],
+        |life| steps.borrow_mut()(life, 2),
+    );
+    let (named, after) = (life.named.clone(), twin_file(&life.table).0);
+    let durable = life.crash();
+    let mut boot = durable.boot_with(demote, |table| table.set_blob_config(blob));
+    boot.replay_tail(&durable.tail);
+    let mut ready = boot.finish();
+    let paired = ready.table.shadow_pending();
+    let (verdict, dead, stamp, whole) = under.expect("the stage was reached");
+    if paired > 0 {
+        let image = twin(&ready.flush, &ready.fs);
+        let again = ready.table.resolve_shadow(hash, cold, &image);
+        assert_eq!(again, inf_store::ShadowVerdict::SameKey, "{row}: the pair of the unit");
+        assert_eq!(twin_file(&ready.table).0, whole, "{row}: with no walk out, at the settle");
+    }
+    ready.audit(&durable.model, false);
+    assert_eq!(verdict, inf_store::ShadowVerdict::SameKey, "{row}: a ticket waits for the walk");
+    assert_eq!((dead, stamp, after), (0, 1, whole), "{row}: the bytes behind the walk, once");
+    // Settled ahead of the reference pass, the twin is in no pass; else in one.
+    let twins = named.refs.iter().filter(|addr| **addr == cold.to_raw()).count();
+    let winners = named.images.iter().filter(|(name, _)| name == key).count();
+    assert_eq!(twins, usize::from(stage > 0), "{row}: the twin's references");
+    assert_eq!(winners, usize::from(winner_at != WinnerAt::AboveTheCut), "{row}: its images");
+    assert_eq!(paired, twins, "{row}: the boot pairs what the image names");
+    assert!(named.blobs.is_empty(), "{row}: a released extent is listed: {:?}", named.blobs);
+}
+
+/// A death settled under a walk is counted once over a crash behind its
+/// landing, wherever the winner lies and however far the walk has come.
+#[test]
+fn a_ticket_settled_under_a_walk_is_counted_dead_once_over_a_boot() {
+    for winner_at in [WinnerAt::BelowTheWatermark, WinnerAt::BelowTheCut, WinnerAt::AboveTheCut] {
+        // First between the references and the live sets, the one stage whose
+        // image holds both the twin and bytes counted early.
+        for stage in [1, 2, 0] {
+            for blob_twin in [false, true] {
+                a_ticket_settles_under_a_walk(winner_at, stage, blob_twin);
+            }
+        }
+    }
 }
 
 // ---- the cut: what is written after a walk's begin (ADR-0260 D1, D2) ------

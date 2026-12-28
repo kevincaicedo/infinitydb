@@ -764,10 +764,10 @@ interface-freeze discipline). The token *layout* is unchanged; `TokenClass` gain
   `FrameLease` is the canonical proof (buffers never reallocate; reset only
   on release). Construction lives in the plane; `inf-log` stays
   `#![forbid(unsafe_code)]`. S08 decides `inf-server`'s shape (ADR-0013).
-- `IoOp` has no `fallocate` or rename op and no op of its own for a
-  directory sync: a rename is a `SegmentFs` call; a directory sync is a
-  blocking `SegmentFs::sync_dir` or an `IoOp::Fdatasync` on a directory fd
-  (the boot barriers, the checkpoint directory's sync); no production path
+- `IoOp` has no `fallocate` or rename op: a rename is a `SegmentFs` call; a
+  directory sync is a blocking `SegmentFs::sync_dir` or an
+  `IoOp::DirSync { fd: DirFd, token }`, ending in its asker's token class
+  (ADR-0261 D1), and no `Fdatasync` takes a `DirFd`; no production path
   reserves blocks with `fallocate` (write-through segments are pre-zeroed
   instead, ADR-0086 D4).
 
@@ -821,9 +821,11 @@ discipline:
   enables (ADR-0222).
 
 - **Boot/prealloc metadata barriers** (`GroupCommit::register_boot_barrier`
-  / `register_prealloc_barrier`, `SyncReason::{BootBarrier,
-  PreallocBarrier}`): driver-ridden fdatasyncs on dir handles (held by the
-  ledger until `Synced`) and the active segment fd. Boot barriers enter at
+  / `register_boot_dir_barrier` / `register_prealloc_barrier`,
+  `SyncReason::{BootBarrier, PreallocBarrier}`): driver-ridden, a `DirSync`
+  on a `SegmentDir` (held by the ledger until `Synced`) and an `Fdatasync`
+  on a segment. `SegmentFs::open_dir` answers a `SegmentDir`, which has a
+  `DirFd` and no blocking sync. Boot barriers enter at
   the head of the ledger: the directories', then the two oldest segments
   no stamp attests, then the active segment's, which alone covers the
   replay's end, each ahead of it nothing (ADR-0243 D2); prealloc barriers
@@ -997,6 +999,14 @@ tail and the next frame's owing, for a stop's diagnostic), `drained()`,
 > under `push_pending`'s slot assert; `register_attest_fsync` is new. No
 > signature of `note_frame_queued`, `note_frame_written` or
 > `register_standalone_fsync` moves.
+
+> **Accepted 2026-12-26 — ADR-0263:** an ack point carries the instant its
+> oldest `everysec` record was staged, and two merged points keep the older.
+> `stage` answers whether the record's reply waits: an `everysec` record's
+> does once the oldest uncovered one is as old as the node's cap. The FLUSH
+> slot is unchanged. The instant is built (D3): `AckPoint::since`, set from
+> `GroupCommit::everysec_unqueued()` at the head of the LOG step, ahead of
+> every hold. The answer is not built.
 
 **M4.5-S34 amendment (ADR-0086 D5):** `SyncReason::WriteThrough` (ticket
 registered with its frame by `note_frame_queued`, completed from
@@ -1210,9 +1220,15 @@ footer  := tag 0x02 · section_count u32 · records_total u64 · ns_count u32 ·
   the arm refuse typed (`LiveSetSectionUnsupported`). Readers:
   `read_ick_hybrid`/`next_step_hybrid` grew the third handler
   (`IckLiveSetSection` → `LiveSetFileEntry`); writers:
-  `IckStream::stage_live_set`, `SyncIckWriter::append_live_set`. Restore
-  clamps per ADR-0058 D5 (length-match or nothing; byte-exact only when
-  fully dead) — dead bytes only ever under-count across recovery.
+  `IckStream::stage_live_set`, `SyncIckWriter::append_live_set`. The
+  entries of a walk are `TieredTable::live_set_entries`' alone, which sets
+  bit0 where the count is every dead byte and the walk left none out
+  (ADR-0058 A1.3). Restore clamps per ADR-0058 D5, takes every byte past a
+  shorter entry as dead (ADR-0247 A1) and keeps bit0 where replay took no
+  slot of the file: dead bytes only ever under-count across recovery. A
+  recovered file whose count is such a bound is read once by the measure
+  (A1.4), a chunk a MAINTAIN turn in turns with compaction, and its count
+  set where the scan finds as many live records as the file has slots.
   Also under this amendment: `Index::position_of` now enforces the D4
   exact-pair discipline against the **full sidecar hash** for tiered
   tables (addresses are per-life, so `(tag, addr)` alone collides
@@ -1239,6 +1255,12 @@ footer  := tag 0x02 · section_count u32 · records_total u64 · ns_count u32 ·
   bound is a release assert). No format change — tag 8's shape is
   untouched; only the marker count per mutation and the replay register
   changed. Origin entries drop at covering swaps by walk stamp.
+  A rewrite in place displaces nothing and stages its origins' markers
+  alone, but for the time from a checkpoint's begin marker to the begin
+  of that table's walk: there it stages its own address's too (ADR-0260
+  D10), since the record may be flushed before the walk begins, and the
+  image then names it by reference. A boot with no such marker settles
+  the pair by a cold read.
 - Checkpoint I/O failure **aborts the checkpoint, never the process**
   (deliberately narrower than the log's fsync fail-stop rule — nothing
   was acked against the checkpoint and the log stays authoritative).
@@ -1255,7 +1277,8 @@ footer  := tag 0x02 · section_count u32 · records_total u64 · ns_count u32 ·
   the trigger's base moves to the marker's totals, `ckpt_bytes_last` is the
   image's, the interval is derived. An attempt that ends before that hands its
   cause back as that cause: a request to the latch, an interval left due, never
-  an interval or a relocation pressure as a request (ADR-0221 D4).
+  an interval as a request (ADR-0221 D4). Disk pressure latches nothing: the
+  tables are asked again (ADR-0236 A2.3).
 
 - Manual requests are issued, never counted (ADR-0159 D1, A1):
   - A boot's partition (`inf_foundation::issue`) mints `N + 1` quotas of
@@ -1359,11 +1382,12 @@ the cap, which bounds recovery); `derive_interval` release-asserts
 > `interval ≤ max(cap, floor)` when a cap exists: a cap below the floor
 > yields the floor. `replay_bytes_per_s` is the probed read rows' per-cell
 > share (1 GiB/s only on an unprobed node). `interval_bytes = 0` disables
-> the interval cause only; the relocation-pressure cause is not built.
+> the interval cause only; what a table's disk pressure begins is ADR-0236's.
 
 > **Accepted 2026-12-11, implementation open — ADR-0236:** ADR-0236 states this section's rule in ADR-0180's place. A checkpoint's start conditions are judged in one order. One that can last until an operator acts has a typed cause: a root held for space, a tail with no next segment, a walk that aborted twice in a row, a section past its tier-file bound.
 > A request made or latched while a cause stands is answered refused, never left waiting; the request stands and is published once the cause ends. A root held for space refuses the epoch of a walk in flight, and a request latched behind that walk, only once a retry of its held frame has failed; where the retry lands neither is refused.
-> When index segments land, the interval's record arm also counts each moved, promoted or settled record as up to 40 records. The relocation-pressure cause is not built.
+> When index segments land, the interval's record arm also counts each moved, promoted or settled record as up to 40 records.
+> A tiered table under disk pressure begins a checkpoint where its landing gives space back: once a second at most while a write is refused, twice a minute otherwise. `--ckpt-interval-bytes 0` does not turn it off.
 
 A begin needs `admit_marker` to answer `Fits`, or the kept marker of an
 attempt that ended before its commit, in the place of staging room for the
@@ -1787,7 +1811,8 @@ count the arrivals that found it full.
   durable watermark's, never an active segment whose directory entry is owed
   (ADR-0221 D5); decode admits holes (M5/M7 publish them).
 - Swap = write-new + fdatasync + rename + dir-fsync, always. On the
-  reactor tier the fsync-class steps ride `BackendDriver` as
+  reactor tier the fsync-class steps (an `Fdatasync` of the staging, a
+  `DirSync` of each directory) ride `BackendDriver` as
   `TokenClass::ManifestSync` barriers (one in flight per cell) and the
   staging create is barrier-free (`SegmentFs::create_meta`); the
   synchronous `write_unit` remains for tests/control tiers — same
@@ -1891,6 +1916,21 @@ count the arrivals that found it full.
   a gap go with their segment, so the next boot reads 0. Frames behind a hole
   in the segment the log resumes in stay until a write stands over them: a
   boot ahead of that counts them again.
+- `everysec_uncovered_age_ms` and `everysec_uncovered_age_ms_max` in `INFO
+  persistence`, node scope (ADR-0263 D3): the age of the oldest `everysec`
+  record no flush covers, and the greatest one had since the start, in whole
+  milliseconds. Each cell publishes its oldest record's instant, by the wall
+  clock, on its slot of the memory board at the end of the LOG step that
+  changed it, and the reader subtracts, so a cell that stands still shows an
+  age that grows. The reply of the cell's own client leaves after that step;
+  under `--early-fabric-flush` a reply to another cell can leave ahead of it,
+  so a peer may answer a write that `INFO` shows a loop step later. A cell
+  reads the system clock once, at its start: a step of it between the starts
+  of two cells moves the age one shows of the other by as much, for the
+  node's life. The maximum is raised where the watermark passes a frame, and
+  the greater of it and the age is shown. A record of the engine's own (a
+  checkpoint's begin marker) counts as a write does; what an earlier run left
+  uncovered is `boot_durable`'s. Both read 0 on a node with no such record.
 - Fuzz: `manifest_decode` (envelope + payload, canonicality oracle),
   fuzzed by the full CI's smoke and the nightly, as every target is.
 - **M4-S12 amendment (ADR-0057 D5/D6) — epoch 2 tier sections.** The
@@ -2311,7 +2351,20 @@ count the arrivals that found it full.
      `INF.NS INFO` reports the bound as `inline-record-max`. `INFO tiering`
      reports `tiering_promote_skip_long` and `tiering_long_kept`, and
      `long_kept=` on a namespace's line: the files left so, on the answering
-     cell.
+     cell. Beside it `low_files=` and `low_bytes=` are the recovered files
+     whose dead bytes are a lower bound and the bytes not yet known of them;
+     `tiering_measured_bytes`, `tiering_measure_passed` and
+     `tiering_measure_disagreed` are what the measure read, the files it
+     passes over now and the scans that set nothing (ADR-0058 A1.4).
+     A boot takes a record longer than the bound, from a checkpoint or the
+     log, as the 24-byte reference to an extent it writes and syncs first
+     (ADR-0257 D2): `StoredBounds::replayed` answers `Inline` or `Long`, and
+     `TierReplay` owns the start's extents. `INFO tiering` counts them in
+     `tiering_long_to_extent`. Their ids are a space of their own (D3):
+     `StartExtentIds`, bit 63 and the checkpoint the start read, never a
+     `LifeExtentId`, which is what `MutationEffect::StringSetExtent` takes.
+     The tier map removes the extents of dead starts of its checkpoint, a
+     refusing cell those of its own.
      A write or a move that finds no room leaves its need, one address a
      table (ADR-0257 D4): the region is sealed up to it, then its tier file
      by the stall's own mark, which is no commit's watermark, and a refused
@@ -2557,6 +2610,7 @@ so promotion is free.
 | 1.27 | `note_frame_queued` / `note_frame_written`: a queue entry holds its frame's staging lease, submit time and the barrier its write settles until its one `LogWritten`, which hands them back | A second table beside the queue (the plane's in-flight list, found by a scan and removed mid-list) is a second fact of which frames are unwritten | type: `QueuedFrame::flight` is `Unwritten { lease, submitted_at, barrier }` or `Written`; a second `LogWritten` is a release fail-stop (`frame written twice`); the call that publishes the entry registers its barrier, once, with the flight whole (ADR-0197 D2) | keep — **added 2026-10-29**, **restated 2026-10-30** |
 | 1.22 | `DurableCell::note_issued`: a hold episode (`frame_held`, `fill_since`, `group_since`) ends only at the issue — the frame's `queue_frame` or the standalone's fdatasync; a reservation that waits keeps the episode | The standalone path left `group_since` open, so the next episode's first sight read as elapsed and sealed at once (the hold intermittently inert, `frame_waits_group` under-counted); the reservation-failure returns inflated `frame_waits_*` by one per return | two `assert!` **release** at each decision (`open group-hold episode without a held frame`, the fill twin); `DurableStats::{hold_open, fill_hold_open, group_hold_open}` under the DST's hold-episode oracle on every durable scenario (`m2-group-hold` 24/24 seeds red pre-fix, `m2-durable` 6/24 — the ARM seeds) | keep — **added 2026-09-13 (ADR-0092 D1 rule 6 amendment)** |
 | 1.28 | `sync_due()`: a due exists only while its target is above the coverage tail or the next frame owes a barrier; nothing clears it, and the registration whose coverage reaches it discharges it | A due set over an entry in flight that already covered every queued byte outlived that entry on a quiet cell, so a graceful stop's `quiescent()` never held | type (`Owed`; `sync_due()` is the comparison, and the next frame's owing exists only beside a staged record); pinned by `a_tick_over_a_covering_standalone_owes_nothing`, `a_tick_over_a_covering_linked_sync_owes_nothing` and `a_tick_over_a_covering_write_through_ticket_owes_nothing`; the clean-stop liveness oracle on the `m2-stop-tick` DST scenario | keep — added (ADR-0199) |
+| 1.29 | `AckPoint::since`, the builder's mark and the cell's oldest (`EverysecAge`): a point carries the loop clock at which the oldest `everysec` record it stands for was staged, a merge keeps the older of two, and the cell's oldest is the first marked point's, else the builder's | A younger mark would show an age under that of a write a power cut can take | the mark is set at the head of the LOG step, ahead of every hold; `debug_assert_eq!` at the queueing that a frame is marked exactly when it holds an `everysec` record; `everysec_age::older` is the one merge rule; pinned against a list that never merges by `a_merged_point_keeps_the_oldest_mark_it_stands_for`, whose canary is `inf_canary_ack_merge_keeps_later`, and on the node's board, over rotations, holds and every barrier, against a disk that says what a cut takes by `the_board_never_says_a_younger_record_than_a_cut_takes` | keep — added (ADR-0263 D3) |
 
 > **Accepted 2026-12-12, implementation open — ADR-0243:** three rows join with
 > the hold: at every seal the bytes queued above the greater of the frame's
@@ -2800,7 +2854,8 @@ The reactor-drive flush state machine (`TierFlush` round state in
   effect, so a refused plan stages nothing. A round is at most 70 writes,
   4 barriers and 3 effects — 74 ops under the 8-bit op index — in capped
   holders built empty with the pipeline, with its staged seals (2); the
-  created file's two directory handles are one value, held from the
+  created file's two directory handles, each synced by a `DirSync` of the
+  round, are one value, held from the
   file's stage to the round's end; its windows come from fixed storage
   built whole with the pipeline, `⌈max(S, M)/Q⌉` batch windows and 5
   single ones, capacity reserved at the build and each window zeroed at
@@ -2970,6 +3025,11 @@ The reactor-drive flush state machine (`TierFlush` round state in
   walk pin holds release at the lowest latched winner, which the table
   hands it from the latch as the walk begins, until the walk ends, so a
   ticket that ends mid-walk leaves its winner imaged and RAM-resident.
+  A ticket settles under a walk as beside none, so its own pin never
+  lasts as long as one: the twin's slot, its file's stamp and the
+  winner's origin at once, the death's bytes in the file's counter as the
+  walk ends (`FileLiveSet::settled_bytes`), since the next life settles
+  again what the image named and charges it then (ADR-0260 D9).
   What that holds: the bytes from the lowest latched winner up to the
   watermark, at most the pinned suffix as the walk began (throttled at
   `MEM-BUDGET / 8` and bounded by the committed window, ADR-0093 A6),
@@ -2980,11 +3040,13 @@ The reactor-drive flush state machine (`TierFlush` round state in
   namespace's `tiering_ns<id>` line.
   Pinned by
   `an_imaged_ticket_winner_is_not_also_a_blob_reference_entry`,
+  `a_ticket_settled_under_a_walk_is_counted_dead_once_over_a_boot`,
   `a_ticket_that_ends_before_the_images_keeps_its_winner_imaged`,
   `a_ticket_that_ends_after_the_images_keeps_its_blob_entry_out_of_the_section`
   and `a_walk_pins_release_at_its_lowest_image_until_it_ends`; canaries
-  `inf_canary_ckpt_image_listed`, `inf_canary_ckpt_form_unlatched` and
-  `inf_canary_ckpt_pin_at_watermark`.
+  `inf_canary_ckpt_image_listed`, `inf_canary_ckpt_form_unlatched`,
+  `inf_canary_ckpt_pin_at_watermark`, `inf_canary_settle_waits_for_walk`
+  and `inf_canary_settle_counted_early`.
 
   > **Accepted 2026-12-25, implementation open — ADR-0260**, which
   > supersedes ADR-0184: a checkpoint fixes a cut at each table's turn, and
@@ -3002,7 +3064,8 @@ The reactor-drive flush state machine (`TierFlush` round state in
   removes nothing (`a_foreign_image_is_a_collision_and_removes_nothing`).
 - **Exact death, bounded origin chain** — the same-key removal calls
   `note_death(cold, image.len())` (the space identity and the per-file
-  counters move by the truth — `check_accounting` after every step in
+  counters move by the truth, the latter at a walk's end where one is
+  out — `check_accounting` after every step in
   the store suite) and chains the twin plus its own origins into the
   winner's list, release-asserted `≤ RELOC_ORIGIN_CAP` (admission
   refuses a candidate whose list has no room — `fallback_origin`).

@@ -94,7 +94,7 @@ fn booting(fs: &MemFs, budget: u64, n: u64) -> (Keyspace, Lent) {
         &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
     );
     let table = ks.tiered_store(NS).expect("materialized");
-    let machine = TierReplay::new(BootFlush::new(flush, Vec::new()), table);
+    let machine = TierReplay::new(BootFlush::new(flush, Vec::new()), table, 0);
     (ks, Lent { machine })
 }
 

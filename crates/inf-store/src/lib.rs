@@ -141,7 +141,7 @@ pub use keyspace::{
     TieredUsage, TrimAllowance, drive_record,
 };
 pub use limits::{NS_PATH_ENTRIES_MAX, PathEntriesMax, REPLY_STREAM_OWNERS_MAX};
-pub use live_set::{FileLiveSet, LiveSet};
+pub use live_set::{FileLiveSet, LiveSet, MeasureStats};
 pub use ns::{
     FIRST_NAMED_NS_ID, NsError, NsMode, NsSpec, TierSpec, ddl, is_default_name, valid_ns_name,
 };
@@ -187,8 +187,8 @@ pub use tiered::shadow::{
 #[cfg(feature = "collision-oracle")]
 pub use tiered::shadow::{filter_collision_pairs, forced_collision_pair, forced_collision_triple};
 pub use tiered::{
-    ColdCandidate, KeySearch, LengthBound, LengthRefusal, Probed, RELOC_ORIGIN_CAP, RecordParts,
-    SealedFiles, Standing, TieredLookup, TieredTable,
+    ColdCandidate, KeySearch, LandingOwed, LengthBound, LengthRefusal, Probed, RELOC_ORIGIN_CAP,
+    RecordParts, SealedFiles, Standing, TierFileBytes, TieredLookup, TieredTable,
 };
 pub use tiered_recover::{
     IdChunks, MapEnded, MapStep, MapWork, NsTierMap, RecoveredTier, TierRecoverStats,
@@ -203,3 +203,5 @@ pub use write_accounting::{
 #[cfg(test)]
 #[path = "../../../tests/build_profile.rs"]
 mod build_profile;
+#[cfg(all(test, feature = "doc"))]
+mod key_hash_tests;

@@ -207,8 +207,8 @@ fn suffix_of(bytes: u64) -> usize {
 }
 
 /// The heap's bytes, spares among them, against the bound for a live peak of
-/// block bytes: twice it and one chunk. A heap's list heads and directory
-/// pages are beside its chunks and are read with them. `worst_percent` is
+/// block bytes: twice it and one chunk. A heap's list heads and the table
+/// of its chunks are beside them and are read with them. `worst_percent` is
 /// read from half the expected peak on: below it one chunk is the figure.
 struct InUse {
     expected_peak: u64,
@@ -221,8 +221,8 @@ struct InUse {
 }
 
 const CHUNK_BYTES_MAX: u64 = 1 << 20;
-/// The heads, and the directory of at most 256 chunks.
-const HEADS_AND_PAGES_BYTES_MAX: u64 = 1_024 + 2_048 + 10_240;
+/// The heads, and the table of at most 256 chunks.
+const HEADS_AND_TABLE_BYTES_MAX: u64 = 1_024 + 256 * 40;
 
 impl InUse {
     fn new(expected_peak: u64) -> InUse {
@@ -236,7 +236,7 @@ impl InUse {
         if self.peak >= self.expected_peak / 2 {
             self.worst_percent = self.worst_percent.max(used * 100 / self.peak);
         }
-        let bound = 2 * self.peak + CHUNK_BYTES_MAX + HEADS_AND_PAGES_BYTES_MAX;
+        let bound = 2 * self.peak + CHUNK_BYTES_MAX + HEADS_AND_TABLE_BYTES_MAX;
         self.over += u64::from(used > bound);
         self.steps += 1;
     }

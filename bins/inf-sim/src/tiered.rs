@@ -583,6 +583,12 @@ pub struct TieredNodeReport {
     /// Phase 7f's commands on a cold key beside a cold neighbour of its hash,
     /// each judged and none vacuous.
     pub neighbour_rows: u64,
+    /// The pairs of phase 7f that no command was judged on: a third record
+    /// shares their filter.
+    pub neighbour_pairs_passed: u64,
+    /// The filler keys phase 7f did not write: the index cannot tell them from
+    /// a cold record, or from a key of a pair.
+    pub fillers_passed: u64,
     /// Phase 7e: the rounds its burst was delivered in, 1 for the burst's
     /// own reads and one more for each round of re-reads.
     pub burst_rounds: u32,

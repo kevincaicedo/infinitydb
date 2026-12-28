@@ -186,7 +186,8 @@ pub static DECLARED: &[Declared] = &[
              cell's slice only (`tripwire_scope:cell`; ADR-0122 D3 + A1 + A2); `# Persistence` \
              is this cell's slice except the values it renders from node state, among them \
              `loading` and the `loading_*` fields, the catalog writer's `ns_drop_*`, `ns_ddl_*` \
-             and `catalog_epoch` fields and the `recover_node_tier_` fields; an unknown \
+             and `catalog_epoch` fields, the oldest cell's `everysec_uncovered_age_ms` and its \
+             maximum, and the `recover_node_tier_` fields; an unknown \
              section name selects nothing (empty body, Redis shape); the `idx_*` stat lines \
              are this cell's, cumulative per boot, fields Redis lacks, among them the index \
              states' `idx_backfill_queued`, `idx_walk_ticks_cut` and `idx_attach_defects` and \
@@ -501,7 +502,7 @@ pub static DECLARED: &[Declared] = &[
          refuses to boot a data directory whose catalog holds one. M4-S26 lifts the refusal of \
          `USE` on a tiered namespace — the string family, `SCAN`, and `DBSIZE` serve \
          tiered namespaces; two extension error classes are live on their writes: `DISKFULL …` \
-         (ADR-0063 — disk budget or device full; new-tier-byte placements only) and \
+         (ADR-0063 — disk budget full: new-tier-byte placements; device full: every write) and \
          `STALLED tiered write timed out waiting for flush progress (TAIL-STALL-TIMEOUT)` \
          (ADR-0053 D4 — retryable). Deviations on tiered namespaces: no expiry (the `EXPIRE` \
          family + `SET` expiry options refuse typed; `TTL` = -1 for live keys), non-string \

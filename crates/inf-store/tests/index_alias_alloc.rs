@@ -21,7 +21,7 @@
 
 use inf_alloc::CountingAllocator;
 use inf_doc::path::{EntryMeter, EvalLimits, compile, eval};
-use inf_doc::{CanonicalDoc, JsonParser};
+use inf_doc::{CanonicalDoc, ClassedPath, JsonParser};
 use inf_foundation::time::Nanos;
 use inf_store::{
     COLLISION_KEY_PREFIX, ExpireCond, IndexId, IndexKeyType, IndexSpec, IndexState, JsonSetOptions,
@@ -90,19 +90,21 @@ fn put(ks: &mut Keyspace, key: &[u8], json: &str) {
 /// re-validation (`TapeDoc::from_validated_bytes`'s `debug_assert!`) in a
 /// test profile.
 fn reevaluation_allocations(ks: &mut Keyspace, key: &[u8]) -> u64 {
-    let programs: Vec<_> = PATHS.iter().map(|p| compile(p.as_bytes()).expect("path")).collect();
+    let classed = |path: &&str| ClassedPath::new(compile(path.as_bytes()).expect("path"));
+    let paths: Vec<_> = PATHS.iter().map(classed).collect();
     let limits = EvalLimits::default();
     let before = ALLOC.thread_allocations();
     let mut store = ks.db_mut(0);
     let read = store.json_get(key, T0).expect("read").expect("present");
     let root_read = ALLOC.thread_allocations() - before;
-    for program in &programs {
+    for path in &paths {
         let mut meter = EntryMeter::new();
-        if let Some(path) = program.single() {
-            std::hint::black_box(path.read(read.root, &mut meter).expect("small document"));
+        if let Some(single) = path.single() {
+            std::hint::black_box(single.read(read.root, &mut meter).expect("small document"));
             continue;
         }
-        let evaluation = eval(program, read.root, &limits, &mut meter).expect("small document");
+        let evaluation =
+            eval(path.program(), read.root, &limits, &mut meter).expect("small document");
         std::hint::black_box(evaluation.len());
     }
     let total = ALLOC.thread_allocations() - before;

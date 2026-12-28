@@ -5,6 +5,7 @@
 use super::*;
 use crate::durable::{Arrival, ExtentTurn};
 use inf_log::ExtentRegistration;
+use inf_log::blob::LifeExtentId;
 
 // ---- the write funnel ----
 
@@ -42,8 +43,14 @@ fn unblocked<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 /// one displacement takes.
 fn staged_worst(ns: NsId, key: &[u8], value: &[u8], blob: bool) -> usize {
     let record = if blob {
-        MutationEffect::StringSetExtent { ns, key, extent_id: u64::MAX, offset: 0, len: u64::MAX }
-            .encoded_len()
+        MutationEffect::StringSetExtent {
+            ns,
+            key,
+            extent_id: LifeExtentId::LAST,
+            offset: 0,
+            len: u64::MAX,
+        }
+        .encoded_len()
     } else {
         MutationEffect::StringSet { ns, key, value }.encoded_len()
     };
@@ -140,11 +147,9 @@ fn attempt_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     }
     let worst = staged_worst(ns, key, value, may_wait.is_some());
     unblocked(shared, tiered_admission(cell, worst), proto)?;
-    // ADR-0063 D2: admission consults the cached verdict before any
-    // new-byte placement reaches `stage_wal` — and before
-    // `ExtentWriter::create`, so a full device is never probed with a
-    // doomed file creation per blob attempt.
-    if let Some(cause) = table.disk_full() {
+    // What is let by takes no byte, or its placement refuses it below, ahead of
+    // the markers and the record (ADR-0063 D1).
+    if let Some(cause) = table.full_for(key, value.len(), may_wait.is_some()) {
         return Err(WriteBlock::Reply(diskfull_bytes(shared, proto, cause)));
     }
     let class = class.expect("tiered namespaces always carry a durability class");
@@ -170,22 +175,27 @@ fn attempt_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             ));
         }
     };
-    // M4.5-S31 rider (ADR-0084 D5): an in-place rewrite (same address)
-    // displaces no slot — replay's key-verified upsert re-covers it, so
-    // the current-address marker is dropped. Moved overwrites keep it.
-    let moved = old.is_none_or(|(addr, _, _)| addr != new_addr);
-    stage_displacements(cell, table, ns, hash, old, class, moved);
+    // A rewrite in place displaces no slot, and replay's key-verified upsert
+    // covers it again. But while this table's walk is ahead of a begin marker,
+    // the record may be sealed before it, and the image then names the address
+    // by reference (ADR-0260 D10). Canaries: such a rewrite stages no marker,
+    // and a record that moved none of the place it left.
+    let moved =
+        !cfg!(inf_canary_moved_drops_marker) && old.is_none_or(|(addr, _, _)| addr != new_addr);
+    let own = moved
+        || !cfg!(inf_canary_rewrite_drops_marker) && cell.ckpt.walk_ahead(table.walk_ckpt_id());
+    stage_displacements(cell, table, ns, hash, old, class, own);
     Ok(cell.stage_tiered(table, &MutationEffect::StringSet { ns, key, value }, class))
 }
 
 /// Stages the ADR-0059 D9 origin markers + the ADR-0057 D4 current-
 /// address marker, in that order, ahead of the mutation record.
 ///
-/// `moved = false` (an in-place rewrite — M4.5-S31 rider, ADR-0084 D5)
-/// drops the current-address marker: the record's address is unchanged
-/// and replay's rule-2 upsert resolves it by key (imaged or WAL-born in
-/// RAM; the one unlogged path — compaction relocation — is exactly what
-/// the origin markers repair, so those stage unconditionally).
+/// `own = false` drops the current-address marker: a rewrite in place that no
+/// checkpoint can come to name by reference (ADR-0260 D10), so replay's rule-2
+/// upsert resolves it by key (imaged or WAL-born in RAM; the one unlogged
+/// path — compaction relocation — is exactly what the origin markers repair,
+/// so those stage unconditionally).
 fn stage_displacements<F: SegmentFs>(
     cell: &mut DurableCell<F>,
     table: &mut TieredTable,
@@ -193,14 +203,14 @@ fn stage_displacements<F: SegmentFs>(
     hash: u64,
     old: Displaced,
     class: FsyncClass,
-    moved: bool,
+    own: bool,
 ) {
     if let Some((addr, _, _)) = old {
         for (origin_addr, _stamp) in table.take_displacement_origins(hash, addr) {
             let marker = MutationEffect::ColdDisplace { ns, old_addr: origin_addr };
             let _ = cell.stage_tiered(table, &marker, class);
         }
-        if moved {
+        if own {
             let marker = MutationEffect::ColdDisplace { ns, old_addr: addr.to_raw() };
             let _ = cell.stage_tiered(table, &marker, class);
         }
@@ -287,9 +297,6 @@ fn try_shadow_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, 
             shared.node.shadow_fallback_staging.set(shared.node.shadow_fallback_staging.get() + 1);
         }
         return ShadowAttempt::Blocked(block);
-    }
-    if let Some(cause) = table.disk_full() {
-        return ShadowAttempt::Blocked(WriteBlock::Reply(diskfull_bytes(shared, proto, cause)));
     }
     let class = class.expect("tiered namespaces always carry a durability class");
     let new_addr = match table.insert_under(key, value, hash, threshold) {
@@ -486,12 +493,12 @@ fn write_blob<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     // `BlobWrite` so the budget's foreground term is complete, never
     // deferred; charged on every arm that wrote, once the window's
     // reservation has ended.
-    let sealed = match registered {
-        ExtentRegistration::Registered(ticket, sealed) => {
+    let made = match registered {
+        ExtentRegistration::Registered(ticket, made) => {
             // The ledger holds the extent's handle until this barrier is
             // synced: the namespace's drain waits for it (ADR-0148 D3).
             t.note_extent_barrier(ticket.as_u64());
-            sealed
+            made
         }
         ExtentRegistration::Full => return Err(park_at_full(cell, turn, may_wait)),
         ExtentRegistration::Refused(refusal) => {
@@ -510,11 +517,18 @@ fn write_blob<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let effect = MutationEffect::StringSetExtent {
         ns: write.ns,
         key: write.key,
-        extent_id: sealed.extent_id().0,
+        extent_id: made.id,
         offset: 0,
-        len: sealed.data_len(),
+        len: made.sealed.data_len(),
     };
     Ok(cell.stage_tiered(table, &effect, write.class))
+}
+
+/// The extent a blob write made: the id its record logs, a life's by its
+/// type (ADR-0257 D3), and the sealed file.
+struct MadeExtent {
+    id: LifeExtentId,
+    sealed: inf_log::blob::SealedExtent,
 }
 
 /// Where a namespace's extents are made: its cell's filesystem and its
@@ -534,12 +548,12 @@ fn make_extent<F: SegmentFs>(
     place: &ExtentPlace<'_, F>,
     write: &BlobWrite<'_>,
     table: &mut TieredTable,
-) -> Result<(F::File, inf_log::blob::SealedExtent), ExtentRefusal> {
+) -> Result<(F::File, MadeExtent), ExtentRefusal> {
     let extent_id = table.allocate_extent_id();
     let (sealed, handle) = inf_log::blob::ExtentWriter::create(
         place.fs,
         place.dir,
-        inf_log::blob::ExtentId(extent_id),
+        extent_id.id(),
         place.cell,
         write.ns,
         write.value.len() as u64,
@@ -558,7 +572,7 @@ fn make_extent<F: SegmentFs>(
         }
     };
     match applied {
-        Ok(_) => Ok((handle, sealed)),
+        Ok(_) => Ok((handle, MadeExtent { id: extent_id, sealed })),
         Err(err) => {
             drop(handle);
             Err(ExtentRefusal::Store(err))

@@ -110,7 +110,9 @@ use crate::token::TokenClass;
 pub enum IoClass {
     /// `TokenClass::LogWrite` frames and their linked fsyncs.
     LogFrame = 0,
-    /// Synchronous blob-extent writes (no token — charged at the call).
+    /// Synchronous blob-extent writes (no token — charged at the call), and
+    /// `TokenClass::DirSync`, the sync of the directory they are named in
+    /// (ADR-0261 D3).
     BlobWrite = 1,
     /// `ReadClass::Foreground` tier reads.
     ColdReadForeground = 2,
@@ -169,10 +171,14 @@ impl IoClass {
     }
 
     /// The class a driver op's token class belongs to — total for every
-    /// file class; `None` for socket/wake tokens and for `TierRead`,
-    /// whose class is the issuer's `ReadClass` (foreground vs maintain),
-    /// not derivable from the token. The simulator's accounting oracle
-    /// counts observed bytes by this mapping (ADR-0088 D8).
+    /// file class; `None` for socket/wake tokens, for `TierRead`, whose
+    /// class is the issuer's `ReadClass` (foreground vs maintain), not
+    /// derivable from the token, and for a tier file's open, create and
+    /// close: none of the three carries a block of a file or a barrier
+    /// (ADR-0242 D7, ADR-0261 D3). A directory's sync carries no byte and is
+    /// one operation: it commits the file system's journal and empties the
+    /// drive's cache. The simulator's accounting oracle counts observed bytes
+    /// by this mapping (ADR-0088 D8).
     #[must_use]
     pub const fn of(token: TokenClass) -> Option<IoClass> {
         match token {
@@ -182,7 +188,11 @@ impl IoClass {
             }
             TokenClass::TierFlushWrite | TokenClass::TierFlushSync => Some(IoClass::TierFlush),
             TokenClass::ZeroFillWrite => Some(IoClass::ZeroFill),
+            TokenClass::DirSync => Some(IoClass::BlobWrite),
             TokenClass::TierRead
+            | TokenClass::TierOpen
+            | TokenClass::TierClose
+            | TokenClass::TierCreate
             | TokenClass::Accept
             | TokenClass::Recv
             | TokenClass::Send
@@ -1193,6 +1203,22 @@ mod tests {
     fn pool(b: &DeviceBudget, read: bool) -> (u64, u64) {
         let dir = if read { &b.read } else { &b.write };
         (dir.pool[BYTES], dir.pool[OPS])
+    }
+
+    /// A tier file's open, create and close are offered to no class (ADR-0242
+    /// D7, ADR-0261 D3). Its write and its barrier are the flush's, and the sync
+    /// of its directory a blob write's: counted, and never put off.
+    #[test]
+    fn a_directorys_sync_is_a_blob_writes_and_a_tier_files_open_is_of_no_class() {
+        use TokenClass::{DirSync, TierClose, TierCreate, TierFlushSync, TierFlushWrite, TierOpen};
+        for class in [TierOpen, TierCreate, TierClose] {
+            assert_eq!(IoClass::of(class), None, "{class:?}");
+        }
+        for class in [TierFlushWrite, TierFlushSync] {
+            assert_eq!(IoClass::of(class), Some(IoClass::TierFlush), "{class:?}");
+        }
+        assert_eq!(IoClass::of(DirSync), Some(IoClass::BlobWrite));
+        assert!(IoClass::BlobWrite.is_foreground());
     }
 
     #[test]

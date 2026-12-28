@@ -147,7 +147,7 @@ use inf_foundation::bounded::{CapCensus, CappedDeque, Reserve, Reserved};
 use inf_foundation::limits::DEQUE_BACKING_BYTES_MAX;
 use inf_foundation::time::Nanos;
 
-use crate::fs::SegmentFile;
+use crate::fs::{SegmentDir, SegmentFile};
 use crate::limits::{
     EXTENT_SEAL_WINDOW, EXTENT_SEAL_WINDOW_ENTRIES, FRAME_QUEUE, FSYNC_LEDGER,
     FSYNC_LEDGER_ENTRIES, LEDGER_BOOT_ENTRIES, LEDGER_DISCRETIONARY_ENTRIES,
@@ -165,7 +165,10 @@ use coverage::Coverage;
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum FsyncClass {
     /// Ack on apply; group commit each loop; fsync on the 1 s timer tick
-    /// (and on segment seal). Loss window ≤ 1 s.
+    /// (and on segment seal). A power loss can lose about the last second of
+    /// acked writes on a disk that keeps up: the tick's flush waits for the
+    /// log writes in flight and for every flush the cell already has out, so
+    /// slow flushes add to that second (ADR-0263 D1).
     Everysec,
     /// Ack **after** fsync: the response future gates on the watermark.
     Always,
@@ -530,10 +533,12 @@ enum HeldHandle<File> {
     /// Deferred-seal write handle: dropped when the covering sync
     /// completes — seal durability and handle drop coincide (ADR-0013 D4).
     Seal(SealHandoff<File>),
-    /// A boot or prealloc barrier's handle, a directory's or an
-    /// un-attested segment's: the fd its fdatasync targets stays open until
-    /// its `Synced` arrives.
+    /// An un-attested segment under its boot barrier: the fd its fdatasync
+    /// targets stays open until its `Synced` arrives.
     Barrier(File),
+    /// The directory of a boot or prealloc barrier, open until its sync's
+    /// `Synced` arrives.
+    Dir(SegmentDir<File>),
     /// Sealed blob extent's file handle (ADR-0061 D3): held open until
     /// the barrier's `Synced` — the token was constructed deferred, so
     /// this fdatasync is the extent's durability act.
@@ -699,6 +704,11 @@ mod unqueued {
         /// A record is staged.
         pub(super) fn any(self) -> bool {
             self.0 != 0
+        }
+
+        /// An `everysec` record is staged.
+        pub(super) fn everysec(self) -> bool {
+            self.0 & EVERYSEC != 0
         }
 
         /// An `always` record is staged.
@@ -872,6 +882,13 @@ impl<File: SegmentFile> GroupCommit<File> {
             FsyncClass::Always => self.owed.unqueued.stage_always(),
             FsyncClass::Everysec => self.owed.unqueued.stage_everysec(),
         }
+    }
+
+    /// An `everysec` record is staged and no frame holds it yet: what the
+    /// plane's mark of its oldest uncovered one is set from (ADR-0263 D3).
+    #[must_use]
+    pub fn everysec_unqueued(&self) -> bool {
+        self.owed.unqueued.everysec()
     }
 
     /// Owes a barrier over all there is now, for `asker` (ADR-0199 D2.2,
@@ -1182,9 +1199,9 @@ impl<File: SegmentFile> GroupCommit<File> {
         ticket
     }
 
-    /// Registers one boot barrier: a driver-ridden fdatasync on a boot
-    /// directory handle or an un-attested segment (`held = Some`) or on the
-    /// active segment (`held = None`, the rotor owns it). `covers` is at or
+    /// Registers one boot barrier on a file: a driver-ridden fdatasync of an
+    /// un-attested segment (`held = Some`) or of the active segment
+    /// (`held = None`, the rotor owns it). `covers` is at or
     /// below everything a future frame or sync will cover, so the
     /// done-prefix rule fences every durable ack behind the barriers. The
     /// watermark takes it at this entry's own fold, so only the last of the
@@ -1200,10 +1217,26 @@ impl<File: SegmentFile> GroupCommit<File> {
         held: Option<File>,
         now: Nanos,
     ) -> FsyncTicket {
+        self.register_boot(covers, held.map_or(HeldHandle::None, HeldHandle::Barrier), now)
+    }
+
+    /// As [`Self::register_boot_barrier`], of a boot directory's sync.
+    ///
+    /// # Panics
+    /// As [`Self::register_boot_barrier`].
+    pub fn register_boot_dir_barrier(
+        &mut self,
+        covers: Lsn,
+        dir: SegmentDir<File>,
+        now: Nanos,
+    ) -> FsyncTicket {
+        self.register_boot(covers, HeldHandle::Dir(dir), now)
+    }
+
+    fn register_boot(&mut self, covers: Lsn, held: HeldHandle<File>, now: Nanos) -> FsyncTicket {
         assert_eq!(self.stats.frames_queued, 0, "boot barriers register before any frame");
         assert!(self.durable.is_none(), "boot barriers register before any completion");
         self.stats.fsyncs_boot_barrier += 1;
-        let held = held.map_or(HeldHandle::None, HeldHandle::Barrier);
         let covers = self.coverage_tail().extended_to(covers, 0);
         self.push_pending(covers, now, SyncReason::BootBarrier, held)
     }
@@ -1234,17 +1267,17 @@ impl<File: SegmentFile> GroupCommit<File> {
     }
 
     /// Register one deferred-prealloc metadata barrier (M2.5-S01): a
-    /// driver-ridden fdatasync on the log-dir handle making the new
+    /// driver-ridden sync of the log directory making the new
     /// segment's directory entry durable. **Coverage-neutral**: it enters
     /// the ledger at the current coverage tail (a dir sync promises no
     /// log-data coverage), so it fences later acks by ledger order
     /// without ever advancing the watermark past real data syncs. The
     /// caller read [`LedgerClass::Prealloc`]'s room before it created the
     /// file.
-    pub fn register_prealloc_barrier(&mut self, dir: File, now: Nanos) -> FsyncTicket {
+    pub fn register_prealloc_barrier(&mut self, dir: SegmentDir<File>, now: Nanos) -> FsyncTicket {
         self.stats.fsyncs_prealloc_barrier += 1;
         let covers = self.coverage_tail();
-        self.push_pending(covers, now, SyncReason::PreallocBarrier, HeldHandle::Barrier(dir))
+        self.push_pending(covers, now, SyncReason::PreallocBarrier, HeldHandle::Dir(dir))
     }
 
     /// Registers one blob extent's fdatasync as a coverage-neutral ledger
@@ -2883,9 +2916,7 @@ mod tests {
         let a = plain(&mut gc, lsn(0, 4096), 4096);
         write(&mut gc, a);
         gc.note_staged(FsyncClass::Always);
-        let fs = crate::fs::mem::MemFs::new();
-        fs.create_dir_all(std::path::Path::new("log")).expect("mem dir");
-        let file = fs.open_dir(std::path::Path::new("log")).expect("mem handle");
+        let file = mem_file(&crate::fs::mem::MemFs::new(), "log/seg");
         let handoff = crate::segment::SealHandoff::for_test(SegmentId(0), file, 4096);
         let _seal = gc.register_seal_fsync(handoff, Nanos::ZERO);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2894,10 +2925,16 @@ mod tests {
         assert!(outcome.is_err(), "a second FLUSH-class barrier at bound 1 is refused");
     }
 
+    /// A file's open handle, made at its first ask.
+    fn mem_file(fs: &crate::fs::mem::MemFs, name: &str) -> MemFile {
+        let path = std::path::Path::new(name);
+        fs.create_dir_all(path.parent().expect("a directory")).expect("mem dir");
+        fs.create_meta(path).or_else(|_| fs.open_write(path)).expect("mem handle")
+    }
+
     /// An extent's open handle, as the blob writer hands it to the ledger.
     fn extent_file(fs: &crate::fs::mem::MemFs) -> MemFile {
-        fs.create_dir_all(std::path::Path::new("cold")).expect("mem dir");
-        fs.open_dir(std::path::Path::new("cold")).expect("mem handle")
+        mem_file(fs, "cold/extent")
     }
 
     /// Registers one extent through the window; `ran` records whether the
@@ -3038,7 +3075,7 @@ mod tests {
     }
 
     /// A directory handle for a barrier the tests register by hand.
-    fn dir_handle(fs: &crate::fs::mem::MemFs) -> MemFile {
+    fn dir_handle(fs: &crate::fs::mem::MemFs) -> SegmentDir<MemFile> {
         fs.create_dir_all(std::path::Path::new("log")).expect("mem dir");
         fs.open_dir(std::path::Path::new("log")).expect("mem handle")
     }
@@ -3053,7 +3090,7 @@ mod tests {
         let mut gc = commit();
         let a = plain(&mut gc, lsn(0, 4096), 4096);
         write(&mut gc, a);
-        let handoff = SealHandoff::for_test(SegmentId(0), dir_handle(&fs), 4096);
+        let handoff = SealHandoff::for_test(SegmentId(0), mem_file(&fs, "log/seg"), 4096);
         let seal = gc.register_seal_fsync(handoff, Nanos::ZERO);
         assert_eq!(gc.class_unfolded(LedgerClass::Seal), 1);
         let held = FramePlan::Wait(Hold::SealUnfolded);
@@ -3077,7 +3114,7 @@ mod tests {
         let fs = crate::fs::mem::MemFs::new();
         let mut gc: GroupCommit<MemFile> = GroupCommit::with_flush_bound(2, &census());
         let front = gc.register_prealloc_barrier(dir_handle(&fs), Nanos::ZERO);
-        let handoff = SealHandoff::for_test(SegmentId(0), dir_handle(&fs), 0);
+        let handoff = SealHandoff::for_test(SegmentId(0), mem_file(&fs, "log/seg"), 0);
         let seal = gc.register_seal_fsync(handoff, Nanos::ZERO);
         assert_eq!(gc.on_fsync_complete(seal, Nanos::ZERO), None, "behind the prealloc");
         assert_eq!(gc.frame_plan(false, true), FramePlan::Wait(Hold::SealUnfolded));
@@ -3097,7 +3134,7 @@ mod tests {
         let mut gc = commit();
         let boot = gc.register_boot_barrier(lsn(2, 0x7000), None, Nanos::ZERO);
         assert_eq!(gc.on_fsync_complete(boot, Nanos::ZERO), Some(lsn(2, 0x7000)));
-        let empty = SealHandoff::for_test(SegmentId(3), dir_handle(&fs), 0);
+        let empty = SealHandoff::for_test(SegmentId(3), mem_file(&fs, "log/seg"), 0);
         let seal = gc.register_seal_fsync(empty, Nanos::ZERO);
         gc.note_staged(FsyncClass::Always);
         assert_eq!(gc.frame_plan(true, false), WRITE_THROUGH, "the empty seal breaks no prefix");
@@ -3106,7 +3143,7 @@ mod tests {
         assert_eq!(gc.watermark(), Some(lsn(2, 0x7000)), "the next frame's stamp");
         write(&mut gc, first.id);
         assert_eq!(gc.on_fsync_complete(ticket(first), Nanos::ZERO), Some(lsn(4, 4096)));
-        let full = SealHandoff::for_test(SegmentId(4), dir_handle(&fs), 4096);
+        let full = SealHandoff::for_test(SegmentId(4), mem_file(&fs, "log/seg"), 4096);
         let seal = gc.register_seal_fsync(full, Nanos::ZERO);
         assert_eq!(gc.on_fsync_complete(seal, Nanos::ZERO), None);
         assert_eq!(gc.watermark(), Some(lsn(4, 4096)), "a segment with bytes, to its end");
@@ -3123,9 +3160,9 @@ mod tests {
     fn a_seal_registered_past_its_class_budget_panics() {
         let fs = crate::fs::mem::MemFs::new();
         let mut gc = commit();
-        let first = SealHandoff::for_test(SegmentId(0), dir_handle(&fs), 0);
+        let first = SealHandoff::for_test(SegmentId(0), mem_file(&fs, "log/seg"), 0);
         let _seal = gc.register_seal_fsync(first, Nanos::ZERO);
-        let second = SealHandoff::for_test(SegmentId(1), dir_handle(&fs), 0);
+        let second = SealHandoff::for_test(SegmentId(1), mem_file(&fs, "log/seg"), 0);
         let _past = gc.register_seal_fsync(second, Nanos::ZERO);
     }
 
@@ -3141,12 +3178,12 @@ mod tests {
         let fs = crate::fs::mem::MemFs::new();
         let mut gc: GroupCommit<MemFile> = GroupCommit::with_flush_bound(2, &census());
         let floor = lsn(0, 0);
-        let front = gc.register_boot_barrier(floor, Some(dir_handle(&fs)), Nanos::ZERO);
+        let front = gc.register_boot_dir_barrier(floor, dir_handle(&fs), Nanos::ZERO);
         for _ in 1..LEDGER_BOOT_ENTRIES {
-            let boot = gc.register_boot_barrier(floor, Some(dir_handle(&fs)), Nanos::ZERO);
+            let boot = gc.register_boot_dir_barrier(floor, dir_handle(&fs), Nanos::ZERO);
             assert_eq!(gc.on_fsync_complete(boot, Nanos::ZERO), None, "behind the front");
         }
-        let handoff = SealHandoff::for_test(SegmentId(0), dir_handle(&fs), 0);
+        let handoff = SealHandoff::for_test(SegmentId(0), mem_file(&fs, "log/seg"), 0);
         let seal = gc.register_seal_fsync(handoff, Nanos::ZERO);
         assert_eq!(gc.on_fsync_complete(seal, Nanos::ZERO), None);
         for _ in 0..LEDGER_PREALLOC_ENTRIES {

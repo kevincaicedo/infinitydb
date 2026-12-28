@@ -39,7 +39,7 @@ use inf_doc::{
     FreezeScratch, MatchValue, ScalarLane, ScalarPatch, TapeDoc, patch_scalar_in_place,
 };
 #[cfg(feature = "doc")]
-use inf_foundation::time::Nanos;
+use inf_foundation::{HashedKey, time::Nanos};
 #[cfg(feature = "doc")]
 use inf_log::DocLineage;
 
@@ -987,7 +987,10 @@ impl StoreMut<'_> {
         if key.len() > MAX_KEY_LEN || !doc_fits_record(idoc) {
             return Err(OpError::TooLarge);
         }
-        let existing = self.resolve(key, now);
+        // The lookup, the admit and the record write take this one pair, made
+        // under this store's secret (ADR-0232 K1).
+        let key = self.hashed(key);
+        let existing = self.resolve_pair(key, now);
         let old_view =
             existing.map(|(addr, len)| RecordView::new(self.store.arena.bytes(addr, len)));
         if let Some(v) = old_view
@@ -1013,7 +1016,7 @@ impl StoreMut<'_> {
             // overwrite is a delete, and a new key never takes a lineage.
             SetExpire::BeforeOrigin => {
                 if let Some((addr, len)) = existing {
-                    let _ = self.free_record(self.hash_key(key), addr, len);
+                    let _ = self.free_record(key.hash().get(), addr, len);
                 }
                 return Ok(JsonSetOutcome::Removed);
             }
@@ -1260,7 +1263,8 @@ impl StoreMut<'_> {
         if key.len() > MAX_KEY_LEN || !doc_fits_record(&idoc) {
             return Err(ReplayError::Store(OpError::TooLarge));
         }
-        let existing = self.resolve(key, now);
+        let key = self.hashed(key);
+        let existing = self.resolve_pair(key, now);
         self.json_write_value(
             key,
             existing,
@@ -1479,7 +1483,8 @@ impl StoreMut<'_> {
         now: Nanos,
         lane: AdmitLane,
     ) -> Result<bool, OpError> {
-        let Some((addr, len)) = self.resolve(key, now) else {
+        let key = self.hashed(key);
+        let Some((addr, len)) = self.resolve_pair(key, now) else {
             return Ok(false);
         };
         let view = RecordView::new(self.store.arena.bytes(addr, len));
@@ -1643,7 +1648,7 @@ impl StoreMut<'_> {
     /// leaves the key staged, which the commit-half drops.
     pub(crate) fn json_write_value(
         &mut self,
-        key: &[u8],
+        key: HashedKey<'_>,
         existing: Option<(ArenaAddr, usize)>,
         idoc: &CanonicalDoc<'_>,
         meta: DocWriteMeta,
@@ -1665,7 +1670,7 @@ impl StoreMut<'_> {
     /// `json_write_value`'s placement and write, under its admit.
     fn json_publish_value(
         &mut self,
-        key: &[u8],
+        key: HashedKey<'_>,
         existing: Option<(ArenaAddr, usize)>,
         idoc: &[u8],
         meta: DocWriteMeta,
@@ -1686,7 +1691,7 @@ impl StoreMut<'_> {
                 encode_tree_handle(adoc.root_ref(), mem, idoc.len() as u32, cadence, lineage);
             let kind = WriteKind::JsonDoc(admit);
             let write = RecordWrite { value: &handle, version, expire_at_ms, kind };
-            match self.write_record_releasing(self.hashed(key), existing, write) {
+            match self.write_record_releasing(key, existing, write) {
                 Ok(()) => {
                     shift(&mut self.store.docs.domain.arena_bytes, 0, mem.node_bytes);
                     shift(&mut self.store.docs.domain.slack_bytes, 0, mem.slack_bytes);
@@ -1715,7 +1720,7 @@ impl StoreMut<'_> {
                 scratch.extend_from_slice(stored);
                 let kind = WriteKind::JsonDoc(admit);
                 let write = RecordWrite { value: &scratch, version, expire_at_ms, kind };
-                let outcome = self.write_record_releasing(self.hashed(key), existing, write);
+                let outcome = self.write_record_releasing(key, existing, write);
                 self.store.docs.scratch = scratch;
                 outcome?;
                 shift(&mut self.store.docs.domain.inline_bytes, 0, stored.len());
@@ -1747,7 +1752,7 @@ impl StoreMut<'_> {
                             encode_tape_handle(blob_addr, stored.len() as u32, cadence, lineage);
                         let kind = WriteKind::JsonDoc(admit);
                         let write = RecordWrite { value: &handle, version, expire_at_ms, kind };
-                        return match self.write_record_carrying(self.hashed(key), existing, write) {
+                        return match self.write_record_carrying(key, existing, write) {
                             Ok(()) => {
                                 self.store
                                     .docs
@@ -1766,7 +1771,7 @@ impl StoreMut<'_> {
                                 );
                                 // One live document before and after: docs_live unchanged.
                                 // The edit is logged once its record committed.
-                                let log_key = self.log_key(key);
+                                let log_key = self.log_key(key.key());
                                 self.lend.edited(&unheld, log_key, || stored.len() as u64);
                                 Ok(())
                             }
@@ -1796,7 +1801,7 @@ impl StoreMut<'_> {
                 let handle = encode_tape_handle(blob, stored.len() as u32, cadence, lineage);
                 let kind = WriteKind::JsonDoc(admit);
                 let write = RecordWrite { value: &handle, version, expire_at_ms, kind };
-                match self.write_record_releasing(self.hashed(key), existing, write) {
+                match self.write_record_releasing(key, existing, write) {
                     Ok(()) => {
                         shift(&mut self.store.docs.domain.tape_bytes, 0, stored.len());
                         shift(&mut self.store.docs.domain.intern_bytes, 0, dict_len as usize);
@@ -1970,7 +1975,8 @@ mod tests {
             cadence: DocCadence::default(),
         };
         let idoc = CanonicalDoc::validate(&idoc).expect("within the format ceiling");
-        let written = store.json_write_value(b"doc", None, &idoc, meta, AdmitLane::Live);
+        let key = store.hashed(b"doc");
+        let written = store.json_write_value(key, None, &idoc, meta, AdmitLane::Live);
         assert_eq!(written, Err(OpError::TooLarge));
         assert!(store.json_freeze(b"doc", NOW).unwrap().is_none(), "nothing stored");
         assert_eq!(store.doc_domain().docs_live, 0, "no document accounted");

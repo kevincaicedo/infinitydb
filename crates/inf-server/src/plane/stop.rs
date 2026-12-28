@@ -293,6 +293,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         // previous life's — Drained.
         let mut durable = shared.durable.borrow_mut();
         if let Some(cell) = durable.as_mut() {
+            cell.close_pressure();
             let control = shared.control.borrow();
             if stop_checkpoint && let Some(control) = control.as_ref() {
                 let me = shared.cell.0;

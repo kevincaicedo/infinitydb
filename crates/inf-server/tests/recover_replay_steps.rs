@@ -18,11 +18,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use inf_log::fs::mem::MemFs;
-use inf_log::fs::{BatchEnd, DirStream, NameBatch, OpenedDir, SegmentFile, SegmentFs};
+use inf_log::fs::{BatchEnd, DirStream, NameBatch, OpenedDir, SegmentDir, SegmentFile, SegmentFs};
 use inf_log::tier::{parse_tier_file_name, probe_tier_file};
 use inf_log::{
     MutationEffect, NsId, SegmentConfig, SegmentRotor, StagingRing, TIER_FOOTER_BYTES,
-    TIER_FRAME_BYTES, create_cell_dirs, tier_extract, tier_frame_offset, tier_frame_span,
+    TIER_FRAME_BYTES, TierIoMode, create_cell_dirs, tier_extract, tier_frame_offset,
+    tier_frame_span,
 };
 use inf_server::{DurableConfig, Recovery, RecoveryProgress};
 use inf_store::{
@@ -1070,9 +1071,8 @@ impl SegmentFs for CountingFs {
         Ok(self.wrap(path, file))
     }
 
-    fn open_dir(&self, dir: &std::path::Path) -> std::io::Result<CountingFile> {
-        let file = self.inner.open_dir(dir)?;
-        Ok(self.wrap(dir, file))
+    fn open_dir(&self, dir: &std::path::Path) -> std::io::Result<SegmentDir<CountingFile>> {
+        Ok(self.inner.open_dir(dir)?.map(|file| self.wrap(dir, file)))
     }
 
     fn open_write(&self, path: &std::path::Path) -> std::io::Result<CountingFile> {
@@ -1317,7 +1317,9 @@ fn judged_boot_logged(
             let chunk =
                 if row.entry == UnitEntry::Frame { inf_log::DEFAULT_READ_CHUNK as u64 } else { 0 };
             let unit = match row.phase {
-                inf_server::UnitPhase::HandOver => hand_over_unit(work.barriers()),
+                inf_server::UnitPhase::HandOver => {
+                    hand_over_unit(work.tier_syncs) + extent_names_unit(work.dir_syncs)
+                }
                 inf_server::UnitPhase::TierMap => tier_map_unit(files_max),
                 phase => unit_of(phase),
             };
@@ -1474,6 +1476,13 @@ fn hand_over_unit(barriers: u64) -> u64 {
     unsealed.max(seal) + barriers * SEAL_TIER_BYTES
 }
 
+/// What a machine's hand-over adds to its unit where its start made an
+/// extent: the syncs of `cold/` and of the namespace's directory, which a
+/// step that saw no directory's barrier did not make.
+fn extent_names_unit(dir_syncs: u64) -> u64 {
+    dir_syncs.min(2) * inf_server::limits::REPLAY_BARRIER_CHARGE_BYTES
+}
+
 /// The most files a tier section of the unit's MANIFEST names: the test's
 /// own read of what it wrote, which sizes the tier map's build.
 fn manifested_files_max<F: SegmentFs>(fs: &F, cfg: &DurableConfig) -> u64 {
@@ -1513,6 +1522,65 @@ fn hostile_unit(frame_entry: u64) -> impl Fn(inf_server::UnitPhase) -> u64 {
         // No document dies in these boots.
         inf_server::UnitPhase::Reconcile => 0,
         other => panic!("the hostile units judge no {other:?} step"),
+    }
+}
+
+/// Records longer than half the ring, one frame each, replayed at a 256 KiB
+/// budget under the step judge: each step writes one record's extent at most,
+/// at `U` its bytes twice (the log's and the device's), its barrier, the one
+/// of the manifest's directory ahead of a start's first, and its file calls.
+/// A step that carried on past an extent would pass the bound, and one that
+/// charged nothing for it would show in the gauge.
+#[test]
+fn a_long_records_extent_is_one_step_of_a_boots_work() {
+    const LONG_LEN: usize = 3 << 20;
+    const RECORDS: u64 = 5;
+    let (fs, cfg) = (CountingFs::new(), step_cfg());
+    let mut log = Log::new(&fs, &cfg);
+    let long = |i: u64| -> Vec<u8> { (0..LONG_LEN as u64).map(|at| (at / 5 + i) as u8).collect() };
+    for i in 0..RECORDS {
+        let effect = MutationEffect::StringSet { ns: TIER_NS, key: &key(i), value: &long(i) };
+        log.ring.stage(&effect).expect("stage");
+        log.seal_frame();
+    }
+    drop(log);
+    let record = (TieredTable::RECORD_HEADER_LEN + key(0).len() + LONG_LEN) as u64;
+    let extent = inf_log::blob::extent_device_bytes(LONG_LEN as u64);
+    let unit = record
+        + extent
+        + 2 * inf_server::limits::REPLAY_BARRIER_CHARGE_BYTES
+        + 2 * inf_server::limits::BOOT_FILE_OP_CHARGE_BYTES;
+    let unit_of = |phase| match phase {
+        inf_server::UnitPhase::Replay => unit,
+        inf_server::UnitPhase::Settle | inf_server::UnitPhase::Reconcile => 0,
+        other => panic!("this boot judges no {other:?} step"),
+    };
+    let (over, stats, ks, steps) =
+        judged_boot_logged(&fs, &cfg, tiered_keyspace(), 256 << 10, &unit_of);
+    let stats = stats.expect("the boot recovers");
+    assert_eq!(over, Vec::<String>::new());
+    let table = ks.tiered_store(TIER_NS).expect("tiered");
+    assert_eq!(table.extent_stats().long_to_extent, RECORDS, "VACUOUS: {stats:?}");
+    let wrote = steps
+        .iter()
+        .filter(|step| step.phase == inf_server::UnitPhase::Replay && step.barriers > 0)
+        .count() as u64;
+    assert_eq!(wrote, RECORDS, "one extent a step");
+    let ns_dir = cfg.data_dir.join(format!("shard-{CELL}/ns-{}", TIER_NS.0));
+    for i in 0..RECORDS {
+        let TieredLookup::Ram(at) = table.lookup(&key(i), ks.hasher().hash(&key(i)), &[]) else {
+            panic!("record {i} is in RAM");
+        };
+        let ext = table.record(at).extent_ref().expect("a reference");
+        let id = inf_log::blob::ExtentId(ext.extent_id);
+        let mut reader = inf_log::blob::open_extent(&fs, &ns_dir, id, TierIoMode::Buffered)
+            .expect("the extent opens");
+        let mut got = Vec::new();
+        for at in (0..ext.len).step_by(inf_log::BLOB_CHUNK_BYTES) {
+            let take = (ext.len - at).min(inf_log::BLOB_CHUNK_BYTES as u64) as usize;
+            reader.read(at, take, &mut got).expect("reads").expect("its checksum");
+        }
+        assert!(got == long(i), "record {i} serves another value");
     }
 }
 
@@ -1770,7 +1838,7 @@ fn ns_recovered<F: SegmentFs>(
     // Read last: handing the queue out moves its candidates into reclaim,
     // and the cursor's read allocates the id it answers.
     let reclaim = table.extent_reclaim_work(u64::MAX, usize::MAX);
-    let next_extent_id = table.allocate_extent_id();
+    let next_extent_id = table.allocate_extent_id().id().0;
     NsRecovered { table: digest, files, extents, reclaim, shadow, next_extent_id }
 }
 
@@ -2385,8 +2453,9 @@ fn publish_tiered_checkpoint<F: SegmentFs + Clone>(
         let image = inf_log::RecordView::StringPostImage { ns: TIER_NS, key, value };
         writer.append(&image).expect("image");
     }
-    for file in life.table.live_set().files().to_vec() {
-        let (id, len, dead, exact) = (file.id, file.data_len, file.dead_bytes, file.byte_exact);
+    for file in life.table.live_set_entries(0) {
+        let (id, len, dead, exact) =
+            (file.file_id, file.data_len, file.dead_bytes, file.byte_exact);
         writer.append_live_set(TIER_NS.0, id, len, dead, exact).expect("live set");
     }
     if blob_refs {
@@ -2691,7 +2760,8 @@ impl Extents {
                 .map(|(key, id)| MutationEffect::StringSetExtent {
                     ns: self.ns,
                     key,
-                    extent_id: *id,
+                    extent_id: inf_log::blob::LifeExtentId::of(inf_log::blob::ExtentId(*id))
+                        .expect("a life's"),
                     offset: 0,
                     len: 4096,
                 })

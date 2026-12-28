@@ -8478,6 +8478,26 @@ fn json_depth_cliff_survives_checkpoint_and_restart() {
 
 // ---- M4.5-S34: FUA-class frames on pre-zeroed O_DIRECT segments (ADR-0086) ----
 
+/// Waits until the segment behind the active one is zero-filled, before a stop
+/// whose next life is asked for its barrier class. The boot's tail is the
+/// highest-numbered segment, the one preallocated behind the active: a stop
+/// inside its fill leaves it sparse, and it then reopens FLUSH-class (ADR-0086
+/// D4: the fact is read from the file). Each rotation begins one more fill of
+/// the test node's 8 MiB, and segment 0 has none.
+fn next_segment_zeroed(c: &mut TcpStream) {
+    let deadline = hang::Deadline::hang("the next segment's zero-fill");
+    loop {
+        let info = info_persistence(c);
+        let fills = info_field(&info, "segment_rotations") + 1;
+        if info_field(&info, "zero_fill_bytes") >= fills * (8 << 20) {
+            break;
+        }
+        deadline.check(|| format!("the next segment's zero-fill never ended:\n{info}"));
+        #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// On a `Direct` node (real `O_DIRECT` + `RWF_DSYNC` through io_uring) a
 /// fresh cell starts FLUSH-class, MAINTAIN pre-zeroes the next segment,
 /// the class-upgrade rotation flips it to `fua`, and from then on every
@@ -8537,20 +8557,7 @@ fn direct_segments_converge_to_fua_and_survive_restart() {
     assert!(info_field(&after, "fua_latency_p50_us") > 0, "{after}");
     assert!(info_field(&after, "log_padding_bytes") > 0, "v3 padding is disclosed");
     assert_eq!(info_field(&after, "barrier_class_degraded"), 0);
-    // The boot's tail is the highest-numbered segment, the one preallocated
-    // behind the active: a stop inside its zero-fill leaves it sparse, and
-    // it then reopens FLUSH-class (ADR-0086 D4: the fact is read from the
-    // file). Both fills have ended before this stop.
-    let deadline = hang::Deadline::hang("the next segment's zero-fill");
-    loop {
-        let info = info_persistence(&mut c);
-        if info_field(&info, "zero_fill_bytes") >= 16 << 20 {
-            break;
-        }
-        deadline.check(|| format!("the next segment's zero-fill never ended:\n{info}"));
-        #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    next_segment_zeroed(&mut c);
     drop(c);
     node.stop();
 
@@ -8707,6 +8714,7 @@ fn frame_pipeline_fills_under_concurrent_always_writers_and_survives_restart() {
     assert!(info_field(&after, "fsyncs_fua") > fua_before, "{after}");
     assert_eq!(info_field(&after, "frame_waits_barrier"), 0, "pure always never waits:\n{after}");
     assert_eq!(info_field(&after, "barrier_class_degraded"), 0);
+    next_segment_zeroed(&mut c);
     drop(c);
     node.stop();
 
@@ -11969,6 +11977,11 @@ mod ql_reply_limit;
 #[cfg(feature = "query")]
 #[path = "node_e2e/ql_stream_cancel.rs"]
 mod ql_stream_cancel;
+
+/// The age of the oldest uncovered `everysec` write on every cell, in a file
+/// of its own.
+#[path = "node_e2e/everysec_age.rs"]
+mod everysec_age;
 
 /// Clients that write their pipeline before they read, in a file of its own.
 #[path = "node_e2e/slow_reader.rs"]

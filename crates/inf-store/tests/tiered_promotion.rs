@@ -597,9 +597,7 @@ fn promoted_after_c0(emit_origins: bool) -> (Rig, Vec<Vec<u8>>) {
             break;
         }
     }
-    for f in rig.table.live_set().files() {
-        writer.append_live_set(NS.0, f.id, f.data_len, f.dead_bytes, f.byte_exact).expect("0x04");
-    }
+    write_live_set(&mut writer, NS, &rig.table);
     writer.finish().expect("finish");
     rig.table.end_ckpt_walk();
     rig.table.flush_commit_seal(&mut rig.flush).expect("the commit's seal");

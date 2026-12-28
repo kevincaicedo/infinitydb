@@ -228,7 +228,7 @@ impl<F: SegmentFs + Clone> TierCell<F> {
     /// position and namespace id to its owner (ADR-0156 D2). Returns the
     /// results consumed.
     pub(super) fn consume_results(&mut self, now: Nanos) -> u32 {
-        let TierCell { positions, grants, retire_stats, pending, .. } = self;
+        let TierCell { positions, grants, retire_stats, pending, given, .. } = self;
         let Some(grants) = grants.as_mut() else { return 0 };
         // With no job out no result can wait: the turn reads only cell-local
         // words, never the result ring's shared index.
@@ -237,6 +237,7 @@ impl<F: SegmentFs + Clone> TierCell<F> {
         }
         let mut due_last = None;
         let (taken, stale) = grants.part.consume(|consumed| {
+            *given += consumed.given_bytes();
             if let Some(due) = consume_result(positions, retire_stats, pending, consumed, now) {
                 due_last = Some(due);
             }

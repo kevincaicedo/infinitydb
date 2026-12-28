@@ -8,12 +8,13 @@ use std::path::Path;
 
 use inf_foundation::bounded::CapCensus;
 use inf_foundation::{CellId, KeyHasher, LogicalAddr};
+use inf_log::flush::unlink_tier_file;
 use inf_log::fs::sim::SimDisk;
 use inf_log::tier::SealReason;
 use inf_log::{NsId, TierDrive, TierFlush, TierFlushConfig, TierIoMode};
 use inf_store::{
     AddressSpaceConfig, CompactionApplied, CompactionConfig, CompactionWork, DemotionConfig,
-    InstanceIssuer, MAX_KEY_LEN, OpError, TieredLookup, TieredTable,
+    InstanceIssuer, MAX_KEY_LEN, OpError, TierFileBytes, TieredLookup, TieredTable,
 };
 use proptest::prelude::*;
 
@@ -69,6 +70,25 @@ impl Rig {
         Rig { disk, table, flush, hasher: KeyHasher::default(), reads: 0 }
     }
 
+    /// A table with one round of `records` in its open file, whose end no frame
+    /// claims, the first of them dead; four pages above it stay mutable.
+    fn with_one_round_open(records: usize) -> Rig {
+        let mut rig = Rig::new(9, 500);
+        let len = PAGE as usize / records - OVERHEAD;
+        let first = rig.set(0, len).expect("an empty window");
+        for key in 1..records {
+            rig.set(u32::try_from(key).expect("few"), len).expect("an empty window");
+        }
+        rig.pages_to(10, 5);
+        rig.idle();
+        let open = &rig.table.live_set().files()[0];
+        assert_eq!((open.base, open.data_len), (0, PAGE), "VACUOUS: more than one round");
+        assert_eq!(rig.table.space().flushed(), LogicalAddr::ZERO, "VACUOUS: a frame is claimed");
+        rig.delete_at(0, first, len);
+        assert_eq!(rig.table.live_set().files()[0].dead_bytes, PAGE / records as u64);
+        rig
+    }
+
     /// The largest value that a record of this table holds inline, under the
     /// settings in force.
     fn longest(&self) -> usize {
@@ -91,12 +111,7 @@ impl Rig {
     /// Executes the staged round as the cell's writer does, then its effects.
     fn run_round(&mut self) {
         for index in 0..self.flush.round_op_count() {
-            let op = self.flush.round_op(index);
-            if op.is_barrier {
-                self.disk.driver_fdatasync(op.fd).expect("a barrier");
-            } else {
-                self.disk.driver_write_at(op.fd, op.offset, op.bytes).expect("a write");
-            }
+            self.disk.driver_round_op(self.flush.round_op(index).op).expect("the driver's op");
         }
         let _ = self.table.complete_flush_round(&mut self.flush);
     }
@@ -181,6 +196,62 @@ impl Rig {
         let hash = self.hasher.hash(&key);
         let TieredLookup::Cold(addr) = self.table.lookup(&key, hash, &[]) else { panic!("cold") };
         self.table.delete(hash, addr, len + OVERHEAD);
+    }
+
+    /// Deletes the record of `key` at `at`, whose value is `len` bytes.
+    fn delete_at(&mut self, key: u32, at: LogicalAddr, len: usize) {
+        let key = format!("{key:0width$}", width = MAX_KEY_LEN).into_bytes();
+        self.table.delete(self.hasher.hash(&key), at, len + OVERHEAD);
+    }
+
+    /// One write of a page refused at a budget the disk is over.
+    fn refuse_all(&mut self) {
+        let standing = self.flush.disk_bytes();
+        self.table.set_disk_budget(standing.max(1));
+        self.table.refresh_disk_admission(TierFileBytes::standing(standing));
+        assert!(self.table.full_for(b"k", PAGE as usize, true).is_some(), "VACUOUS: it is let in");
+        self.table.refresh_disk_admission(TierFileBytes::standing(standing));
+    }
+
+    /// The picker's pass over the files where the budget is short.
+    fn pass_under_pressure(&mut self) -> CompactionWork {
+        let pressure = self.table.compaction_pressure(self.flush.disk_bytes());
+        assert!(pressure, "VACUOUS: no pressure");
+        self.table.compaction_work(&self.flush, pressure, 1 << 30)
+    }
+
+    /// The cell's compaction, one read chain to its end; whether it read.
+    fn compact(&mut self) -> bool {
+        let before = self.reads;
+        while let CompactionWork::Read { file_id, addr, len } = self.pass_under_pressure() {
+            self.reads += 1;
+            let meta = self.flush.sealed().iter().find(|m| m.id == file_id).expect("sealed");
+            let from = addr.to_raw() - meta.base.to_raw();
+            let bytes = data_of(&self.disk, &meta.path, from, len);
+            self.table.compaction_apply(file_id, addr, &bytes);
+        }
+        self.reads > before
+    }
+
+    /// A checkpoint from its walk to its landing, which gives the files that
+    /// were emptied before it back.
+    fn land(&mut self, ckpt: u64) {
+        self.table.begin_ckpt_walk(ckpt);
+        self.table.end_ckpt_walk();
+        self.table.request_commit_seal(&mut self.flush, ckpt);
+        while self.flush.commit_seals_owed() > 0 {
+            assert!(self.turn(), "a commit's mark opens a round by itself");
+        }
+        self.table.retire_scan(ckpt, &self.flush);
+        let _named = self.table.tier_manifest(NS.0, &self.flush);
+        for id in self.table.commit_retirement() {
+            let meta = self.flush.detach_sealed(id).expect("a retired file is sealed");
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "unlink: none needed: a test's disk, whose power is never cut"
+            )]
+            unlink_tier_file(&self.disk, &meta).expect("unlinks");
+        }
     }
 
     fn stall_seals(&self) -> u64 {
@@ -652,6 +723,247 @@ enum Step {
     Budget(u8),
     /// Turns with no write.
     Idle(u8),
+}
+
+/// A refused write waits on the dead bytes of a file that holds one round, whose
+/// end no frame claims: a commit seals only what lies below the walk's
+/// watermark (ADR-0247 D3), so no checkpoint is asked for it. The file is sealed
+/// for the need, and its bytes are then compaction's, or the retirement's.
+#[test]
+fn a_refused_write_seals_the_open_file_that_no_commit_seals() {
+    // The records of the one round; the first dies.
+    for records in [1, 2] {
+        let mut rig = Rig::with_one_round_open(records);
+        rig.refuse_all();
+        assert_eq!(rig.pass_under_pressure(), CompactionWork::Idle, "it is not sealed yet");
+        assert_eq!(rig.table.landing_owed(), None, "FOR NOTHING: no landing seals this file");
+        assert_eq!(rig.table.compact_idle_pressure(), 0, "no alarm beside bytes that will come");
+        rig.idle();
+        assert_eq!(rig.stall_seals(), 1, "FOR GOOD: the refused write's file is never sealed");
+        assert!(rig.table.space().head().to_raw() >= PAGE, "and the head is past it");
+
+        rig.refuse_all();
+        let work = rig.pass_under_pressure();
+        let emptied = records == 1;
+        assert_eq!(work == CompactionWork::Idle, emptied, "{work:?}");
+        assert_eq!(rig.table.landing_owed().is_some(), emptied, "an emptied file is a landing's");
+    }
+}
+
+/// The file is sealed for a refused write alone, and only where nothing else is
+/// on its way to it: under pressure with no write refused the next records seal
+/// the file, and beside an emptied one the landing that gives it back comes first.
+#[test]
+fn the_open_file_is_sealed_for_a_refusal_and_after_what_a_landing_gives() {
+    let mut rig = Rig::with_one_round_open(1);
+    let standing = rig.flush.disk_bytes();
+    rig.table.set_disk_budget(standing);
+    rig.table.refresh_disk_admission(TierFileBytes::standing(standing));
+    assert_eq!(rig.pass_under_pressure(), CompactionWork::Idle);
+    assert_eq!((rig.idle(), rig.stall_seals()), (0, 0), "NOBODY REFUSED: a file is sealed");
+
+    rig.refuse_all();
+    rig.pass_under_pressure();
+    rig.idle();
+    assert_eq!(rig.stall_seals(), 1, "the refused write's");
+    // The next file has one round too, whose record dies beside the emptied one.
+    rig.table.set_disk_budget(0);
+    let next = rig.table.live_set().files()[0].data_len;
+    rig.pages_to(100, 6);
+    rig.idle();
+    let files: Vec<_> = rig.table.live_set().files().iter().map(|f| (f.base, f.data_len)).collect();
+    assert_eq!(files, [(0, PAGE), (next, PAGE)], "VACUOUS: no second round, or two");
+    let second = LogicalAddr::from_raw(next).expect("in range");
+    rig.delete_at(10, second, PAGE as usize - OVERHEAD);
+    for ckpt in [1, 2] {
+        rig.refuse_all();
+        assert_eq!(rig.pass_under_pressure(), CompactionWork::Idle);
+        rig.idle();
+        assert_eq!(rig.stall_seals(), ckpt, "TOO EARLY: sealed beside an emptied file");
+        rig.land(ckpt);
+    }
+    assert!(rig.table.live_set().files().is_empty(), "both are given back");
+}
+
+/// What the need costs beside a writer that is refused for good, live records
+/// all round it: the one file whose dead byte was left, copied once. The copies
+/// and the rounds behind it hold nothing dead, so no file after it is sealed for
+/// the refusals, and the owner is told.
+#[test]
+fn a_writer_refused_for_good_seals_no_file_after_the_dead_bytes() {
+    let mut rig = Rig::with_one_round_open(2);
+    let mut copied = 0;
+    for ckpt in 1..200 {
+        rig.refuse_all();
+        copied += u32::from(rig.compact());
+        rig.idle();
+        rig.land(ckpt);
+        assert_eq!(rig.stall_seals(), 1, "FILE AFTER FILE: at landing {ckpt}");
+    }
+    assert_eq!(copied, 1, "VACUOUS: the file was not copied, or one behind it was");
+    assert_eq!(rig.table.live_set().files().iter().map(|file| file.dead_bytes).sum::<u64>(), 0);
+    assert!(rig.table.compact_idle_pressure() > 100, "nothing is left to give");
+}
+
+/// A record pin, which a shadow ticket holds, keeps the head under the file that
+/// the need sealed; no walk is out. The seal waits for no head, and once the pin
+/// is lifted the head passes with nobody asking again.
+#[test]
+fn a_file_sealed_for_the_disk_is_reached_once_the_head_is_let_go() {
+    let mut rig = Rig::with_one_round_open(2);
+    let pinned = rig.table.space().head();
+    rig.table.space_mut().set_record_pin(Some(pinned));
+    rig.refuse_all();
+    assert_eq!(rig.pass_under_pressure(), CompactionWork::Idle);
+    rig.idle();
+    assert_eq!((rig.stall_seals(), rig.table.space().head()), (1, pinned), "sealed, not passed");
+    rig.table.space_mut().set_record_pin(None);
+    rig.idle();
+    assert!(rig.table.space().head().to_raw() >= PAGE);
+    rig.refuse_all();
+    assert_ne!(rig.pass_under_pressure(), CompactionWork::Idle, "within reach");
+    assert_eq!(rig.stall_seals(), 1);
+}
+
+/// Whether a table at its budget, eight pages of live records of which four are
+/// flushed, lets a page more in by its cell's own work once `dead` died: compaction,
+/// the flush, and each landing that is owed.
+fn let_in_once_dead(dead: std::ops::Range<u32>) -> bool {
+    let len = PAGE as usize - OVERHEAD;
+    let mut rig = Rig::new(9, 500);
+    let at: Vec<_> = (0..8).map(|key| rig.set_waiting(key, len).expect("it has room")).collect();
+    rig.idle();
+    let edge = rig.table.space().ro_boundary().to_raw();
+    assert_eq!(edge, 4 * PAGE, "VACUOUS: the region's edge");
+    let unflushed = rig.table.space().tail().to_raw() - rig.table.space().flushed().to_raw();
+    // The least budget that admits what stands, and not a page more.
+    rig.table.set_disk_budget((rig.flush.disk_bytes() + unflushed).div_ceil(19) * 20);
+    let let_in = |rig: &mut Rig| {
+        rig.table.refresh_disk_admission(TierFileBytes::standing(rig.flush.disk_bytes()));
+        let (key, value) = ([b'k'; MAX_KEY_LEN], vec![b'v'; len]);
+        match rig.table.insert(&key, &value, rig.hasher.hash(&key)) {
+            Ok(_) => true,
+            Err(OpError::DiskFull(_)) => false,
+            Err(other) => panic!("a write of a page: {other:?}"),
+        }
+    };
+    assert!(!let_in(&mut rig), "VACUOUS: it is let in with every record live");
+    for key in dead {
+        rig.delete_at(key, at[key as usize], len);
+    }
+    for ckpt in 1..20 {
+        if let_in(&mut rig) {
+            return true;
+        }
+        rig.compact();
+        rig.idle();
+        if rig.table.landing_owed().is_some() {
+            rig.land(ckpt);
+        }
+    }
+    false
+}
+
+#[test]
+fn a_refused_write_is_let_in_once_the_dead_bytes_of_the_file_are_given_back() {
+    assert!(let_in_once_dead(0..4), "FULL FOR GOOD beside a dead file");
+}
+
+/// What the picker's pass did beside a write that stands refused, over one file
+/// of `pages` records of a page each, one of them dead, and a few live pages of
+/// the mutable region. The write is refused: the budget holds what stands and
+/// `room` bytes, half a page or none.
+#[derive(Debug, PartialEq, Eq)]
+enum Asked {
+    /// The file is copied.
+    Copy,
+    /// A landing is owed, whose commit seals the file.
+    Landing,
+    /// Nothing, and the owner is told.
+    Nothing,
+}
+
+fn asked_beside_one_dead_page(pages: u32, sealed: bool, marked: bool, room: u64) -> Asked {
+    let len = PAGE as usize - OVERHEAD;
+    let window = pages + 5;
+    let mut rig = Rig::new(u64::from(window), 4500 / window);
+    let edge = u64::from(pages) * PAGE;
+    for key in 0.. {
+        if rig.table.space().ro_boundary().to_raw() >= edge {
+            break;
+        }
+        rig.set_waiting(key, len).expect("it has room");
+        rig.idle();
+    }
+    if sealed {
+        rig.commit_seal(1);
+        rig.idle();
+    }
+    let dead = LogicalAddr::from_raw(PAGE).expect("in range");
+    rig.delete_at(1, dead, len);
+    let files = rig.table.live_set().files();
+    let file: Vec<_> = files.iter().map(|f| (f.data_len, f.dead_bytes)).collect();
+    assert_eq!(file, [(edge, PAGE)], "VACUOUS: one file, one page of it dead");
+
+    let standing = rig.flush.disk_bytes();
+    let space = rig.table.space();
+    let projected = standing + space.tail().to_raw() - space.flushed().to_raw();
+    rig.table.set_disk_budget((projected + room) / 19 * 20);
+    let refresh = |rig: &mut Rig| {
+        rig.table.refresh_disk_admission(TierFileBytes::standing(standing));
+        assert_eq!(rig.table.disk_full().is_none(), room > 0, "VACUOUS: whether a byte fits");
+        assert_eq!(rig.table.disk_pressure(standing), marked, "VACUOUS: the 7/8 mark");
+    };
+    refresh(&mut rig);
+    let (key, value) = ([b'k'; MAX_KEY_LEN], vec![b'v'; len]);
+    let refused = rig.table.insert(&key, &value, rig.hasher.hash(&key));
+    assert!(matches!(refused, Err(OpError::DiskFull(_))), "VACUOUS: {refused:?}");
+    refresh(&mut rig);
+    let work = rig.pass_under_pressure();
+    let told = rig.table.compact_idle_pressure();
+    match (work, rig.table.landing_owed()) {
+        (CompactionWork::Read { .. }, _) => Asked::Copy,
+        (CompactionWork::Measure { .. }, _) => panic!("VACUOUS: no life before this one"),
+        (CompactionWork::Idle, Some(_)) => Asked::Landing,
+        (CompactionWork::Idle, None) => {
+            assert_eq!(told, 1, "SILENT: nothing is on its way, and nobody is told");
+            assert_eq!(rig.table.compaction_pressure(standing), marked, "it asks no more");
+            Asked::Nothing
+        }
+    }
+}
+
+/// A write that is only remembered as refused asks for a file's copy, or for the
+/// landing that seals the open one, from an eighth of its bytes dead on. At 7/8
+/// of the budget, or where no byte more fits, any dead byte asks (ADR-0063 D3).
+#[test]
+fn a_remembered_refusal_copies_no_file_of_which_less_than_an_eighth_is_dead() {
+    // The file's pages, whether the disk stands at the 7/8 mark, and the room.
+    let half = PAGE / 2;
+    let rows = [
+        (7, false, half),
+        (8, false, half),
+        (9, false, half),
+        (32, false, half),
+        (96, true, half),
+        (9, false, 0),
+    ];
+    for sealed in [true, false] {
+        let asked = rows
+            .map(|(pages, marked, room)| asked_beside_one_dead_page(pages, sealed, marked, room));
+        let asks = if sealed { Asked::Copy } else { Asked::Landing };
+        let thin = &asked[2..4];
+        assert_eq!(thin, [Asked::Nothing, Asked::Nothing], "A FILE FOR A FEW BYTES: {sealed}");
+        assert!([0, 1, 4, 5].iter().all(|&row| asked[row] == asks), "{sealed}: {asked:?}");
+    }
+}
+
+/// The deletes that a client makes when it takes its last batch back.
+#[test]
+#[ignore = "red: dead bytes in the mutable region count as bytes still to be flushed, and only a \
+            write that is let in moves the region; the table must reach them by itself"]
+fn a_refused_write_is_let_in_once_the_dead_bytes_of_the_region_are_given_back() {
+    assert!(let_in_once_dead(4..8), "FULL FOR GOOD beside a dead region");
 }
 
 fn step() -> impl Strategy<Value = Step> {
