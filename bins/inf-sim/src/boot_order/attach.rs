@@ -176,8 +176,17 @@ fn a_create_with_no_descriptor_left_is_refused_and_may_be_asked_again() {
         let mut rig = settled(SegmentIoMode::Buffered);
         rig.disk.refuse_dir_opens(Some(RefusedDirs { named: refused, errno: 24 }));
         let create = Class::AlwaysBlob.create();
-        let reply = one_call(&mut rig, &create);
-        let told = String::from_utf8_lossy(&reply).into_owned();
+        let life = rig.life.as_mut().expect("a live node");
+        let mut admin = MiniClient::connect(&mut life.node, 0);
+        admin.send(&mut life.node, &create);
+        let reply = (0..STEPS_MAX).find_map(|_| {
+            life.step().expect("a step of a live node");
+            let held = life.node.plane(0).keyspace().ns_get(Class::AlwaysBlob.name()).is_some();
+            assert!(!held, "THE STORE TOOK A NAMESPACE WITH NO DIRECTORY");
+            admin.recv(&mut life.node)
+        });
+        admin.close(&mut life.node);
+        let told = String::from_utf8_lossy(&reply.expect("a reply")).into_owned();
         assert!(told.starts_with("-ERR the namespace's directory cannot be made"), "{told}");
         let select: [&[u8]; 3] = [b"INF.NS", b"USE", Class::AlwaysBlob.name()];
         assert!(one_call(&mut rig, &select).starts_with(b"-"), "a refused CREATE left it");

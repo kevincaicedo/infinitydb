@@ -67,6 +67,7 @@ fn an_attach_syncs_three_directories_one_at_a_time_and_holds_its_namespace() {
     assert!(rig.held(), "held while the first is owed");
     let mut fds = Vec::new();
     for turn in 1..=3u32 {
+        assert_eq!(rig.extents.out(), (0, 1), "a sync owed holds a stop as one pushed does");
         let pushed = rig.issued();
         let [(fd, token)] = pushed[..] else { panic!("one sync a turn: {pushed:?}") };
         assert_eq!(token.class(), TokenClass::DirSync);
