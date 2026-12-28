@@ -232,7 +232,7 @@ fn a_host_that_proves_nothing_fails_a_binding_run() {
 /// leaves every row unset and fails the run.
 #[test]
 fn a_run_that_reads_nothing_sets_nothing() {
-    let absent = "/nonexistent/infinityd";
+    let absent = &crate::node::NodeFile::for_test("/nonexistent/infinityd");
     let builds = Builds { base: absent, tip: absent, cells: EMPTY_NODE_CELLS, server_extra: &[] };
     let read = |host: Result<Host, NoVerdictReason>| {
         let mut m = Measurements::new();

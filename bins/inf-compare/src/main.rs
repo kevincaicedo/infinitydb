@@ -32,6 +32,7 @@ mod engine;
 mod env;
 mod json;
 mod memtier;
+mod node;
 mod redisbench;
 mod report;
 mod resp;
@@ -87,6 +88,8 @@ OPTIONS (run):
     --redis-no-auto-rewrite         # diagnostic only: Redis auto-aof-rewrite-percentage 0
 
   Placement:
+    --infinityd-bin FILE            # the InfinityDB node, by default the build beside this
+                                    # program; a published number is read on a release's
     --docker        # run servers in containers; generator stays on host
     --attach        redis=127.0.0.1:6379,dragonfly=...   # use running servers, skip launch
     --port-base     N               # launched legs get N, N+1, ...; default: 7000
@@ -161,6 +164,7 @@ const VALUE_FLAGS: &[&str] = &[
     "redis-stack-image",
     "dragonfly-image",
     "infinitydb-image",
+    "infinityd-bin",
     "seccomp",
     "out",
 ];
@@ -184,6 +188,8 @@ struct LoadParams {
     durability: engine::Durability,
     data_root: PathBuf,
     probe_file: Option<PathBuf>,
+    /// The InfinityDB node, once it is judged, when one is compared.
+    node: Option<node::Node>,
     device_stat: Option<String>,
     redis_no_auto_rewrite: bool,
 }
@@ -217,7 +223,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
     // --- sizing ---
     let threads = flags.u16_or("threads", 4)?;
-    let lp = LoadParams {
+    let mut lp = LoadParams {
         threads,
         load_cpus: None,
         clients: flags.usize_or("clients", 50)?,
@@ -229,6 +235,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         durability: engine::Durability::parse(&flags.str_or("durability", "none"))?,
         data_root: PathBuf::from(flags.str_or("data-root", ".artifacts/compare-data")),
         probe_file: flags.get("probe-file").map(PathBuf::from),
+        node: None,
         device_stat: flags.get("device-stat").map(str::to_string),
         redis_no_auto_rewrite: flags.bool("redis-no-auto-rewrite"),
     };
@@ -298,6 +305,18 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         docker,
         engines.iter().any(|kind| attach.contains_key(kind)),
     )?;
+    if engines.contains(&EngineKind::InfinityDb) {
+        let elsewhere = docker || attach.contains_key(&EngineKind::InfinityDb);
+        let node = if elsewhere {
+            node::Node::elsewhere()
+        } else {
+            let judges = env::built_binaries("inf-bench");
+            let path =
+                flags.get("infinityd-bin").map_or_else(engine::resolve_infinityd, PathBuf::from);
+            node::Node::started(path, &judges, reference_box)?
+        };
+        lp.node = Some(node);
+    }
     let pin_start = placement.map(|placement| placement.server.start());
     let lp = LoadParams { load_cpus: placement.map(|placement| placement.load), ..lp };
 
@@ -365,6 +384,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             .then(|| lp.data_root.display().to_string()),
         device_stat: lp.device_stat.clone(),
         redis_no_auto_rewrite: lp.redis_no_auto_rewrite,
+        node: lp.node.map(|node| node.label),
     };
     let md = report::render(&environment, &params, &configs, &cells, &mems);
     let report_path = run_dir.join("report.md");
@@ -414,6 +434,7 @@ fn bring_up(
         data_dir: (lp.durability != engine::Durability::None || surface == Surface::Query)
             .then(|| lp.data_root.join(kind.label())),
         probe_file: lp.probe_file.clone(),
+        infinityd: lp.node.clone(),
         redis_no_auto_rewrite: lp.redis_no_auto_rewrite,
     };
     if docker {
@@ -665,6 +686,7 @@ fn resolve_engines(
         }
         return Ok(out);
     }
+    let named_node = flags.get("infinityd-bin").is_some();
     if !attach.is_empty() {
         return Ok(attach.keys().copied().collect());
     }
@@ -672,7 +694,11 @@ fn resolve_engines(
     let available: Vec<EngineKind> = all
         .into_iter()
         .filter(|k| {
-            if docker { docker_image_present(image_for(*k, images)) } else { k.host_available() }
+            if docker {
+                docker_image_present(image_for(*k, images))
+            } else {
+                named_node && *k == EngineKind::InfinityDb || k.host_available()
+            }
         })
         .collect();
     if available.is_empty() {

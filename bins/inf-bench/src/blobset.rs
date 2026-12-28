@@ -70,6 +70,7 @@ use crate::gaterun::{
     CLOCK_TICKS_PER_S, EnvGate, ServerGuard, admit_device_root, env_gate, read_proc,
     spawn_infinityd,
 };
+use crate::node::{NodeFile, RunNodes};
 use crate::resp::{connect, encode_command, reply_len, request};
 
 const FLAGS: (&[&str], &[&str]) = (
@@ -682,7 +683,7 @@ fn remove_tree(path: &Path) -> Result<(), String> {
 
 /// Boots a fresh node from `binary` on `data_dir`, a `LegDir`'s path.
 fn boot(
-    binary: &str,
+    binary: &NodeFile,
     cells: u16,
     data_dir: &Path,
     pin_start: Option<&str>,
@@ -697,7 +698,7 @@ fn boot(
 }
 
 struct LegSpec<'a> {
-    binary: &'a str,
+    binary: &'a NodeFile,
     cells: u16,
     data_root: &'a Path,
     pin_start: Option<&'a str>,
@@ -988,7 +989,8 @@ fn point_table(points: &[Point]) -> String {
     out
 }
 
-fn env_header(flags: &Flags, env: &EnvGate, filesystem: &str, command: &str) -> String {
+fn env_header(run: &BlobSetArgs, command: &str) -> String {
+    let (env, filesystem) = (&run.env, &run.filesystem);
     let stamp =
         SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let probes: Vec<String> = envcheck::run_system_probes(env.node())
@@ -1002,14 +1004,10 @@ fn env_header(flags: &Flags, env: &EnvGate, filesystem: &str, command: &str) -> 
             format!("{}: {result}", o.name)
         })
         .collect();
-    let tier = if flags.bool("reference-box") {
-        "reference-box"
-    } else {
-        "dev (not a claim; never published)"
-    };
     format!(
-        "date: {stamp} (unix)\ntier: {tier}\nenv-check: {}\ndata-root filesystem: {filesystem}\n\
-         probes: {}\ncommand: {command}\n",
+        "date: {stamp} (unix)\n{}\nenv-check: {}\n\
+         data-root filesystem: {filesystem}\nprobes: {}\ncommand: {command}\n",
+        run.nodes.tier("reference-box", "dev (not a claim; never published)"),
         if env.ok() { "OK" } else { "FAILED (overridden — not citation-grade)" },
         probes.join("; ")
     )
@@ -1071,7 +1069,7 @@ fn plant_reply_err() -> Result<(), String> {
 /// The run's arguments, parsed and validated once at the boundary.
 struct BlobSetArgs {
     env: EnvGate,
-    binary: String,
+    nodes: RunNodes,
     data_root: String,
     filesystem: String,
     artifacts_root: String,
@@ -1088,10 +1086,9 @@ struct BlobSetArgs {
 impl BlobSetArgs {
     fn parse(flags: &Flags, plant: Plant) -> Result<BlobSetArgs, String> {
         let env = env_gate(flags, MeasuredNode::of(flags, flags.u16_or("cells", 4)?)?)?;
-        let reference_box = flags.bool("reference-box");
-        let binary = flags.str_or("infinityd-bin", &crate::cli::default_infinityd_bin());
+        let nodes = RunNodes::of(flags)?;
         let data_root = flags.require("data-root")?.to_string();
-        let filesystem = admit_device_root(flags, Path::new(&data_root), reference_box)?;
+        let filesystem = admit_device_root(flags, Path::new(&data_root), nodes.reference_box)?;
         if crate::gaterun::is_memory_fs(&filesystem) {
             return Err(format!(
                 "data root {data_root} is {filesystem}: a blob SET's extent and its fsync must \
@@ -1117,7 +1114,7 @@ impl BlobSetArgs {
         };
         Ok(BlobSetArgs {
             env,
-            binary,
+            nodes,
             data_root,
             filesystem,
             artifacts_root: flags.str_or("artifacts-root", ".artifacts/blob-set"),
@@ -1158,7 +1155,7 @@ fn run_points(run: &BlobSetArgs) -> Result<Vec<Point>, String> {
         }
     }
     let spec = LegSpec {
-        binary: &run.binary,
+        binary: &run.nodes.candidate,
         cells: run.cells,
         data_root,
         pin_start: run.pin_start.as_deref(),
@@ -1219,7 +1216,7 @@ pub fn cmd_blob_set(args: &[String]) -> Result<(), String> {
     }
     let run = BlobSetArgs::parse(&flags, plant)?;
     let command = format!("inf-bench blob-set {}", args.join(" "));
-    let header = env_header(&flags, &run.env, &run.filesystem, &command);
+    let header = env_header(&run, &command);
     let points = run_points(&run)?;
     let outcome = outcome_of(&points);
     let report = render_report(&points, &header, outcome);

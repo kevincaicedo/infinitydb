@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 
 use super::*;
+use crate::node::sha256_digest;
 
 /// A leg at `at` reading `rate`, balanced, with replies and the generator
 /// well inside their bars.

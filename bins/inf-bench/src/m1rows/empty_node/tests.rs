@@ -94,7 +94,8 @@ fn another_topology_withholds_every_row_without_a_spawn() {
     let (bools, values) = crate::gaterun::GATE_RUN_FLAGS;
     let flags = Flags::parse(&[], bools, values).expect("flags");
     let mut m = Measurements::new();
-    run(&flags, &[], &mut m, "/nonexistent/infinityd", 8, true).expect("withheld, not refused");
+    run(&flags, &[], &mut m, &crate::node::NodeFile::for_test("/nonexistent/infinityd"), 8, true)
+        .expect("withheld, not refused");
     assert!(m.values.is_empty());
     assert!(Row::ALL.iter().all(|row| m.measured(row.key()).is_none()));
     assert!(m.notes.iter().any(|note| note.contains("withheld: --cells 8")), "{:?}", m.notes);
@@ -108,8 +109,15 @@ fn off_linux_every_row_is_withheld_without_a_spawn() {
     let (bools, values) = crate::gaterun::GATE_RUN_FLAGS;
     let flags = Flags::parse(&[], bools, values).expect("flags");
     let mut m = Measurements::new();
-    run(&flags, &[], &mut m, "/nonexistent/infinityd", EMPTY_NODE_CELLS, true)
-        .expect("withheld, not refused");
+    run(
+        &flags,
+        &[],
+        &mut m,
+        &crate::node::NodeFile::for_test("/nonexistent/infinityd"),
+        EMPTY_NODE_CELLS,
+        true,
+    )
+    .expect("withheld, not refused");
     assert!(m.values.is_empty());
     assert!(Row::ALL.iter().all(|row| m.measured(row.key()).is_none()));
     assert!(m.notes.iter().any(|note| note.contains("read /proc and st_blocks")), "{:?}", m.notes);

@@ -48,6 +48,7 @@ use crate::cli::Flags;
 use crate::gaterun::{ServerGuard, attributed_bytes, scrape_cells, spawn_infinityd, sum_field};
 use crate::load::{LoadReport, LoadSpec, render, run as run_load};
 use crate::m2rows::delta_pct;
+use crate::node::RunNodes;
 use crate::resp::{connect, encode_command, reply_len, request};
 
 const DOC_NS: &str = "audit-doc";
@@ -310,13 +311,6 @@ fn cpus_allowed() -> String {
         .unwrap_or_else(|| "?".into())
 }
 
-fn server_version(bin: &str) -> String {
-    std::process::Command::new(bin).arg("--version").output().map_or_else(
-        |e| format!("unreadable ({e})"),
-        |o| String::from_utf8_lossy(&o.stdout).trim().to_string(),
-    )
-}
-
 fn leg_line(name: &str, r: &LoadReport, histogram: &str) -> String {
     format!(
         "| {name} | {:.0} | {} | {} | {} | {} | {} | {histogram} |",
@@ -356,11 +350,12 @@ pub fn cmd_mixed_audit(args: &[String]) -> Result<(), String> {
         .get("seed")
         .map_or(Ok(0x51D0_2026), |v| v.parse())
         .map_err(|e| format!("--seed: {e}"))?;
-    let bin = flags.str_or("infinityd-bin", &crate::cli::default_infinityd_bin());
+    let nodes = RunNodes::of(&flags)?;
+    let infinityd = &nodes.candidate;
     let pin_start = flags.str_or("pin-start", "4");
     let artifacts_root = flags.str_or("artifacts-root", ".artifacts/m4/s20");
     let data_root = flags.str_or("data-root", &std::env::temp_dir().to_string_lossy());
-    let reference_box = flags.bool("reference-box");
+    let reference_box = nodes.reference_box;
     let pins = ["--pin-start", &pin_start];
     let node = crate::contention::MeasuredNode::of_args(&pins, cells)?;
     let env_ok = crate::gaterun::env_gate(&flags, node)?.ok();
@@ -370,7 +365,7 @@ pub fn cmd_mixed_audit(args: &[String]) -> Result<(), String> {
     )?;
     let dir_s = guard.path().to_string_lossy().into_owned();
     let server: ServerGuard =
-        spawn_infinityd(&bin, cells, &[&["--data-dir", &dir_s], &pins[..]].concat())?;
+        spawn_infinityd(infinityd, cells, &[&["--data-dir", &dir_s], &pins[..]].concat())?;
     let port = server.port;
 
     // The three namespaces of the §4.3 profile: the cache is the
@@ -621,11 +616,12 @@ pub fn cmd_mixed_audit(args: &[String]) -> Result<(), String> {
     push("# M4-S20 mixed-node coexistence audit");
     push("");
     push(&format!(
-        "- date: {stamp} (unix) · tier: **{}** · env-check: {}",
-        if reference_box { "reference-box (binding)" } else { "dev (non-binding)" },
+        "- date: {stamp} (unix) · env-check: {}",
         if env_ok { "pass" } else { "FAILED (recorded, non-citable)" },
     ));
-    push(&format!("- server: {} · {cells} cells · pin-start {pin_start}", server_version(&bin)));
+    let version = infinityd.version().unwrap_or_else(|e| format!("unreadable ({e})"));
+    push(&format!("- server: {version} · {cells} cells · pin-start {pin_start}"));
+    push(&format!("- {}", nodes.tier("reference-box (binding)", "dev (non-binding)")));
     push(&format!(
         "- loadgen cpus_allowed: {} (server cells pinned from {pin_start}; a loadgen set \
          overlapping the cell cpus invalidates the run — the C5 lesson)",

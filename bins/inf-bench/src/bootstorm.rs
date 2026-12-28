@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 
 use crate::cli::Flags;
 use crate::gaterun::{scrape_cells, spawn_infinityd, sum_field};
+use crate::node::RunNodes;
 use life_before::{Barriers, LifeBefore};
 
 mod life_before;
@@ -53,7 +54,8 @@ const KNOWN: &[&str] = &[
 
 pub(crate) fn cmd_boot_storm(args: &[String]) -> Result<(), String> {
     let flags = Flags::parse(args, &[], KNOWN)?;
-    let bin = flags.str_or("infinityd-bin", &crate::cli::default_infinityd_bin());
+    let nodes = RunNodes::of(&flags)?;
+    let infinityd = &nodes.candidate;
     let cycles = flags.u64_or("cycles", 500)?;
     let cells = flags.u16_or("cells", 4)?;
     let pressure_mb = flags.u64_or("pressure-mb", 2048)?;
@@ -117,9 +119,9 @@ pub(crate) fn cmd_boot_storm(args: &[String]) -> Result<(), String> {
             extra.push("--barrier-class");
             extra.push(class);
         }
-        life_before.live(&bin, cells, &extra).map_err(|e| format!("cycle {cycle}: {e}"))?;
+        life_before.live(infinityd, cells, &extra).map_err(|e| format!("cycle {cycle}: {e}"))?;
         let started = Instant::now();
-        let mut server = match spawn_infinityd(&bin, cells, &extra) {
+        let mut server = match spawn_infinityd(infinityd, cells, &extra) {
             Ok(server) => server,
             Err(err) if err.contains("exited before ready") => {
                 spawn_failstops += 1;
@@ -192,11 +194,13 @@ pub(crate) fn cmd_boot_storm(args: &[String]) -> Result<(), String> {
         let idx = ((ready_ms.len() as f64 - 1.0) * p / 100.0).round() as usize;
         ready_ms[idx]
     };
+    let node = nodes.lines();
     let report = format!(
         "# boot-storm (M2.5-S01)\n\n\
          - date: {stamp} (unix)\n\
          - kernel: {kernel}\n\
-         - infinityd: {bin}\n\
+         - infinityd: {infinityd}\n\
+         - {node}\n\
          - cycles: {cycles} · cells: {cells} · pressure: {pressure_mb} MiB/cycle · \
            ready bound: {timeout}s · pin-start: {pin}\n\
          - life before: {life_before:?} · barrier class: {class}\n\

@@ -54,6 +54,7 @@ use crate::gaterun::{
 };
 use crate::load::{LoadSpec, make_key, render, run as run_load};
 use crate::m2rows::delta_pct;
+use crate::node::RunNodes;
 use crate::resp::{connect, encode_command, parse_info, reply_len, request};
 use crate::writeamp;
 
@@ -1238,38 +1239,18 @@ fn attached_node(port: u16) -> Result<MeasuredNode, String> {
         .ok_or_else(|| format!("INFO on port {port} names no process_id: which node is it?"))
 }
 
-/// DBSIZE on the row namespace over one connection (USE is per-conn state).
-/// Namespace key count summed across all cells. On a live node `DBSIZE`
-/// over a named namespace answers with the **connected cell's** share
-/// only (measured 2026-07-31: 40 keys on 4 cells read 11/10/9/10 per
-/// connection) — so this scrapes per cell, the `scrape_cells` REUSEPORT
-/// pattern, until every distinct cell has answered.
-fn ns_dbsize(port: u16, ns: &str, cells: u16) -> Result<u64, String> {
-    let mut seen: std::collections::BTreeMap<u16, u64> = std::collections::BTreeMap::new();
-    for _ in 0..512 {
-        let mut stream = connect("127.0.0.1", port)?;
-        let info = parse_info(&request(&mut stream, &[b"INFO"])?);
-        let cell: u16 = info.get("cell").and_then(|v| v.parse().ok()).unwrap_or(0);
-        if seen.contains_key(&cell) {
-            continue;
-        }
-        let reply = request(&mut stream, &[b"INF.NS", b"USE", ns.as_bytes()])?;
-        if reply.starts_with(b"-") {
-            return Err(format!("USE {ns}: {}", String::from_utf8_lossy(&reply)));
-        }
-        let reply = request(&mut stream, &[b"DBSIZE"])?;
-        let text = String::from_utf8_lossy(&reply);
-        let count: u64 = text
-            .trim_start_matches(':')
-            .trim()
-            .parse()
-            .map_err(|e| format!("DBSIZE reply {text:?}: {e}"))?;
-        seen.insert(cell, count);
-        if seen.len() == usize::from(cells) {
-            return Ok(seen.values().sum());
-        }
+/// The row namespace's keys on the whole node: the connection's cell asks every
+/// cell and answers with the sum, so one connection reads it all.
+fn ns_dbsize(port: u16, ns: &str) -> Result<u64, String> {
+    let mut stream = connect("127.0.0.1", port)?;
+    let reply = request(&mut stream, &[b"INF.NS", b"USE", ns.as_bytes()])?;
+    if reply.starts_with(b"-") {
+        return Err(format!("USE {ns}: {}", String::from_utf8_lossy(&reply)));
     }
-    Err(format!("ns_dbsize scraped {}/{cells} cells (REUSEPORT spread)", seen.len()))
+    let reply = request(&mut stream, &[b"DBSIZE"])?;
+    let text = String::from_utf8_lossy(&reply);
+    let count = text.trim_start_matches(':').trim().parse();
+    count.map_err(|e| format!("DBSIZE reply {text:?}: {e}"))
 }
 
 struct DataDirGuard(PathBuf);
@@ -1353,8 +1334,8 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
     let pin_start = flags.str_or("pin-start", "4");
     let seed: u64 = flags.u64_or("seed", 0x1D0C_2026)?;
     let data_root = flags.str_or("data-root", &std::env::temp_dir().to_string_lossy());
-    let bin = flags.str_or("infinityd-bin", &crate::cli::default_infinityd_bin());
-    let reference_box = flags.bool("reference-box");
+    let nodes = RunNodes::of(&flags)?;
+    let infinityd = &nodes.candidate;
     // Attach mode (M4-S23 soak legs) drives an already-running node and
     // an existing namespace; otherwise this run owns node + DDL.
     let attach_port: Option<u16> = match flags.get("attach-port") {
@@ -1397,7 +1378,7 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
             )?;
             let dir_s = guard.0.to_string_lossy().into_owned();
             let server: ServerGuard =
-                spawn_infinityd(&bin, cells, &[&["--data-dir", &dir_s], &pins[..]].concat())?;
+                spawn_infinityd(infinityd, cells, &[&["--data-dir", &dir_s], &pins[..]].concat())?;
             let port = server.port;
             (Some(guard), Some(server), port)
         }
@@ -1522,7 +1503,7 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
         let mut fill_report = run_load(&fill_spec)?;
         let mut attempts = 1u32;
         loop {
-            let loaded = ns_dbsize(port, &row_ns, cells)?;
+            let loaded = ns_dbsize(port, &row_ns)?;
             if loaded == keys {
                 break;
             }
@@ -1700,7 +1681,7 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
         &gates_list,
         &m,
         &env,
-        reference_box,
+        &nodes,
         &artifacts_root,
         &format!(
             "cells: {cells} · conns: {conns} · pipeline: {pipeline} · duration: {}s · \
@@ -1715,6 +1696,25 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A node sums the namespace over its cells itself: a second connection's
+    /// answer added to the first counts every key again.
+    #[test]
+    fn the_loaders_count_is_one_connections_answer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let port = listener.local_addr().expect("its address").port();
+        let node = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("the one connection");
+            let mut asked = [0u8; 256];
+            for (words, answer) in [("USE", &b"+OK\r\n"[..]), ("DBSIZE", b":40\r\n")] {
+                let n = stream.read(&mut asked).expect("a command");
+                assert!(String::from_utf8_lossy(&asked[..n]).contains(words));
+                stream.write_all(answer).expect("answered");
+            }
+        });
+        assert_eq!(ns_dbsize(port, "row"), Ok(40));
+        node.join().expect("asked nothing else");
+    }
 
     #[test]
     fn latency_rows_disclose_the_coarse_histogram() {

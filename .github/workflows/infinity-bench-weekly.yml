@@ -6,6 +6,14 @@
 # are meaningless on shared GitHub runners (L10), so the campaign job never
 # falls back to one — it simply does not run until the box is registered.
 #
+# The node is the release's own build (ADR-0254 D5): scripts/release-build.sh
+# writes it, and no number read on another file is published. So the runner needs
+# Docker, rootless and of its own user. This repository is public, and a fork's
+# pull request can name the runner's label: before it is registered, the
+# setting *Require approval for all external contributors* is on, and the runner
+# is a user with no `gh` login, no SSH key and no Docker group shared with the
+# person who approves releases.
+#
 # ARMING SWITCH. The job is gated on the repository variable
 # `REFERENCE_BOX_ONLINE`. Unset, the weekly schedule fires, reports that the
 # campaign is disarmed, and exits green in seconds.
@@ -80,8 +88,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.95.0
-      - name: build
-        run: cargo build --release -p infinityd -p inf-bench
+      - name: build the harness
+        run: cargo build --release --locked -p inf-bench -p inf-compare
+      - name: build the node by the release's script
+        run: ./scripts/release-build.sh target/release-files/weekly
       - name: reduced pressure-row campaign (binding tier)
         # Full-size gate campaign sizes (50M-key FLUSHALL row, 10M fill,
         # 100k subscriptions) are the milestone-verdict run, executed
@@ -89,11 +99,10 @@ jobs:
         # watch.
         run: |
           ./target/release/inf-bench gate-run m1 --reference-box \
+            --infinityd-bin target/release-files/weekly/infinityd \
             --duration 10 --replicates 3 \
             --storm-keys 1000000 --flushall-keys 5000000 --fill-keys 10000000 \
             --maxmemory-mb 1024 --subs 2000 --sub-channels 50
-      - name: build inf-compare
-        run: cargo build --release -p inf-compare
       - name: reduced inf-compare sweep (ADR-0025 D3)
         # The standing comparative instrument beside the in-house rows:
         # the reduced workload set (set/get/mixed/memory), all present
@@ -102,6 +111,7 @@ jobs:
         # memtier_benchmark on the runner (the reference-box profile).
         run: |
           ./target/release/inf-compare run --reference-box \
+            --infinityd-bin target/release-files/weekly/infinityd \
             --threads 4 --pin-start 0 --load-pin-start 4 --load-cpus 4 \
             --workload set,get,mixed,memory --pipeline 1,16 \
             --duration 15 --out .artifacts/compare
