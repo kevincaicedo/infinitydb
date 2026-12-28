@@ -1492,6 +1492,7 @@ pub(super) mod tests {
             turns.table.refresh_disk_admission(turns.used);
             let rooms = [copied, landed, unlinking, room(&turns.table)];
             assert!(rooms.is_sorted(), "READ TWICE: {what}: the file on its way out: {rooms:?}");
+            assert_eq!(landed, unlinking, "{what}: the cell counts what the landing gave up");
             assert_eq!(turns.table.live.past_bytes(), 0, "{what}: the file has left the disk");
         }
     }
