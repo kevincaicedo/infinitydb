@@ -21,8 +21,6 @@ pub struct Env {
     pub redisbench_version: String,
     /// Result of shelling out to `inf-bench env-check`, if the binary was found.
     pub envcheck: Option<String>,
-    /// What the InfinityDB node is, when one is compared (ADR-0254 D5).
-    pub node: Option<String>,
     /// Human-readable tier line for the report banner.
     pub tier: String,
     /// `true` only for a clean, `--reference-box`-confirmed run.
@@ -119,7 +117,6 @@ fn gather_from(
         memtier_version,
         redisbench_version,
         envcheck,
-        node: None,
         tier,
         binding,
         reasons,
