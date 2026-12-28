@@ -954,6 +954,11 @@ impl TieredTable {
             self.live.pending_dead_in(self.space.ro_boundary().to_raw(), u64::MAX),
             "the count of the region's dead bytes is not its spans'"
         );
+        debug_assert!(
+            self.live.filed_end() >= self.space.flushed().to_raw()
+                || cfg!(inf_canary_gap_left_unfiled),
+            "the flush moved without the end of what is filed"
+        );
         let used = self.disk_used(tier_file_bytes);
         (self.disk_admit.used, self.disk_admit.live) = (used, None);
         if self.disk_budget_bytes == 0 {

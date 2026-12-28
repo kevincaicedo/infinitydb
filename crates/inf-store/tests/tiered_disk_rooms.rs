@@ -343,6 +343,34 @@ fn a_rewrite_out_of_the_region_goes_on_where_a_new_key_does_not() {
     assert!(cell.set(hot + 1, LEN - 1), "a shorter one is");
 }
 
+/// The mutable region can begin at the ring's top, behind a hole that no record fills
+/// and that the flush has crossed. Nothing sealed waits for a file then, so the dead
+/// bytes of the region are given back to a refused write as they are elsewhere.
+#[test]
+fn a_region_that_begins_at_the_rings_top_is_cut_for_a_refused_write() {
+    // A record a few bytes short of a quarter page, so that the ring ends in a hole.
+    let len = LEN - 8;
+    let mut cell = Cell::new(64 * MEM, 500);
+    let ring = cell.rig.table.space().ring_bytes();
+    let begins = |cell: &Cell| cell.rig.table.space().ro_boundary().to_raw();
+    let mut keys = 0;
+    while begins(&cell) == 0 || begins(&cell) % ring != 0 {
+        assert!(keys < 1_000, "VACUOUS: the region never begins at the ring's top");
+        assert!(cell.set(keys, len), "a budget far off");
+        (keys, _) = (keys + 1, cell.rig.idle());
+    }
+    assert!(cell.rig.table.space().counters().seal_holes > 0, "VACUOUS: no hole behind it");
+    // A third of the region dies, and the budget holds what stands and no record more.
+    let region = u32::try_from((cell.rig.table.space().tail().to_raw() - begins(&cell)) / RECORD);
+    let region = region.expect("few");
+    (keys - region / 3..keys).for_each(|key| cell.delete(key));
+    cell.budget = cell.rig.gross() * 100 / 99;
+    cell.rig.table.set_disk_budget(cell.budget);
+    cell.refresh();
+    assert!(!cell.set(keys, len), "VACUOUS: the budget holds one more");
+    assert!(cell.let_in_within(keys, 100), "FULL FOR GOOD: the region is never cut");
+}
+
 /// A table that is all live gives nothing for the writes it refuses: no seal, no
 /// flush, no copy, no landing, and its keys in the region stay there.
 #[test]

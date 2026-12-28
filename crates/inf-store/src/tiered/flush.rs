@@ -249,14 +249,8 @@ impl TieredTable {
                 FlushChunk::Gap { at, len } => {
                     debug_assert_eq!(at.to_raw(), cursor, "gap starts at the cursor");
                     flush.seal_for_gap()?;
-                    let to = at.to_raw() + len;
-                    self.space.advance_flushed(
-                        LogicalAddr::from_raw(to).expect("watermarks stay 48-bit"),
-                    );
-                    while self.flush_ends.front().is_some_and(|&e| e <= to) {
-                        self.flush_ends.pop_front();
-                    }
-                    cursor = to;
+                    cursor = at.to_raw() + len;
+                    self.cross_gap(cursor);
                     outcome.gaps_crossed += 1;
                 }
                 FlushChunk::Records { addr, len } => {
@@ -311,6 +305,21 @@ impl TieredTable {
         }
         self.charge_flush_device(flush);
         Ok(outcome)
+    }
+
+    /// The flush passes the sealed-dead hole that ends at `to`, by either drive. No
+    /// file will hold its bytes, so what is filed ends behind it as what is flushed
+    /// does: left at the hole, the filed end would call them bytes still to come
+    /// until the next span is filed, and a table that waits for room files none.
+    fn cross_gap(&mut self, to: u64) {
+        self.space.advance_flushed(LogicalAddr::from_raw(to).expect("watermarks stay 48-bit"));
+        // The planted canary leaves the filed end where the last span put it.
+        if !cfg!(inf_canary_gap_left_unfiled) {
+            self.live.note_gap_crossed(to);
+        }
+        while self.flush_ends.front().is_some_and(|&end| end <= to) {
+            self.flush_ends.pop_front();
+        }
     }
 
     /// Drains the flush completely (shutdown, tests, DST quiesce, the
@@ -564,12 +573,7 @@ impl TieredTable {
                 inf_log::RoundEffect::DurableTo { data_len } => flush.confirm_durable_to(data_len),
                 inf_log::RoundEffect::SealCommit => sealed_files.push(flush.commit_oldest_seal()),
                 inf_log::RoundEffect::GapCross { to } => {
-                    self.space.advance_flushed(
-                        LogicalAddr::from_raw(to).expect("watermarks stay 48-bit"),
-                    );
-                    while self.flush_ends.front().is_some_and(|&e| e <= to) {
-                        self.flush_ends.pop_front();
-                    }
+                    self.cross_gap(to);
                     outcome.gaps_crossed += 1;
                 }
             }

@@ -316,6 +316,9 @@ rows=(
   # residue for this life's frames — an honest power-cut image of a
   # recycling log then refuses boot (RECYCLED RESIDUE REFUSED).
   "inf_canary_foreign_segment m2-recycle RESIDUE --sweep 64 --out target/canary-out"
+  # The flush crosses a sealed-dead hole and the filed end with it. Planted, the filed end stays at
+  # the last span, so a region that begins behind the hole is never cut for a refused write.
+  "inf_canary_gap_left_unfiled crate-test inf-store test:tiered_disk_rooms a_region_that_begins_at_the_rings_top_is_cut_for_a_refused_write FULL FOR GOOD"
   # F-L19-04: GET answers the stored value with one byte appended. The
   # shared-store replay cannot see it (both sides run the same code); the
   # shadow model (bins/inf-sim/src/harness/shadow.rs) must.

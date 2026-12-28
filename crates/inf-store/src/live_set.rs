@@ -216,10 +216,11 @@ pub struct LiveSet {
     /// source both hold until a landing (ADR-0266 D2).
     coming_bytes: u64,
     /// The file that compaction took past the budget last, with its live bytes as
-    /// it was taken, until its landing (ADR-0266 D2).
+    /// it was taken, until it has left the disk (ADR-0266 D2).
     past: Option<(u32, u64)>,
     /// Exclusive end of filed coverage: this life's origin at boot,
-    /// advanced by every filed chunk. Addresses at or above it cannot be
+    /// advanced by every filed chunk and every hole the flush crosses, so it is
+    /// never below the flushed watermark. Addresses at or above it cannot be
     /// in any file yet.
     coverage_end: u64,
     /// The most recently begun checkpoint's id (M4-S15, ADR-0059 D3):
@@ -413,6 +414,13 @@ impl LiveSet {
         if drained > 0 {
             self.files.last_mut().expect("filed above").add_dead(drained);
         }
+    }
+
+    /// The flush crossed the hole that ends at `to`: no file holds its bytes and
+    /// none will, so the next chunk begins behind it.
+    pub(crate) fn note_gap_crossed(&mut self, to: u64) {
+        debug_assert!(to > self.coverage_end, "a hole below the filed end");
+        self.coverage_end = to;
     }
 
     /// Attributes one record death at the S06 hook moment (ADR-0058 D2).
@@ -635,7 +643,8 @@ impl LiveSet {
         at.map_or(0, |at| self.files[at].copy_bytes())
     }
 
-    /// Where the bytes that a file holds end: at or above it none has filed.
+    /// Where the bytes that a file holds end, or the hole behind them that the flush
+    /// has crossed: at or above it none has filed.
     #[must_use]
     pub fn filed_end(&self) -> u64 {
         self.coverage_end
