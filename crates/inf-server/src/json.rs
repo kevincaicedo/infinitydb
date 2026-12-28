@@ -2636,6 +2636,47 @@ mod tests {
         assert_eq!(counts(), (hits + 1, misses + 2), "one lookup a distinct filter text");
     }
 
+    /// A read of one value keeps nothing on the heap: once its path is
+    /// cached, `JSON.GET` and `JSON.MGET` allocate for no list, frame or reply
+    /// tree, so all they allocate is the store's own read of the document (a
+    /// debug build's re-check of the tape). The count is this thread's, from
+    /// the counting allocator the crate's test binary installs, proven live by
+    /// the reads that do keep a list: several paths, and a path that may name
+    /// several values.
+    #[test]
+    fn a_read_of_one_value_allocates_nothing() {
+        let (mut keyspace, cx) = limited_stores(&[None], r#"{"a":[{"p":"x"},2],"n":7}"#);
+        let mut store = keyspace.ns_store_mut(inf_store::NsId(16)).expect("store");
+        let now = Nanos::from_millis(3);
+        let counter = inf_alloc::CountingAllocator::new();
+        let before = counter.thread_allocations();
+        assert!(store.json_get(b"d", now).expect("a document").is_some());
+        let store_read = counter.thread_allocations() - before;
+        let mut added = |argv: &[&[u8]], want: &str| {
+            assert_eq!(String::from_utf8_lossy(&run(argv, &mut store, &cx, now)), want);
+            let meta = inf_wire::lookup(argv[0]).expect("a registered JSON command");
+            let mut out = inf_wire::ReplyStream::new(Vec::with_capacity(256));
+            let before = counter.thread_allocations();
+            let mut writer = RespWriter::new(out.open(), Protocol::Resp2);
+            execute_json(meta.id, argv, &mut store, &cx, now, &mut writer);
+            counter.thread_allocations() - before - store_read
+        };
+        for (path, reply) in [
+            ("$.a[0].p", "$5\r\n[\"x\"]\r\n"),
+            ("$.a[0]", "$11\r\n[{\"p\":\"x\"}]\r\n"),
+            (".a[-1]", "$1\r\n2\r\n"),
+            ("$.none", "$2\r\n[]\r\n"),
+        ] {
+            let at = path.as_bytes();
+            assert_eq!(added(&[b"JSON.GET", b"d", at], reply), 0, "JSON.GET {path}");
+            let many = format!("*1\r\n{reply}");
+            assert_eq!(added(&[b"JSON.MGET", b"d", at], &many), 0, "JSON.MGET {path}");
+        }
+        let two: [&[u8]; 4] = [b"JSON.GET", b"d", b"$.n", b"$.none"];
+        assert!(added(&two, "$23\r\n{\"$.n\":[7],\"$.none\":[]}\r\n") > 0, "several paths");
+        assert!(added(&[b"JSON.GET", b"d", b"$.*.p"], "$2\r\n[]\r\n") > 0, "a wildcard");
+    }
+
     /// ADR-0246 I2 at a command's path list: unless a filter path repeats,
     /// `CommandPaths` allocates one list, the one a command's paths always
     /// took (`JSON.GET k` is the whole path's), and every argument reads its
