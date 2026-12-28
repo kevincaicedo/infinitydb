@@ -1015,8 +1015,8 @@ impl TieredTable {
         takes_extent: bool,
         old: Option<(LogicalAddr, usize)>,
     ) -> Option<DiskFullCause> {
-        // Canaries: a full budget refuses a write in place, and a full device
-        // lets one in.
+        // Canaries: a full budget refuses a write in place, asked as new bytes, and
+        // a full device lets one in.
         let device = self.disk_admit.device_full && !cfg!(inf_canary_full_device_lets_in_place);
         if !(takes_extent || device || cfg!(inf_canary_full_refuses_in_place)) {
             return None;
@@ -1026,7 +1026,10 @@ impl TieredTable {
             true => record.saturating_add(inf_log::blob::extent_device_bytes(value_len as u64)),
             false => record + value_len as u64,
         };
-        let line = self.line_of(old, bytes);
+        let line = match cfg!(inf_canary_full_refuses_in_place) {
+            true => DiskLine::ADDS,
+            false => self.line_of(old, bytes),
+        };
         let full = self.disk_admit.short_of(1, line, self.disk_budget_bytes)?;
         let admitted = self.disk_admit_write(bytes, line);
         debug_assert_eq!(admitted, Err(OpError::DiskFull(full)), "closed for one byte");
@@ -1875,13 +1878,22 @@ mod tests {
     #[test]
     fn a_full_device_alone_refuses_an_inline_write_ahead_of_its_placement() {
         let mut t = table();
+        let hash = t.hash_key(b"held");
+        let at = t.insert(b"held", b"value", hash).expect("no budget yet");
+        let len = t.record(at).encoded_len;
         t.set_disk_budget(1 << 20);
         t.refresh_disk_admission(TierFileBytes::standing(1 << 20));
         assert!(matches!(t.disk_full(), Some(DiskFullCause::Budget { .. })));
-        assert_eq!((t.full_for(b"key", 1_000, false, None), t.diskfull_refusals()), (None, 0));
+        assert!(t.disk_admit_check(1, DiskLine::REWRITES).is_err(), "VACUOUS: a line is open");
+        let refusals = t.diskfull_refusals();
+        assert_eq!(t.full_for(b"key", 1_000, false, None), None);
+        // In place, a write takes no byte: neither line is asked.
+        assert_eq!(t.full_for(b"held", 5, false, Some((at, len))), None, "REFUSED IN PLACE");
+        assert_eq!(t.update(b"held", b"other", hash, at, len, 0), Ok(at));
+        assert_eq!(t.diskfull_refusals(), refusals);
         t.note_flush_device_full();
         assert_eq!(t.full_for(b"key", 1_000, false, None), Some(DiskFullCause::Device));
-        assert_eq!(t.diskfull_refusals(), 1);
+        assert_eq!(t.diskfull_refusals(), refusals + 1);
     }
 
     /// An insert that the disk refuses leaves the table as it was, the index
