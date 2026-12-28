@@ -54,6 +54,13 @@
 //!   whose `create_new` succeeded and whose `set_len`, `O_DIRECT` probe (a `/proc` open, so
 //!   `EMFILE` reaches it) or `sync_all` failed. It fires in the simulated disk only, so every
 //!   create path running on that disk meets it, and no other filesystem carries it
+//! - `tier_open_fail` — `SimDisk::driver_open_tier`, a `TierOpen`'s end (ADR-0242 D7) — the number
+//!   `SimDisk::answer_opens_with` set, `EIO` until then: no descriptor exists, and the file and its
+//!   name stand. The two create points above fire on a `TierCreate` too, with the same number. It
+//!   fires in the simulated disk only
+//! - `tier_dir_sync_fail` — `SimDisk::driver_sync_directory_sent`, a `DirSync`'s end — `EIO`, and
+//!   every name of the directory not yet durable is lost to a cut, one made after the sync was sent
+//!   included; no later sync proves any (ADR-0255 D8). It fires in the simulated disk only
 //! - `tier_close_fail` — `SimFile::close_reporting`, after the handle's fd left the disk's open
 //!   table — `EIO`, Linux's order: the number is released, then the error reported. The final
 //!   close of a retiring tier file's handle (ADR-0156 D3) reports it and never closes again; the
@@ -133,6 +140,8 @@ pub const TIER_UNLINK_FAIL: &str = "tier_unlink_fail";
 pub const TIER_DIR_OPEN_FAIL: &str = "tier_dir_open_fail";
 pub const TIER_CREATE_FAIL: &str = "tier_create_fail";
 pub const TIER_CREATE_POST_FAIL: &str = "tier_create_post_fail";
+pub const TIER_OPEN_FAIL: &str = "tier_open_fail";
+pub const TIER_DIR_SYNC_FAIL: &str = "tier_dir_sync_fail";
 pub const TIER_CLOSE_FAIL: &str = "tier_close_fail";
 pub const BLOB_SHORT_WRITE: &str = "blob_short_write";
 pub const BLOB_FSYNC_ERR: &str = "blob_fsync_err";
@@ -163,6 +172,8 @@ pub const ALL: &[&str] = &[
     TIER_DIR_OPEN_FAIL,
     TIER_CREATE_FAIL,
     TIER_CREATE_POST_FAIL,
+    TIER_OPEN_FAIL,
+    TIER_DIR_SYNC_FAIL,
     TIER_CLOSE_FAIL,
     BLOB_SHORT_WRITE,
     BLOB_FSYNC_ERR,

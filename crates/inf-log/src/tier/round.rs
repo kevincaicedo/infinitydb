@@ -7,8 +7,10 @@
 
 use std::rc::Rc;
 
-use inf_foundation::FileOffset;
+use std::os::fd::RawFd;
+
 use inf_foundation::bounded::{CapCensus, CapError, CappedDeque, Reserve, Reserved};
+use inf_foundation::{DirFd, FileOffset};
 
 use super::{FrameStaging, TIER_BATCH_FRAMES, TIER_BATCH_PAYLOAD_BYTES, TIER_FRAME_BYTES};
 use crate::limits::{
@@ -16,24 +18,53 @@ use crate::limits::{
     TIER_ROUND_EFFECTS_MAX, TIER_ROUND_WRITES, TIER_ROUND_WRITES_MAX,
 };
 
-/// One staged op of a reactor-drive flush round (M4.5-S31, ADR-0084):
-/// the plane converts writes to `IoOp::LogWrite` and barriers to
-/// `IoOp::Fdatasync`. `bytes` borrows the pool window the op's write holds
-/// — heap-stable until the round finishes (the driver's `StableBytes`
-/// custody proof). The position is the one the round's plan parsed
-/// (ADR-0167 A1), so no consumer parses a tier-round position.
+/// One staged op of a reactor-drive flush round (M4.5-S31, ADR-0084).
 pub struct TierOpView<'a> {
-    /// Backend fd the op targets.
-    pub fd: std::os::fd::RawFd,
-    /// `true` = fdatasync barrier (`bytes` is empty).
-    pub is_barrier: bool,
-    /// Absolute file position of a write; a barrier has none and carries
-    /// position 0, which nothing reads.
-    pub offset: FileOffset,
-    /// The aligned window prefix to write (empty for barriers).
-    pub bytes: &'a [u8],
+    pub op: TierOp<'a>,
     /// Where the op stands between its plan and its round's end.
     pub state: OpState,
+}
+
+/// What a staged op asks of the driver.
+#[derive(Copy, Clone, Debug)]
+pub enum TierOp<'a> {
+    /// An `IoOp::LogWrite` of an aligned window prefix. `bytes` borrows the
+    /// pool window the op's write holds — heap-stable until the round
+    /// finishes (the driver's `StableBytes` custody proof). `offset` is the
+    /// absolute position the round's plan parsed (ADR-0167 A1), so no
+    /// consumer parses a tier-round position.
+    Write {
+        fd: RawFd,
+        offset: FileOffset,
+        bytes: &'a [u8],
+    },
+    Barrier(TierBarrier),
+}
+
+/// What a round's barrier makes durable. Both kinds share the round's last
+/// phase and its token class (ADR-0261 D1).
+#[derive(Copy, Clone, Debug)]
+pub enum TierBarrier {
+    /// A tier file's bytes: an `IoOp::Fdatasync`.
+    File(RawFd),
+    /// The names in a directory: an `IoOp::DirSync`.
+    Dir(DirFd),
+}
+
+impl<'a> TierOpView<'a> {
+    #[must_use]
+    pub fn is_barrier(&self) -> bool {
+        matches!(self.op, TierOp::Barrier(_))
+    }
+
+    /// The bytes a write sends; none for a barrier.
+    #[must_use]
+    pub fn bytes(&self) -> &'a [u8] {
+        match self.op {
+            TierOp::Write { bytes, .. } => bytes,
+            TierOp::Barrier(_) => &[],
+        }
+    }
 }
 
 /// One staged op's state (ADR-0084 D2, ADR-0178 T4): kept in the op
@@ -78,16 +109,16 @@ pub enum RoundEffect {
 /// One staged write held by a round until its terminal completion: its
 /// window stays the round's, by the pool's token, until the round ends.
 struct StagedWrite {
-    fd: std::os::fd::RawFd,
+    fd: RawFd,
     offset: FileOffset,
     window: PooledWindow,
     frames: usize,
     state: OpState,
 }
 
-/// One staged fdatasync barrier.
+/// One staged barrier.
 struct StagedBarrier {
-    fd: std::os::fd::RawFd,
+    barrier: TierBarrier,
     state: OpState,
 }
 
@@ -148,22 +179,12 @@ impl TierRound {
     /// bytes read from `pool`; `None` past `op_count`.
     pub(crate) fn op<'a>(&self, index: usize, pool: &'a WindowPool) -> Option<TierOpView<'a>> {
         if let Some(w) = self.writes.get(index) {
-            return Some(TierOpView {
-                fd: w.fd,
-                is_barrier: false,
-                offset: w.offset,
-                bytes: pool.staging(&w.window).filled(w.frames),
-                state: w.state,
-            });
+            let bytes = pool.staging(&w.window).filled(w.frames);
+            let op = TierOp::Write { fd: w.fd, offset: w.offset, bytes };
+            return Some(TierOpView { op, state: w.state });
         }
-        let barrier = self.barriers.get(index.checked_sub(self.writes.len())?)?;
-        Some(TierOpView {
-            fd: barrier.fd,
-            is_barrier: true,
-            offset: FileOffset::from_u32_bytes(0),
-            bytes: &[],
-            state: barrier.state,
-        })
+        let staged = self.barriers.get(index.checked_sub(self.writes.len())?)?;
+        Some(TierOpView { op: TierOp::Barrier(staged.barrier), state: staged.state })
     }
 
     /// The state of op `index`, mutably; `None` past `op_count`.
@@ -233,9 +254,9 @@ impl TierRound {
     /// # Panics
     /// Panics past `TIER_ROUND_BARRIERS_MAX`: a plan stages at most one
     /// old seal, two directory barriers and one sync or seal.
-    pub(crate) fn push_barrier(&mut self, fd: std::os::fd::RawFd) {
+    pub(crate) fn push_barrier(&mut self, barrier: TierBarrier) {
         match self.barriers.reserve() {
-            Reserved::Slot(slot) => slot.publish(StagedBarrier { fd, state: OpState::Unsent }),
+            Reserved::Slot(slot) => slot.publish(StagedBarrier { barrier, state: OpState::Unsent }),
             Reserved::Full => panic!("a tier round barrier past the round plan's bound"),
         }
     }

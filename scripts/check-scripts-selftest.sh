@@ -7057,6 +7057,14 @@ EOF
 root=$(printf '%s' "$body" | fsync_fixture fs-discard)
 expect red "fsync: a discarded raw sync_data is red with no named type involved" env INF_CHECK_ROOT="$root" $FSYNC
 IFS= read -r -d '' body <<'EOF' || true
+pub fn name(fs: &Fs, dir: &Path) {
+    fs.sync_dir(dir).ok();
+}
+EOF
+root=$(printf '%s' "$body" | fsync_fixture fs-discard-dir)
+expect_red_because "fsync: a discarded sync_dir, a name's own barrier" "UNAUDITED discarded sync result" \
+    env INF_CHECK_ROOT="$root" $FSYNC
+IFS= read -r -d '' body <<'EOF' || true
 pub fn seal(fd: i32) {
     let _ = unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) };
 }
@@ -8972,6 +8980,22 @@ ls_case red "a hold allow of a type" 'pub fn f() {
     #[allow(clippy::disallowed_types, reason = "hold: whose")]
     let _ = Fixed(0);
 }'
+# ADR-0261 D1: a directory's number is read only under `driver:`, which admits
+# no other API.
+ls_case green "driver statement fixture" 'pub fn f() {
+    #[allow(clippy::disallowed_methods, reason = "driver: whose call")]
+    let _ = dir.raw();
+}'
+ls_api_diag inf_foundation::DirFd::raw 2
+expect green "lint-scopes: a directory's number under driver" ls_api_run
+ls_api_diag inf_log::fs::SegmentFs::remove_file 2
+expect red "lint-scopes: a driver allow cannot hide an unlink" ls_api_run
+ls_case green "fs-seam statement over a directory's number fixture" 'pub fn f() {
+    #[allow(clippy::disallowed_methods, reason = "fs-seam: a sync")]
+    let _ = dir.raw();
+}'
+ls_api_diag inf_foundation::DirFd::raw 2
+expect red "lint-scopes: a fs-seam allow cannot hide a directory's number" ls_api_run
 # ADR-0217 D8: a raw-tier read is allowed only under `raw:`, on a statement, a
 # function or a declared module, and `raw:` admits no other API.
 ls_case green "raw function fixture" '#[allow(clippy::disallowed_methods, reason = "raw: one pass a command")]

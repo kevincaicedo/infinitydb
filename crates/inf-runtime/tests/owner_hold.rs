@@ -13,9 +13,11 @@
 #[path = "../../../bins/infinityd/tests/support/hang.rs"]
 mod hang;
 
+use std::ffi::CString;
 use std::fs::{File, TryLockError};
 use std::io::Write;
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -25,12 +27,12 @@ use std::time::Duration;
 use inf_alloc::BufferPool;
 use inf_foundation::bounded::{Cap, CapCensus, CapFill};
 use inf_foundation::time::{Clock, Nanos, StdClock};
-use inf_foundation::{CellId, FileOffset};
+use inf_foundation::{CellId, DirFd, FileOffset, TierIoMode};
 use inf_runtime::{
-    BackendDriver, CellLoop, CellPlane, Completion, CompletionToken, EndsOnPanic, ExecutorLayout,
-    FileSystem, IoOp, LoopConfig, LoopCx, NamedDirectory, OwnerHold, RingEntries, StableBytes,
-    StableBytesMut, TimerSet, TokenClass, UringDriver, Wait, WriteBarrier, file_system_of,
-    open_directory,
+    BackendDriver, CellLoop, CellPlane, Completion, CompletionResult, CompletionToken, EndsOnPanic,
+    ExecutorLayout, FileSystem, IoOp, LoopConfig, LoopCx, NamedDirectory, OwnerHold, RingEntries,
+    StableBytes, StableBytesMut, StableName, TimerSet, TokenClass, UringDriver, Wait, WriteBarrier,
+    file_system_of, open_directory,
 };
 
 #[path = "support/uring_env.rs"]
@@ -345,6 +347,77 @@ fn a_loop_released_over_a_file_sync_keeps_the_directory_until_its_ring_ends() {
     assert_eq!(freed, Some(1), "a sync is over no memory of the cell, freed after its ring");
     drop(ring);
     assert!(freed_in_time(&dir), "the ring never gave the directory back");
+}
+
+/// A create in flight changes the directory as a write does: the kernel makes
+/// the name in a worker, so one not reaped yet is found within a few tries.
+#[test]
+fn a_loop_released_over_a_create_keeps_the_directory_until_its_ring_ends() {
+    const TRIES: u32 = 64;
+    let dir = fresh_dir("kept-create");
+    let mut driver = pinned(hold(&dir));
+    let cold = File::open(&dir).expect("the directory");
+    let mut pool = BufferPool::new(4, 4096);
+    let in_flight = (0..TRIES).any(|id| {
+        let name = CString::new(format!("blob-{id:06}.iblob")).expect("a name");
+        driver.push(IoOp::TierCreate {
+            dir: DirFd::new(cold.as_raw_fd()),
+            // SAFETY: the name is leaked: it outlives the ring.
+            name: unsafe { StableName::new(Box::leak(name.into_boxed_c_str())) },
+            mode: TierIoMode::Buffered,
+            token: CompletionToken::new(TokenClass::TierCreate, id, 0),
+        });
+        let mut reaped = Vec::new();
+        driver.submit_and_reap(&mut pool, Wait::Poll, &mut reaped).expect("submit");
+        for done in &reaped {
+            let CompletionResult::TierOpened { fd } = done.result else { panic!("{done:?}") };
+            // SAFETY: the descriptor is the reaper's, taken once.
+            drop(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+        reaped.is_empty()
+    });
+    assert!(in_flight, "VACUOUS: no create was in flight in {TRIES} tries");
+    let (ring, counted) = (ring_over(&dir), driver.file_ops_in_flight());
+    let freed = release(driver, &dir, 1);
+    assert!(!is_free(&dir), "the kernel still has a create of this ring");
+    assert_eq!(counted, 1);
+    assert!(freed.is_none(), "a plane is freed under a name the kernel may still read from it");
+    drop(ring);
+    assert!(freed_in_time(&dir), "the ring never gave the directory back");
+}
+
+/// An open changes nothing, so the directory goes back; the name it was given is
+/// the cell's memory. The kernel tries an open at the submit and hands it to a
+/// worker where the walk would wait, as the walk through `/proc/self/root`
+/// says of itself; the worker's open of a FIFO with no writer then stays.
+#[test]
+fn a_loop_released_over_an_open_gives_the_directory_back_and_keeps_its_plane() {
+    let _alone = no_child_starts();
+    let dir = fresh_dir("open");
+    let fifo = CString::new(dir.join("fifo").into_os_string().into_vec()).expect("a path");
+    // SAFETY: a plain call over a live NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let walk = [b"/proc/self/root", fifo.as_bytes()].concat();
+    let walk = CString::new(walk).expect("a path");
+    let cold = File::open(&dir).expect("the directory");
+    let mut driver = pinned(hold(&dir));
+    driver.push(IoOp::TierOpen {
+        dir: DirFd::new(cold.as_raw_fd()),
+        // SAFETY: the name is leaked: it outlives the ring.
+        name: unsafe { StableName::new(Box::leak(walk.into_boxed_c_str())) },
+        mode: TierIoMode::Buffered,
+        token: CompletionToken::new(TokenClass::TierOpen, 1, 0),
+    });
+    let mut reaped = Vec::new();
+    let mut pool = BufferPool::new(4, 4096);
+    driver.submit_and_reap(&mut pool, Wait::Poll, &mut reaped).expect("submit");
+    assert!(reaped.is_empty(), "the open is in flight: {reaped:?}");
+    assert_eq!(driver.file_ops_in_flight(), 0);
+    let ring = ring_over(&dir);
+    let freed = release(driver, &dir, 0);
+    assert!(is_free(&dir), "an open changes no byte and no name of the directory");
+    assert!(freed.is_none(), "a plane is freed under a name the kernel may still read from it");
+    drop(ring);
 }
 
 const PANICKED_CELL: &str = "INF_OWNER_HOLD_PANICKED_CELL";

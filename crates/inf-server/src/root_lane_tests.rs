@@ -21,7 +21,7 @@ use crate::limits::{ROOT_BACKOFF_SLICES, ROOT_COMMANDED_MAX, ROOT_HOLD_PROBE_MS}
 
 const EPOCH: RootEpoch = RootEpoch(7);
 const ROOT: RawFd = 40;
-const DIRECTORY: RawFd = 41;
+const DIRECTORY: DirFd = DirFd::new(41);
 const PACE_NS: u64 = ROOT_HOLD_PROBE_MS * 1_000_000;
 const NO_RATES: RootRates = RootRates { bytes: None, ops: None };
 
@@ -118,7 +118,7 @@ impl RootFix<Plain> for PlainFix {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum Op {
     Frame { fd: RawFd, offset: u64, bytes: u32, write: CompletionToken, sync: CompletionToken },
-    Name { fd: RawFd, token: CompletionToken },
+    Name { fd: DirFd, token: CompletionToken },
 }
 
 #[derive(Default)]
@@ -143,7 +143,7 @@ impl RootHands for Hands {
                 write: token,
                 sync: barrier.fsync_token().expect("a frame's write carries its sync"),
             },
-            IoOp::Fdatasync { fd, token } => Op::Name { fd, token },
+            IoOp::DirSync { fd, token } => Op::Name { fd, token },
             other => panic!("no root op: {other:?}"),
         });
     }

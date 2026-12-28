@@ -24,34 +24,12 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use inf_foundation::DirFd;
+pub use inf_foundation::TierIoMode;
+
 use crate::limits::{LISTING_BATCH_BYTES, LISTING_BATCH_NAMES, LISTING_NAME_BYTES_MAX};
 
 pub mod sim;
-
-/// Tier-file I/O mode (ADR-0054): `Buffered` rides the kernel page cache;
-/// `Direct` bypasses it (`O_DIRECT`) for deterministic memory accounting
-/// (L5 — page-cache bytes holding tier contents belong to no allocation
-/// domain). A per-*file* decision fixed at creation: the cold-read fd is
-/// the writer's fd, and mixing modes on one file is the `open(2)`
-/// coherence hazard the per-file shape removes structurally. Durability
-/// is mode-independent: `O_DIRECT` bypasses the page cache, not the
-/// device write cache — the fdatasync barrier stands either way (D7).
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum TierIoMode {
-    /// Kernel page cache (the pre-S09 behavior; the config fallback).
-    Buffered,
-    /// `O_DIRECT`, verified at open — never a silent fallback (D3).
-    Direct,
-}
-
-impl TierIoMode {
-    /// The mode a namespace gets without `TIER-IO-MODE`: `Direct` on Linux
-    /// (ADR-0054 D5), `Buffered` on the kqueue/macOS dev tier, which has no
-    /// `O_DIRECT` (D6). An explicit `Direct` there still fails at file
-    /// creation (D3).
-    pub const PLATFORM_DEFAULT: TierIoMode =
-        if cfg!(target_os = "linux") { TierIoMode::Direct } else { TierIoMode::Buffered };
-}
 
 /// Log-segment I/O mode (M4.5-S34, ADR-0086 D1) — fixed at segment
 /// creation, carried by the segment. `Buffered` is the M2 path byte-for-
@@ -490,6 +468,33 @@ pub trait SegmentFile {
     }
 }
 
+/// A directory open for its sync alone: the handle an operation in flight
+/// needs to stay open, and the descriptor that operation names. It has no
+/// blocking sync, which [`SegmentFs::sync_dir`] is, and it hands its file to a
+/// wrapping filesystem alone ([`map`](Self::map)), so a name's barrier is asked
+/// by a [`DirFd`] or not at all (ADR-0261 D1).
+pub struct SegmentDir<File>(File);
+
+impl<File> SegmentDir<File> {
+    /// Of the handle an implementation opened on the directory.
+    pub fn new(file: File) -> SegmentDir<File> {
+        SegmentDir(file)
+    }
+
+    /// The same directory as a wrapping filesystem hands it on.
+    pub fn map<Wrapped>(self, wrap: impl FnOnce(File) -> Wrapped) -> SegmentDir<Wrapped> {
+        SegmentDir(wrap(self.0))
+    }
+}
+
+impl<File: SegmentFile> SegmentDir<File> {
+    /// What a `DirSync` of it names; `None` on a tier with no descriptor.
+    #[must_use]
+    pub fn dir_fd(&self) -> Option<DirFd> {
+        self.0.raw_fd().map(DirFd::new)
+    }
+}
+
 /// Filesystem operations for the per-cell log directory.
 pub trait SegmentFs {
     type File: SegmentFile;
@@ -620,11 +625,9 @@ pub trait SegmentFs {
     /// and sim tiers record the mode and assert every write's alignment,
     /// so the simulator catches what tmpfs swallows. Wrappers forward.
     fn create_meta_direct(&self, path: &Path) -> io::Result<Self::File>;
-    /// Open a directory as a syncable handle (M2-S11/S12): `sync_data` on
-    /// it is the dir-fsync, and `raw_fd` is the address a driver
-    /// `Fdatasync` targets so publication barriers never block the loop.
-    /// Reads/writes on the handle are meaningless and unused.
-    fn open_dir(&self, dir: &Path) -> io::Result<Self::File>;
+    /// Open a directory for a driver's `DirSync` (M2-S11/S12), so that a
+    /// name's barrier never blocks the loop: what comes back is no file.
+    fn open_dir(&self, dir: &Path) -> io::Result<SegmentDir<Self::File>>;
     /// Open an existing segment for reading and appending (the recovered
     /// tail).
     fn open_write(&self, path: &Path) -> io::Result<Self::File>;
@@ -921,8 +924,8 @@ impl SegmentFs for StdSegmentFs {
     }
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
-    fn open_dir(&self, dir: &Path) -> io::Result<Self::File> {
-        Ok(StdSegmentFile(std::fs::File::open(dir)?))
+    fn open_dir(&self, dir: &Path) -> io::Result<SegmentDir<Self::File>> {
+        Ok(SegmentDir(StdSegmentFile(std::fs::File::open(dir)?)))
     }
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
@@ -1045,7 +1048,9 @@ pub mod mem {
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
 
-    use super::{BatchEnd, DirStream, NameBatch, OpenedDir, ResumeKey, SegmentFile, SegmentFs};
+    use super::{
+        BatchEnd, DirStream, NameBatch, OpenedDir, ResumeKey, SegmentDir, SegmentFile, SegmentFs,
+    };
 
     /// One file: its bytes and the preallocation the budget was debited
     /// for at create (credited back on remove / rename-clobber).
@@ -1408,7 +1413,7 @@ pub mod mem {
             self.create_segment(path, 0)
         }
 
-        fn open_dir(&self, dir: &Path) -> io::Result<Self::File> {
+        fn open_dir(&self, dir: &Path) -> io::Result<SegmentDir<Self::File>> {
             let state = self.state.borrow();
             if !state.dirs.contains(dir) {
                 return Err(io::Error::new(
@@ -1416,9 +1421,9 @@ pub mod mem {
                     format!("no dir {}", dir.display()),
                 ));
             }
-            // A syncable stand-in: `sync_data` ticks the fault countdown
-            // like every other barrier; the buffer is never read/written.
-            Ok(MemFile { data: Rc::new(RefCell::new(Vec::new())), fs: Rc::clone(&self.state) })
+            // It has no descriptor, so no sync of it is asked.
+            let data = Rc::new(RefCell::new(Vec::new()));
+            Ok(SegmentDir(MemFile { data, fs: Rc::clone(&self.state) }))
         }
 
         fn open_write(&self, path: &Path) -> io::Result<Self::File> {

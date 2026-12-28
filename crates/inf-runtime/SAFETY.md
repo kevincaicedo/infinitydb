@@ -9,8 +9,9 @@ src file using unsafe must be named here.
 
 ## 1. Backend FFI (`kqueue.rs`, `uring.rs`, `net.rs`)
 
-Plain syscall surface: `kqueue/kevent`, `accept/read/write/close/fcntl`,
-`uname`, and the `io-uring` crate's unsafe SQ push / buffer registration.
+Plain syscall surface: `kqueue/kevent`,
+`accept/read/write/close/fcntl/openat`, `uname`, and the `io-uring` crate's
+unsafe SQ push / buffer registration.
 
 Invariants:
 
@@ -25,12 +26,15 @@ Invariants:
   may write it: Rust-side access happens only after the CQE/event that ends
   kernel ownership.
 - **Close-after-cancel (uring).** In-flight ops hold kernel file refs;
-  `Close` first queues `AsyncCancel` for every op on the fd, and the
+  `Close` first queues `AsyncCancel` for every socket op on the fd, and the
   `Closed` completion is withheld until in-flight sends resolve, so buffer
   ownership always unwinds before the consumer forgets the fd. An accept or
   a receive is named by its fd's arm, and a send stands on its fd's list
   until it ends or a close is charged with it. A cancel that missed its op
   while the kernel had it queued to run again is sent again until it ends.
+  A file's op, and a directory's, is named by nothing and no close reaches
+  it: what it reads or writes is its asker's until its own completion, and
+  the asker closes the descriptor after that.
 - `kevent` changelists/eventlists point into live `Vec` storage with exact
   lengths; timeout pointers live on the calling frame.
 - `net.rs` (M2.5-S16 inventory addition — the sites predate it): plain
@@ -67,6 +71,31 @@ completion — is discharged by lease custody, never by inspection:
 
 The constructor itself only records `(ptr, len)`; every dereference lives
 with the custody proof at the consuming site.
+
+## 1b-name. A file's name (`driver.rs::StableName`)
+
+`StableName::new` erases the lifetime of a `&CStr` handed to a `TierOpen` or
+a `TierCreate` (ADR-0242 D7, ADR-0255 D7). The caller contract: the bytes,
+their NUL included, stay live, at that address and unmodified until the op's
+terminal completion, `TierOpened` or `Error`, whoever asked for the file
+having been cancelled or not. The constructor records `(ptr, len)` from a
+`CStr`, so a pointer it holds names `len` bytes and a NUL; it dereferences
+nothing. Who reads it, each before that completion:
+
+- the kernel (`uring.rs::queue_openat`): it copies the path while it prepares
+  the request, inside the enter that submits it. The contract asks for more
+  than that, since an entry may wait in the backlog for a later enter;
+- `kqueue.rs::open_at`: one `openat` inside `submit_and_reap`, which keeps no
+  pointer past the call. A `Direct` name is refused before it is read;
+- the simulated driver (`bins/inf-sim/SAFETY.md`), at the op's due time.
+
+The descriptor an op answers with is a plain number: `TierOpened { fd }` moves
+its one ownership to the consumer, and a driver keeps no copy. A loop released
+with an open or a create in flight counts the name among the cell's memory the
+kernel may still read (`OpState::is_over_cell_memory`), so its plane is not
+freed; a descriptor that request then opens has no owner and ends with the
+process. No shipped path constructs one: `tests/file_ops.rs` and
+`tests/owner_hold.rs` do, over static, leaked or outliving names.
 
 ## 1b-tier. Cold-read custody (`cold.rs`, M4-S08)
 

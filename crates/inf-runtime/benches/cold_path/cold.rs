@@ -476,6 +476,7 @@ impl ColdReads {
             | CompletionResult::Sent { .. }
             | CompletionResult::LogWritten
             | CompletionResult::Synced
+            | CompletionResult::TierOpened { .. }
             | CompletionResult::Closed) => {
                 panic!("non-tier completion routed to ColdReads: {other:?}")
             }

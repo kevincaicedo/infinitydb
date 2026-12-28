@@ -47,6 +47,9 @@ struct Script {
     written: Vec<(RawFd, Vec<u8>)>,
     /// Closes pushed since the last reap.
     closes: Vec<(RawFd, CompletionToken)>,
+    /// Barriers pushed since the last reap: the rig's disk is one of memory, and
+    /// a barrier that never ends would hold the ledger behind it.
+    syncs: Vec<CompletionToken>,
     /// Every descriptor whose `Closed` was delivered, in order.
     closed: Vec<RawFd>,
     /// Descriptors whose sends stay in flight, uncompleted, until released.
@@ -91,11 +94,12 @@ impl BackendDriver for ScriptDriver {
             IoOp::Send { fd, buf, len, token } => script.sends.push((fd, buf, len, token)),
             IoOp::Close { fd, token } => script.closes.push((fd, token)),
             // The script completes what the plane's connections push alone.
-            IoOp::AcceptArm { .. }
-            | IoOp::RecvDisarm { .. }
-            | IoOp::LogWrite { .. }
-            | IoOp::Fdatasync { .. }
-            | IoOp::TierRead { .. } => {}
+            IoOp::AcceptArm { .. } | IoOp::RecvDisarm { .. } => {}
+            IoOp::Fdatasync { token, .. } | IoOp::DirSync { token, .. } => script.syncs.push(token),
+            IoOp::LogWrite { .. }
+            | IoOp::TierRead { .. }
+            | IoOp::TierOpen { .. }
+            | IoOp::TierCreate { .. } => panic!("no script ends it: {op:?}"),
         }
     }
 
@@ -127,6 +131,9 @@ impl BackendDriver for ScriptDriver {
             }
             script.closed.push(fd);
             out.push(Completion { token, result: CompletionResult::Closed });
+        }
+        for token in core::mem::take(&mut script.syncs) {
+            out.push(Completion { token, result: CompletionResult::Synced });
         }
         for delivery in core::mem::take(&mut script.deliver) {
             out.push(match delivery {

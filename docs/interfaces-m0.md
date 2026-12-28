@@ -321,16 +321,42 @@ impl Arena {
 > `TokenClass` gains `TierRead = 10`, and `StableBytesMut` joins
 > `StableBytes` as the writable stable-range handoff. Layouts unchanged.
 >
-> **Accepted 2026-12-09, implementation open — ADR-0226:** `IoOp` gains
-> `TierOpen` (a sealed tier file's open: a name that stays put until the
-> completion, the file's mode, a token); `CompletionResult` gains
-> `TierOpened { fd }`; `TokenClass` gains two routing classes, a tier open's
-> and a tier handle's close's. Layouts unchanged. A failure is
-> `Error { errno }`, classified by its consumer. ADR-0179 D2 gains two class
-> terms: the handle window's opens in the TierRead share, and its closes in
-> the Close share. Not built: the engine commit that builds the op takes
-> this note back to the built form, with the fields S1's record fixes.
-> ADR-0226 is ADR-0247 from 2026-12-20, which carries this change.
+> **Extended under the same discipline (ADR-0247, ADR-0242 D7, ADR-0255
+> D7):** a tier file's three calls that block are driver operations.
+> `IoOp` gains
+> `TierOpen { dir: DirFd, name: StableName, mode: TierIoMode, token }` (a
+> sealed file's open, for reading),
+> `TierCreate { dir, name, mode, token }` (an exclusive create, opened to
+> write and read) and `DirSync { fd: DirFd, token }` (a directory's full
+> sync). `DirFd` is `inf-foundation`'s: no other operation takes it, and its
+> number is read under a `driver:` allow alone.
+> `CompletionResult` gains `TierOpened { fd }`, the end of an open and of a
+> create alike: the token's class tells them apart, and the consumer ends
+> the descriptor with one `Close`. A `DirSync` ends in `Synced`. A failure is
+> `Error { errno }`, classified by its consumer. `TokenClass` gains four
+> routing-only classes: `TierOpen = 14`, `TierClose = 15`,
+> `TierCreate = 16`, `DirSync = 17`. That last class is the extents' alone: a
+> `DirSync` of the log, a checkpoint, a root or a flush round carries its
+> asker's class (`Fsync`, `ManifestSync`, `TierFlushSync`; ADR-0261 D1) and is
+> charged in it. In the device's budget an extent's `DirSync` is
+> `BlobWrite`'s, one operation and no byte, charged at its push and never put
+> off; the other three are offered to no class (ADR-0261 D3). Token layout
+> unchanged. `StableName` joins `StableBytes` as the
+> stable name of a file relative to its directory; `TierIoMode` lives in
+> `inf-foundation`, and `inf-log` exports it still.
+>
+> | Rule | Where it holds |
+> |---|---|
+> | A create makes nothing durable: its bytes wait for a barrier on the descriptor, its name for a `DirSync` pushed after `TierOpened` was reaped | every backend |
+> | An error of a create does not say that no name was left; whoever chose the name unlinks it | every backend |
+> | After a failed `DirSync` no later one proves a name that was not durable then, whichever file it is | the kernel's rule, modelled by the simulated disk |
+> | `Direct` is `O_DIRECT` or an error, never buffered in silence; that the mode is real is the consumer's check | io_uring; kqueue refuses `Direct` before any call |
+> | The call runs off the loop's thread | io_uring and the simulated driver; on kqueue it runs on the thread, the development tier's deviation |
+> | A `Close` reaches no operation of a file or of a directory, and `Closed` waits for none; the consumer closes after its last one on the descriptor ended | every backend |
+>
+> No shipped path pushes a `TierOpen` or a `TierCreate` yet. ADR-0179 D2's two class terms
+> for a window's opens and closes come with that ADR's class slabs, which are
+> not built.
 >
 > **Amended at M4.5-S34 under the same discipline (ADR-0086 D1):**
 > `IoOp::LogWrite`'s `fsync_token: Option<CompletionToken>` became

@@ -1061,7 +1061,7 @@ fn sync_tier_torn_points_inject_on_a_direct_segment() {
 /// write-through on the still-open direct fd — `EINVAL` on a real
 /// `O_DIRECT` fd — passed the simulator silently.
 #[test]
-#[should_panic(expected = "direct write offset 7 is not 4096-aligned")]
+#[should_panic(expected = "direct offset 7 is not 4096-aligned")]
 fn direct_handle_stays_alignment_checked_after_a_buffered_reopen() {
     let disk = SimDisk::new();
     let dir = PathBuf::from("log");

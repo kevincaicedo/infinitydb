@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use inf_foundation::FileOffset;
 use inf_log::fs::sim::SimDisk;
-use inf_log::fs::{SegmentFile, SegmentFs, SegmentIoMode};
+use inf_log::fs::{SegmentFs, SegmentIoMode};
 use inf_log::{
     DEFAULT_MAX_FRAME_LEN, FrameBuilder, FrameIter, FrameLayout, FrameStamp, NsId, RecordView,
     SegmentConfig, SegmentId, SegmentRotor, scan_log_dir,
@@ -69,7 +69,7 @@ fn deferred_prealloc_reboots_short_and_reopens_as_the_empty_tail() {
     let (report, barrier) = rotor.maintain_deferred(0).expect("maintain");
     assert!(report.preallocated.is_some(), "segment 1 preallocated");
     let barrier = barrier.expect("the prealloc's dir barrier");
-    disk.driver_fdatasync(barrier.dir.raw_fd().expect("dir fd")).expect("dir barrier");
+    disk.driver_sync_directory(barrier.dir.dir_fd().expect("dir fd")).expect("dir barrier");
     drop(barrier);
     drop(rotor);
     disk.power_cut(0xD5EE);

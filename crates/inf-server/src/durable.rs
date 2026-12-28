@@ -21,10 +21,10 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use inf_alloc::AlignedBox;
-use inf_foundation::FileOffset;
 use inf_foundation::bounded::{CapCensus, CappedDeque, Lossy, Reserve, Reserved};
 use inf_foundation::limits::DEQUE_BACKING_BYTES_MAX;
 use inf_foundation::time::Nanos;
+use inf_foundation::{DirFd, FileOffset};
 use inf_log::fs::SegmentFs;
 use inf_log::{
     Due, FRAME_ALIGN, FillSource, FrameBarrier, FrameBuilder, FrameId, FramePlan, FsyncClass,
@@ -1095,11 +1095,11 @@ impl<F: SegmentFs> DurableCell<F> {
             Ok((_report, Some(barrier))) => {
                 // Fd-less tiers (MemFs) have process-KILL physics — no
                 // barrier needed (completed writes survive by construction).
-                if let Some(fd) = inf_log::fs::SegmentFile::raw_fd(&barrier.dir) {
+                if let Some(fd) = barrier.dir.dir_fd() {
                     let ticket = self.commit.register_prealloc_barrier(barrier.dir, cx.now);
                     // ledger-class barrier (ADR-0088 D7)
                     self.budget.charge(IoClass::LogFrame, 0, 1);
-                    cx.push(IoOp::Fdatasync { fd, token: fsync_token(ticket) });
+                    cx.push(name_sync(fd, fsync_token(ticket)));
                 }
             }
             Ok((_report, None)) => {}
@@ -2000,6 +2000,21 @@ impl<F: SegmentFs> DurableCell<F> {
 }
 
 // ---- ticket ↔ token packing (plane-side detail; inf-log never sees tokens) --
+
+/// The sync of the segment name made in the directory open on `dir`: a full
+/// one, ending in the ledger's class as its other barriers do (ADR-0261 D1).
+#[cfg(not(inf_canary_segment_name_data_sync))]
+fn name_sync(dir: DirFd, token: CompletionToken) -> IoOp {
+    IoOp::DirSync { fd: dir, token }
+}
+
+/// Canary: a file's data sync of it, which promises no name.
+#[cfg(inf_canary_segment_name_data_sync)]
+fn name_sync(dir: DirFd, token: CompletionToken) -> IoOp {
+    #[allow(clippy::disallowed_methods, reason = "driver: the canary's sync of it as a file")]
+    let fd = dir.raw();
+    IoOp::Fdatasync { fd, token }
+}
 
 pub(crate) fn fsync_token(ticket: FsyncTicket) -> CompletionToken {
     let raw = ticket.as_u64();

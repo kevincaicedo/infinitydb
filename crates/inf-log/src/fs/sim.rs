@@ -53,7 +53,9 @@
 //!   (ADR-0019: the S19 sweep's currency).
 //!
 //! Recorded simplifications (ADR-0020): directories themselves are
-//! durable at creation (file *entries* are the modeled thing); the
+//! durable at creation (file *entries* are the modeled thing), but for one
+//! made under a parent whose `DirSync` then failed, which the next cut takes
+//! with all it holds, whatever later sync answered `Ok` (ADR-0255 D8); the
 //! per-sector survival coin is fixed at 1/2 (sweep diversity comes from
 //! seeds); no capacity/ENOSPC modeling (`MemFs` owns that discipline);
 //! renames are same-directory only (every caller's protocol is —
@@ -113,12 +115,13 @@ use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::{FileOffset, hash64};
 
 use super::{
-    BatchEnd, DirStream, NameBatch, OpenedDir, ResumeKey, SegmentFile, SegmentFs, SegmentIoMode,
-    TierIoMode,
+    BatchEnd, DirStream, NameBatch, OpenedDir, ResumeKey, SegmentDir, SegmentFile, SegmentFs,
+    SegmentIoMode, TierIoMode,
 };
 
 mod calls;
 mod pending;
+mod tier_ops;
 
 use calls::CallLog;
 pub use calls::{CallCursor, CallResult, DiskCall, DiskFile, DiskMark, DiskPhase, LoggedCall};
@@ -546,6 +549,20 @@ struct OpenFile {
     /// This open created the file: its writer's descriptor. An open of a name
     /// that stood is a reader's, or a tail's reopened to append.
     created: bool,
+    owner: FdOwner,
+}
+
+/// Whose a descriptor of the table is, and so what ends it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum FdOwner {
+    /// A [`SimFile`]'s: its last drop closes it.
+    Handle,
+    /// The driver's answer to a `TierCreate`: it reads and writes, and a
+    /// `Close` operation ends it, or a cut.
+    Created,
+    /// The driver's answer to a `TierOpen`: as [`Self::Created`], and it
+    /// serves reads alone.
+    Opened,
 }
 
 impl Inode {
@@ -731,8 +748,14 @@ struct SyncHold {
 #[derive(Clone, Debug, Default)]
 struct DiskState {
     cfg: SimDiskConfig,
-    /// Simplification: directories are durable at creation.
+    /// Simplification: directories are durable at creation, until a failed
+    /// sync of the parent forgets them.
     dirs: BTreeSet<PathBuf>,
+    /// The directories no sync of their parent has covered, by the effect
+    /// that made each.
+    unsynced_dirs: BTreeMap<PathBuf, u64>,
+    /// Those a failed sync of the parent dropped: a cut takes each.
+    forgotten_dirs: BTreeSet<PathBuf>,
     /// OS-view namespace: name → inode.
     os_names: BTreeMap<PathBuf, u64>,
     /// Dir-fsync-committed namespace (what a cut starts from).
@@ -756,6 +779,9 @@ struct DiskState {
     /// Dir-handle fd → directory (driver dir-fsync routing).
     dir_fds: BTreeMap<i64, PathBuf>,
     next_dir_fd: i64,
+    /// The number an injected refusal of a driver's open or create answers
+    /// with ([`SimDisk::answer_opens_with`]).
+    open_errno: Option<i32>,
     /// `Some(n)`: n more mutating ops succeed, then everything fails
     /// until [`SimDisk::power_cut`] (the dead switch).
     ops_until_cut: Option<u64>,
@@ -796,6 +822,11 @@ struct DiskState {
     /// `Some`: tier reads on files whose name the predicate accepts are
     /// held by the driver until the hold lifts ([`SimDisk::hold_reads`]).
     hold_reads: Option<fn(&Path) -> bool>,
+    /// The directories whose `DirSync`s are held
+    /// ([`SimDisk::hold_directory_syncs`]), and the files whose `TierCreate`s
+    /// are ([`SimDisk::hold_creates`]).
+    hold_directories: Option<fn(&Path) -> bool>,
+    hold_creates: Option<fn(&Path) -> bool>,
     /// Listings opened on a present directory (ADR-0202 D5).
     listings_opened: u64,
     /// `next_batch` calls served.
@@ -888,6 +919,9 @@ impl DiskState {
         data: &[u8],
         through: bool,
     ) -> io::Result<()> {
+        if open.owner == FdOwner::Opened {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
         let result = self.write_inode(open, offset, data, through);
         if let Some((path, file)) = self.logged_name(open).filter(|(_, file)| file.logs_writes()) {
             let end_bytes = offset.saturating_add(data.len() as u64);
@@ -985,7 +1019,8 @@ impl DiskState {
     fn handle_open(&self, fd: u64, ino: u64, direct: bool) -> OpenFile {
         let open = self.open_files.get(&fd);
         let logged = open.and_then(|open| open.logged);
-        OpenFile { ino, direct, logged, created: open.is_some_and(|open| open.created) }
+        let created = open.is_some_and(|open| open.created);
+        OpenFile { ino, direct, logged, created, owner: FdOwner::Handle }
     }
 
     /// The end of a directory's barrier sent at `mark`, logged by the call.
@@ -998,6 +1033,8 @@ impl DiskState {
     /// namespace (the dir barrier), then frees every inode the commit
     /// orphaned.
     fn commit_dir(&mut self, dir: &Path, mark: SyncMark) {
+        self.unsynced_dirs
+            .retain(|made, issued| made.parent() != Some(dir) || !mark.covers(*issued));
         let mut ops = self.pending_meta.remove(dir).unwrap_or_default();
         let later = ops.split_off(ops.partition_point(|queued| mark.covers(queued.issued)));
         if !later.is_empty() {
@@ -1015,6 +1052,30 @@ impl DiskState {
         }
         for ino in displaced {
             self.release_if_orphan(ino);
+        }
+    }
+
+    /// A failed sync of `dir`: no later one proves a directory made in it
+    /// that none had covered.
+    fn forget_dirs_of(&mut self, dir: &Path) {
+        let unsynced = std::mem::take(&mut self.unsynced_dirs);
+        let split = |made: &PathBuf| made.parent() == Some(dir);
+        for (made, issued) in unsynced {
+            if split(&made) {
+                self.forgotten_dirs.insert(made);
+            } else {
+                self.unsynced_dirs.insert(made, issued);
+            }
+        }
+    }
+
+    /// A cut takes the forgotten directories, each with all it holds.
+    fn cut_forgotten_dirs(&mut self) {
+        self.unsynced_dirs.clear();
+        for gone in std::mem::take(&mut self.forgotten_dirs) {
+            self.dirs.retain(|dir| !dir.starts_with(&gone));
+            self.pending_meta.retain(|dir, _| !dir.starts_with(&gone));
+            self.durable_names.retain(|name, _| !name.starts_with(&gone));
         }
     }
 
@@ -1274,7 +1335,8 @@ impl SimDisk {
     /// class of barrier in its queue, the driver submitting the op only once
     /// the hold lifts. It was sent when the loop submitted it, so it covers no
     /// write made while it was held. A write's linked sync and a write-through
-    /// write pass.
+    /// write pass, and so does a directory's sync, whose hold is its own
+    /// ([`Self::hold_directory_syncs`]).
     /// Arming replaces any hold armed before; with none armed every trace is
     /// unchanged.
     pub fn hold_syncs(&self, named: Option<fn(&Path) -> bool>) {
@@ -1502,6 +1564,7 @@ impl SimDisk {
         let mut rng = SplitMix64::new(seed);
 
         // 1. Metadata: seeded per-directory prefix (journal truncation).
+        state.cut_forgotten_dirs();
         let pending = std::mem::take(&mut state.pending_meta);
         for (_dir, ops) in pending {
             let keep = rng.next_below(ops.len() as u64 + 1) as usize;
@@ -1526,6 +1589,9 @@ impl SimDisk {
         // 3. The OS view IS the durable image now.
         state.os_names = state.durable_names.clone();
         state.dir_fds.clear();
+        // A handle's descriptor leaves with the handle, which outlives the
+        // cut; the driver's are the dead process's, and nobody drops them.
+        state.open_files.retain(|_, open| open.owner == FdOwner::Handle);
         state.ops_until_cut = None;
         state.calls.dead(false);
 
@@ -1643,7 +1709,8 @@ impl SimDisk {
     pub fn driver_read_at(&self, fd: i32, offset: FileOffset, buf: &mut [u8]) -> io::Result<usize> {
         let mut state = self.state.borrow_mut();
         state.tick_op()?;
-        let (_, inode) = state.open_file_mut(fd)?;
+        let (open, inode) = state.open_file_mut(fd)?;
+        assert_direct_aligned(open.direct, offset.bytes(), buf.len());
         if inode.take_read_fault() {
             state.faults_fired += 1;
             return Err(eio());
@@ -1664,8 +1731,7 @@ impl SimDisk {
         self.state.borrow().mark()
     }
 
-    /// Driver tier: an `Fdatasync` against a fake fd, sent and ended now —
-    /// a file fd flushes the inode; a dir fd is the dir barrier.
+    /// Driver tier: an `Fdatasync` against a fake fd, sent and ended now.
     ///
     /// # Errors
     /// As [`Self::driver_write_at`].
@@ -1674,15 +1740,18 @@ impl SimDisk {
     }
 
     /// Driver tier: the end of an `Fdatasync` sent at `mark`. What was
-    /// issued on the file, or in the directory, since then stays volatile.
+    /// issued on the file since then stays volatile. At a directory's number
+    /// it answers `Ok` and makes no name durable: `fsync(2)` promises an entry
+    /// for a full sync of its directory alone
+    /// ([`Self::driver_sync_directory_sent`]), and the disk is harsher than
+    /// the kernels, which keep it either way (ADR-0261 D1).
     ///
     /// # Errors
     /// As [`Self::driver_write_at`].
     pub fn driver_fdatasync_sent(&self, fd: i32, mark: SyncMark) -> io::Result<()> {
         let mut state = self.state.borrow_mut();
         state.tick_op()?;
-        if let Some(dir) = state.dir_fds.get(&i64::from(fd)).cloned() {
-            state.sync_directory(&dir, mark);
+        if state.dir_fds.contains_key(&i64::from(fd)) {
             return Ok(());
         }
         if i64::from(fd) >= DIR_FD_BASE {
@@ -1763,7 +1832,8 @@ impl SimDisk {
         state.os_names.insert(path.to_path_buf(), ino);
         state.queue_meta(parent, MetaOp::Create { name: path.to_path_buf(), ino });
         let logged = DiskFile::of(path);
-        let fd = state.open_fd(OpenFile { ino, direct, logged, created: true });
+        let fd =
+            state.open_fd(OpenFile { ino, direct, logged, created: true, owner: FdOwner::Handle });
         Ok(SimFile { state: Rc::clone(&self.state), target: Target::File { ino, fd, direct } })
     }
 
@@ -1774,7 +1844,8 @@ impl SimDisk {
         state.dead_check()?;
         let ino = state.ino_of(path)?;
         let logged = DiskFile::of(path);
-        let fd = state.open_fd(OpenFile { ino, direct, logged, created: false });
+        let fd =
+            state.open_fd(OpenFile { ino, direct, logged, created: false, owner: FdOwner::Handle });
         Ok(SimFile { state: Rc::clone(&self.state), target: Target::File { ino, fd, direct } })
     }
 
@@ -1858,14 +1929,14 @@ impl SimDisk {
     }
 }
 
-/// A direct open takes only aligned writes — the `O_DIRECT` contract
+/// A direct open takes only aligned blocks — the `O_DIRECT` contract
 /// the kernel enforces with `EINVAL`, enforced here as an invariant so a
 /// misaligned block is a sim failure, never a device-only one.
 fn assert_direct_aligned(direct: bool, offset: u64, len: usize) {
     if direct {
         let align = crate::ckpt::ICK_BLOCK_ALIGN as u64;
-        assert_eq!(offset % align, 0, "direct write offset {offset} is not {align}-aligned");
-        assert_eq!(len as u64 % align, 0, "direct write length {len} is not {align}-aligned");
+        assert_eq!(offset % align, 0, "direct offset {offset} is not {align}-aligned");
+        assert_eq!(len as u64 % align, 0, "direct length {len} is not {align}-aligned");
     }
 }
 
@@ -1880,6 +1951,11 @@ fn file_fd_index(fd: i32) -> io::Result<u64> {
     } else {
         Err(io::Error::new(io::ErrorKind::InvalidInput, format!("not a sim file fd: {fd}")))
     }
+}
+
+/// A descriptor of the disk's table as a driver op carries it.
+fn fd_number(fd: i64) -> std::os::fd::RawFd {
+    i32::try_from(fd).expect("sim fd fits i32")
 }
 
 /// [`SimDisk::file_fd_names`] over a borrowed state, by reference; no name
@@ -2032,9 +2108,7 @@ impl SegmentFile for SimFile {
                 state.sync_open(open, mark)
             }
             Target::Dir(dir, _) => {
-                let (dir, mark) = (dir.clone(), state.mark());
-                state.sync_directory(&dir, mark);
-                Ok(())
+                Err(io::Error::other(format!("a file's sync on dir handle {}", dir.display())))
             }
         }
     }
@@ -2044,7 +2118,7 @@ impl SegmentFile for SimFile {
             Target::File { fd, .. } => FILE_FD_BASE + *fd as i64,
             Target::Dir(_, fd) => *fd,
         };
-        Some(i32::try_from(fd).expect("sim fd fits i32"))
+        Some(fd_number(fd))
     }
 
     fn fully_allocated(&self) -> io::Result<bool> {
@@ -2185,7 +2259,10 @@ impl SegmentFs for SimDisk {
         let mut current = PathBuf::new();
         for part in dir.components() {
             current.push(part);
-            state.dirs.insert(current.clone());
+            if state.dirs.insert(current.clone()) {
+                let issued = state.issue();
+                state.unsynced_dirs.insert(current.clone(), issued);
+            }
         }
         Ok(())
     }
@@ -2301,7 +2378,7 @@ impl SegmentFs for SimDisk {
         })
     }
 
-    fn open_dir(&self, dir: &Path) -> io::Result<Self::File> {
+    fn open_dir(&self, dir: &Path) -> io::Result<SegmentDir<Self::File>> {
         let mut state = self.state.borrow_mut();
         state.dead_check()?;
         if !state.dirs.contains(dir) {
@@ -2313,7 +2390,8 @@ impl SegmentFs for SimDisk {
         state.next_dir_fd += 1;
         let fd = DIR_FD_BASE + state.next_dir_fd;
         state.dir_fds.insert(fd, dir.to_path_buf());
-        Ok(SimFile { state: Rc::clone(&self.state), target: Target::Dir(dir.to_path_buf(), fd) })
+        let target = Target::Dir(dir.to_path_buf(), fd);
+        Ok(SegmentDir::new(SimFile { state: Rc::clone(&self.state), target }))
     }
 
     fn open_write(&self, path: &Path) -> io::Result<Self::File> {
@@ -2609,7 +2687,7 @@ mod model_tests {
         disk.rename(&first, &second).expect("rename");
         assert_eq!(disk.file_fd_names(fd), vec![second], "the fd follows its inode");
         assert_eq!(disk.file_fd_names(other_fd), vec![other_name], "no other fd's name moved");
-        let dir_fd = disk.open_dir(&dir).expect("dir").raw_fd().expect("dir fd");
+        let dir_fd = disk.open_dir(&dir).expect("dir").0.raw_fd().expect("dir fd");
         assert!(disk.file_fd_names(dir_fd).is_empty(), "a directory fd names no file");
         assert!(disk.file_fd_names(-1).is_empty(), "a fd the model never issued names nothing");
         drop(tier);

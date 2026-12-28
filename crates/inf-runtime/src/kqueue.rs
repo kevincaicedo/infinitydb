@@ -27,11 +27,12 @@ use std::io;
 use std::time::Duration;
 
 use inf_alloc::{BufferId, BufferPool, LeaseKind};
-use inf_foundation::FileOffset;
+use inf_foundation::{DirFd, FileOffset, TierIoMode};
 
 use crate::driver::{
     AcceptFailure, BackendDriver, Capabilities, Completion, CompletionResult, IoOp, RawFd,
-    StableBytes, StableBytesMut, SubmitStats, Wait, WriteBarrier, classify_accept_errno,
+    StableBytes, StableBytesMut, StableName, SubmitStats, Wait, WriteBarrier,
+    classify_accept_errno,
 };
 use crate::hold::{CellMemory, HoldsRing, OwnerHold, Pinned};
 use crate::limits::KQUEUE_EVENTS_PER_CALL;
@@ -41,6 +42,10 @@ use crate::token::CompletionToken;
 
 const ACCEPT_BATCH: usize = 32;
 const SEND_RETRY_LIMIT: usize = 8;
+
+/// The mode of a file an operation creates, before the process's `umask`: what
+/// `std` gives the files the calls make. `int`, as a variadic argument is.
+const NEW_FILE_MODE: libc::c_int = 0o666;
 
 struct RecvState {
     token: CompletionToken,
@@ -207,6 +212,29 @@ impl KqueueDriver {
                         },
                     });
                 }
+                // There is no asynchronous open or full sync here: the calls
+                // stay on the loop's thread, the development tier's deviation
+                // (ADR-0255 D7).
+                IoOp::TierOpen { dir, name, mode, token } => {
+                    let result = open_at(dir, name, mode, libc::O_RDONLY, &mut self.stats);
+                    out.push(Completion { token, result });
+                }
+                IoOp::TierCreate { dir, name, mode, token } => {
+                    let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;
+                    let result = open_at(dir, name, mode, flags, &mut self.stats);
+                    out.push(Completion { token, result });
+                }
+                IoOp::DirSync { fd, token } => {
+                    // Canary: the call orders the writes and empties no cache.
+                    let call = if cfg!(inf_canary_dir_sync_data_only) {
+                        libc::F_BARRIERFSYNC
+                    } else {
+                        libc::F_FULLFSYNC
+                    };
+                    #[allow(clippy::disallowed_methods, reason = "driver: the sync's own call")]
+                    let dir = fd.raw();
+                    out.push(sync_by(call, dir, token, &mut self.stats));
+                }
             }
         }
     }
@@ -325,6 +353,7 @@ impl KqueueDriver {
                         | CompletionResult::Sent { .. }
                         | CompletionResult::LogWritten
                         | CompletionResult::TierRead
+                        | CompletionResult::TierOpened { .. }
                         | CompletionResult::Closed) => failed,
                     }
                 } else {
@@ -807,15 +836,63 @@ fn tier_pread_all(
     Ok(())
 }
 
+/// `openat` of `name` in `dir` under `flags`. This tier has no `O_DIRECT`, so
+/// `Direct` is refused before any call and no name is made, never served
+/// buffered (ADR-0054 D3, D6). A call a signal ended early did not fail and is
+/// made again, as the sync below is.
+fn open_at(
+    dir: DirFd,
+    name: StableName,
+    mode: TierIoMode,
+    flags: i32,
+    stats: &mut SubmitStats,
+) -> CompletionResult {
+    match mode {
+        TierIoMode::Buffered => {}
+        TierIoMode::Direct => {
+            return CompletionResult::Error { errno: libc::ENOTSUP, buf: None };
+        }
+    }
+    #[allow(clippy::disallowed_methods, reason = "driver: the open's own call")]
+    let dir = dir.raw();
+    loop {
+        // SAFETY: `name` upholds the StableName contract (live, stable and
+        // NUL-terminated for the duration of the op); the third argument is
+        // the mode a create takes, as the C prototype's variadic `int`.
+        let fd =
+            unsafe { libc::openat(dir, name.as_ptr(), flags | libc::O_CLOEXEC, NEW_FILE_MODE) };
+        stats.syscalls += 1;
+        if fd >= 0 {
+            return CompletionResult::TierOpened { fd };
+        }
+        let errno = io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
+        if errno != libc::EINTR {
+            return CompletionResult::Error { errno, buf: None };
+        }
+    }
+}
+
 /// Durably flush file data: `F_FULLFSYNC`, the one call on macOS that empties
 /// the drive's own cache. `fsync(2)` there ends at the drive, so a power cut
 /// could take a frame this driver had called durable. A volume that refuses it
 /// is a failed sync, which is never answered by a weaker one; a call a signal
 /// ended early did not fail and is made again, as the write before it is.
 fn sync_file(fd: RawFd, token: CompletionToken, stats: &mut SubmitStats) -> Completion {
+    sync_by(libc::F_FULLFSYNC, fd, token, stats)
+}
+
+/// The sync `call` makes of `fd`, a file's or a directory's.
+fn sync_by(
+    call: libc::c_int,
+    fd: RawFd,
+    token: CompletionToken,
+    stats: &mut SubmitStats,
+) -> Completion {
+    #[cfg(test)]
+    tests::SYNCS.with_borrow_mut(|syncs| syncs.push((fd, call)));
     let result = loop {
         // SAFETY: plain syscall on a live fd, no pointers.
-        let rc = unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) };
+        let rc = unsafe { libc::fcntl(fd, call) };
         stats.syscalls += 1;
         if rc != -1 {
             break CompletionResult::Synced;
@@ -843,6 +920,32 @@ fn zero_event() -> libc::kevent {
 mod tests {
     use super::*;
     use crate::token::TokenClass;
+
+    std::thread_local! {
+        /// The syncs this thread asked the kernel, each by its call.
+        pub(super) static SYNCS: std::cell::RefCell<Vec<(RawFd, libc::c_int)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A directory's sync asks for all of it, as a file's does here. The call
+    /// is the oracle: no power is cut, so no answer shows the difference.
+    #[test]
+    #[allow(clippy::disallowed_types, reason = "test-only: a directory to sync")]
+    fn a_directorys_sync_is_a_full_one() {
+        let dir = std::fs::File::open("/").expect("a directory");
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&dir);
+        let mut driver = KqueueDriver::new().expect("kqueue");
+        let token = |class| CompletionToken::new(class, 1, 0);
+        driver.push(IoOp::Fdatasync { fd, token: token(TokenClass::Fsync) });
+        driver.push(IoOp::DirSync { fd: DirFd::new(fd), token: token(TokenClass::DirSync) });
+        let mut out = Vec::new();
+        driver
+            .submit_and_reap(&mut BufferPool::new(1, 64), Wait::Poll, &mut out)
+            .expect("the turn");
+        assert_eq!(out.len(), 2, "{out:?}");
+        let asked = SYNCS.with_borrow_mut(std::mem::take);
+        assert_eq!(asked, [(fd, libc::F_FULLFSYNC); 2]);
+    }
 
     /// A connected non-blocking pair whose driver side has a 4 KiB send
     /// buffer; the peer never reads, so a few sends block in the driver.

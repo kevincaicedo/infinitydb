@@ -195,7 +195,8 @@ mod imp {
                     // No file ops in the echo bench (M2-S05 vocabulary).
                     CompletionResult::LogWritten
                     | CompletionResult::Synced
-                    | CompletionResult::TierRead => unreachable!(),
+                    | CompletionResult::TierRead
+                    | CompletionResult::TierOpened { .. } => unreachable!(),
                     CompletionResult::Error { buf, .. } => {
                         errs += 1;
                         if let Some(buf) = buf {

@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use inf_foundation::FileOffset;
 use inf_foundation::fault::{self, FaultSpec};
 use inf_log::fs::sim::SimDisk;
-use inf_log::fs::{SegmentFile, SegmentFs, SegmentIoMode};
+use inf_log::fs::{SegmentFs, SegmentIoMode};
 use inf_log::{
     FRAME_ALIGN, FrameBuilder, FrameLayout, FrameStamp, Lsn, NsId, PoolWaitBound, PreallocPolicy,
     RecordView, SealedDisposal, SegmentConfig, SegmentId, SegmentRotor, ZERO_FILL_HEAD_START,
@@ -75,8 +75,8 @@ impl Lab {
     fn maintain(&mut self) -> bool {
         let (report, barrier) = self.rotor.maintain_deferred(0).expect("maintain");
         if let Some(barrier) = barrier {
-            let fd = barrier.dir.raw_fd().expect("sim dir fd");
-            self.disk.driver_fdatasync(fd).expect("dir barrier");
+            let fd = barrier.dir.dir_fd().expect("sim dir fd");
+            self.disk.driver_sync_directory(fd).expect("dir barrier");
         }
         self.fill();
         report.preallocated.is_some()
@@ -277,8 +277,8 @@ fn the_fallbacks_zero_fill_is_paced_from_its_origin_and_completes_before_rotatio
     assert_eq!(report.preallocated, Some(SegmentId(3)));
     // The handle stays open across the driver op, as the ledger holds it.
     let barrier = barrier.expect("barrier");
-    let fd = barrier.dir.raw_fd().expect("fd");
-    lab.disk.driver_fdatasync(fd).expect("dir barrier");
+    let fd = barrier.dir.dir_fd().expect("sim dir fd");
+    lab.disk.driver_sync_directory(fd).expect("dir barrier");
     let bound = |since_origin: u32| {
         let allowed = 2 * since_origin + ZERO_FILL_HEAD_START;
         allowed.div_ceil(ZERO_FILL_SLICE_BYTES) * ZERO_FILL_SLICE_BYTES
