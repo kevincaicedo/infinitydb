@@ -91,7 +91,7 @@ impl TieredTable {
         if self.index.needs_grow() {
             self.index.grow(|_, ext| ext);
         }
-        let addr = self.append_extent(admitted, 0, Covered::logged())?;
+        let addr = self.append_extent(admitted, 0, None, Covered::logged())?;
         self.index.insert(hash, addr);
         Ok(addr)
     }
@@ -113,8 +113,9 @@ impl TieredTable {
     ) -> Result<LogicalAddr, OpError> {
         let ext = ExtentRef { extent_id: sealed.extent_id().0, offset: 0, len: sealed.data_len() };
         let admitted = self.admit_extent(key, ext)?;
-        let new_addr =
-            self.append_extent(admitted, old_version.wrapping_add(1), Covered::logged())?;
+        let version = old_version.wrapping_add(1);
+        let displaced = Some((old, old_len));
+        let new_addr = self.append_extent(admitted, version, displaced, Covered::logged())?;
         self.index.replace(hash, old, new_addr);
         self.shadow_note_moved(hash, old, new_addr);
         self.note_death(old, old_len as u64);
@@ -157,16 +158,21 @@ impl TieredTable {
     /// in its placement's own order: the lengths, the disk, the tail's room.
     /// For the step that places it, asked before the extent is made: refused
     /// after, the extent is a whole file that no count holds and only the
-    /// next boot's sweep removes.
+    /// next boot's sweep removes. `old` is the record that it displaces.
     ///
     /// # Errors
     /// As [`insert_extent`](Self::insert_extent), which refuses nothing that
     /// passed here in the same step.
-    pub fn ask_extent(&mut self, key: &[u8], value_len: u64) -> Result<(), OpError> {
+    pub fn ask_extent(
+        &mut self,
+        key: &[u8],
+        value_len: u64,
+        old: Option<(LogicalAddr, usize)>,
+    ) -> Result<(), OpError> {
         let ext = ExtentRef { extent_id: 0, offset: 0, len: value_len };
         let AdmittedExtent { len, .. } = self.admit_extent(key, ext)?;
         let cost = Self::extent_admission_cost(ext, len.bytes())?;
-        self.disk_admit_write(cost)?;
+        self.disk_admit_write(cost, self.line_of(old, cost))?;
         match self.space.room(&len) {
             Room::Fits => Ok(()),
             Room::Demote(_) | Room::Pad(_) | Room::End => Err(OpError::OutOfMemory),
@@ -183,6 +189,7 @@ impl TieredTable {
         &mut self,
         admitted: AdmittedExtent<'_>,
         version: u32,
+        old: Option<(LogicalAddr, usize)>,
         covered: Covered,
     ) -> Result<LogicalAddr, OpError> {
         let AdmittedExtent { key, ext, len } = admitted;
@@ -204,7 +211,7 @@ impl TieredTable {
         // *before* `ExtentWriter::create` so a full device is not
         // probed with a doomed file per attempt.
         let cost = Self::extent_admission_cost(ext, len_bytes)?;
-        self.disk_admit_write(cost)?;
+        self.disk_admit_write(cost, self.line_of(old, cost))?;
         let addr = self.space.alloc(len).ok_or(OpError::OutOfMemory)?;
         self.shadow_note_alloc();
         self.disk_admit_debit(cost);
@@ -377,7 +384,7 @@ impl TieredTable {
             let parts = self.record(addr);
             let (len, version) = (parts.encoded_len, parts.version);
             let new_addr =
-                self.append_extent(admitted, version.wrapping_add(1), Covered::logged())?;
+                self.append_extent(admitted, version.wrapping_add(1), None, Covered::logged())?;
             self.index.replace(hash, addr, new_addr);
             self.note_death(addr, len as u64);
             self.move_origins(hash, addr, new_addr);
@@ -386,7 +393,7 @@ impl TieredTable {
         if self.index.needs_grow() {
             self.index.grow(|_, ext| ext);
         }
-        let addr = self.append_extent(admitted, 0, Covered::logged())?;
+        let addr = self.append_extent(admitted, 0, None, Covered::logged())?;
         self.index.insert(hash, addr);
         // ADR-0093 D5: shadow tickets are rebuilt from the finished index
         // by `rebuild_shadow_tickets` at recovery-complete, not tracked
@@ -507,6 +514,10 @@ impl TieredTable {
         if addr >= self.space.life_origin() {
             self.space.note_dead_bytes(addr, len);
             self.live_bytes -= len;
+            // Behind the boundary it is about to be filed (ADR-0266 D2).
+            if addr >= self.space.ro_boundary() {
+                self.region_dead += len;
+            }
         }
         // The blob refcount decrement (M4-S17, ADR-0061 D4) sits on the
         // unconditional side: a post-recovery cold death skips the
@@ -547,7 +558,10 @@ mod tests {
         let before = table.space.tail();
         let ext = ExtentRef { extent_id: 1, offset: 0, len: u64::MAX };
         let admitted = table.admit_extent(b"key", ext).expect("at the blob maximum");
-        assert_eq!(table.append_extent(admitted, 1, Covered::logged()), Err(OpError::TooLarge));
+        assert_eq!(
+            table.append_extent(admitted, 1, None, Covered::logged()),
+            Err(OpError::TooLarge)
+        );
         assert_eq!(table.space.tail(), before);
         assert_eq!(table.extents.reference_count(), 0);
         assert_eq!(table.live_bytes, 0);

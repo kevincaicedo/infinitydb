@@ -276,6 +276,9 @@ fn drive_cell(
             std::thread::sleep(std::time::Duration::from_millis(1));
         },
     );
+    // A hard end leaves reads and writes over the plane's memory, and a closed ring ends
+    // none: freed, it takes their bytes (ADR-0222 D4).
+    cell_loop.release(plane);
 }
 
 /// What a bench cell is wired with: the control handle, its checkpoint

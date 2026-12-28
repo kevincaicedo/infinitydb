@@ -1248,15 +1248,20 @@ impl<F: SegmentFs> ManifestCell<F> {
     }
 
     /// One MAINTAIN slice of the swap machine. `durable` is what the log is
-    /// durable through. Returns Maintenance units (≈ one per file op). Every
-    /// arm does O(1) file ops and queues at most one barrier.
+    /// durable through, and `dirs_named` whether every directory the unit names
+    /// a file of is durable by its own name: no unit is staged before it is, or
+    /// a cut could leave the unit and take the files (ADR-0255 D7). Returns
+    /// Maintenance units (≈ one per file op). Every arm does O(1) file ops and
+    /// queues at most one barrier.
     pub fn swap_slice(
         &mut self,
         cx: &mut inf_runtime::LoopCx<'_>,
         durable: Option<DurableThrough>,
+        dirs_named: bool,
         ks: &mut Keyspace,
         tier: Option<&mut crate::tier_cell::TierCell<F>>,
     ) -> u32 {
+        let durable = durable.filter(|_| dirs_named);
         match std::mem::replace(&mut self.phase, SwapPhase::Idle) {
             SwapPhase::Idle => 0,
             SwapPhase::IckDirOwed { image, slices: 0 } => self.sync_ick_dir(cx, image),
@@ -1316,9 +1321,12 @@ impl<F: SegmentFs> ManifestCell<F> {
                     0
                 }
             },
-            SwapPhase::Backoff { image, slices: 0 } => self.stage(cx, image, ks, tier),
+            // A namespace may be attached in the back-off.
+            SwapPhase::Backoff { image, slices: 0 } if dirs_named => {
+                self.stage(cx, image, ks, tier)
+            }
             SwapPhase::Backoff { image, slices } => {
-                self.phase = SwapPhase::Backoff { image, slices: slices - 1 };
+                self.phase = SwapPhase::Backoff { image, slices: slices.saturating_sub(1) };
                 0
             }
             SwapPhase::StageSynced(staged) => self.rename_staged(cx, staged),

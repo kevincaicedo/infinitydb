@@ -542,13 +542,17 @@ impl Waits {
     };
 }
 
-/// A limit the shell sets before it runs the command: `ulimit -l` or `-v`.
+/// A limit the shell sets before it runs the command, by `ulimit`.
 #[derive(Clone, Copy, Debug)]
 pub enum Ulimit {
     /// `RLIMIT_MEMLOCK`, in KiB.
     LockedKib(u32),
     /// `RLIMIT_AS`, in KiB.
     AddressSpaceKib(u64),
+    /// `RLIMIT_NOFILE`'s soft limit alone, the hard one as it is.
+    SoftOpenFiles(u32),
+    /// `RLIMIT_NOFILE`, soft and hard.
+    OpenFiles(u32),
 }
 
 /// What this process holds on one lock: its live shared nodes (in the
@@ -1014,16 +1018,18 @@ impl<S: Scope> NodeCommand<S> {
         let mut command = match self.ulimit {
             None => Command::new(&self.program),
             Some(limit) => {
-                let (flag, kib) = match limit {
+                let (flag, most) = match limit {
                     Ulimit::LockedKib(kib) => ("-l", u64::from(kib)),
                     Ulimit::AddressSpaceKib(kib) => ("-v", kib),
+                    Ulimit::SoftOpenFiles(files) => ("-S -n", u64::from(files)),
+                    Ulimit::OpenFiles(files) => ("-n", u64::from(files)),
                 };
                 let mut shell = Command::new("sh");
                 shell
                     .arg("-c")
                     .arg(format!("ulimit {flag} \"$1\" && shift && exec \"$@\""))
                     .arg("sh")
-                    .arg(kib.to_string())
+                    .arg(most.to_string())
                     .arg(&self.program);
                 shell
             }

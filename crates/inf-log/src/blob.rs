@@ -55,9 +55,14 @@ pub const BLOB_CHUNK_BYTES: usize = TIER_BATCH_FRAMES * TIER_FRAME_BYTES;
 const BLOB_MAGIC: &[u8; 4] = b"IBX0";
 
 mod start;
+mod unit;
 
 pub use start::{
     StartExtentError, StartExtentIds, StartExtents, StartIo, StartIoSpent, discard_start_extents,
+};
+pub use unit::{
+    Batch, DurableExtent, ExtentPlan, FailingOut, Name, UnitDefect, UnitEffect, UnitState,
+    UnitStep, Unnamed, WriteOut,
 };
 
 /// An extent file's identity, as its name, its header and a stored

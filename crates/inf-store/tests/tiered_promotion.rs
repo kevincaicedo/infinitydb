@@ -25,7 +25,8 @@ use inf_log::{
 };
 use inf_store::KeyHasher;
 use inf_store::{
-    DemotionConfig, InstanceIssuer, LogicalAddr, TieredLookup, TieredTable, recover_tiered_ns,
+    DemotionConfig, InstanceIssuer, LogicalAddr, TierFileBytes, TieredLookup, TieredTable,
+    recover_tiered_ns,
 };
 
 mod support;
@@ -301,6 +302,37 @@ fn second_cold_read_promotes_verbatim() {
         "the old copy's death attributes to its file (the compaction trigger's input)"
     );
     rig.audit();
+}
+
+/// A promotion adds no live byte, and is asked by the line of new ones: the room
+/// above it is the rewrites' (ADR-0266 D1). Refused, it is skipped and counted, the
+/// record stays cold, and nobody waits for its bytes.
+#[test]
+fn a_promotion_takes_nothing_of_the_rewrites_room() {
+    let mut rig = Rig::new();
+    fill_cold(&mut rig, 4500);
+    let first = rig.table.live_set().files()[0].clone();
+    let key = keys_in_file(&rig, first.base, first.data_len).first().expect("cold keys").clone();
+    let hash = KeyHasher::default().hash(&key);
+    let _ = rig.get_promote(&key);
+    // The disk stands at the adds' line, whatever is still to be filed.
+    let unfiled = rig.table.space().tail().to_raw() - rig.table.live_set().filed_end();
+    rig.table.set_disk_budget(64 << 20);
+    let limit = rig.table.disk_adds_limit();
+    rig.table.refresh_disk_admission(TierFileBytes::standing(limit - unfiled));
+    assert!(rig.table.disk_full().is_some(), "VACUOUS: a byte fits");
+    let _ = rig.get_promote(&key);
+    let c = rig.table.promotion_counters();
+    assert_eq!((c.promotions, c.skip_disk), (0, 1), "TAKEN from the rewrites' room");
+    assert!(matches!(rig.table.lookup(&key, hash, &[]), TieredLookup::Cold(_)));
+    assert_eq!(rig.table.diskfull_refusals(), 1);
+    let len = rig.model[&key].encoded_len;
+    let TieredLookup::Cold(at) = rig.table.lookup(&key, hash, &[]) else { panic!("cold") };
+    let image = rig.read_cold(at.to_raw(), len).expect("readable");
+    assert!(!rig.table.try_promote(hash, at, &image), "and says so");
+    rig.table.refresh_disk_admission(TierFileBytes::standing(limit - unfiled - (1 << 20)));
+    let _ = rig.get_promote(&key);
+    assert_eq!(rig.table.promotion_counters().promotions, 1, "and goes on with room");
 }
 
 /// One-touch traffic — a sweep over every cold key — never promotes

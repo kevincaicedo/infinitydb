@@ -150,6 +150,17 @@ impl ClockGate {
         self.held.store(at, Ordering::Release);
     }
 
+    /// Takes a held clock on to the last reading its cell had: a reading begun
+    /// before the hold may lie past it, and the cell's next ones stay there.
+    /// Called once the cell answered a command sent after the hold, from where
+    /// each step moves the cell by itself.
+    fn settle(&self) {
+        let last = self.last.load(Ordering::Acquire);
+        let _ = self.held.fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            (held != 0).then(|| held.max(last))
+        });
+    }
+
     /// Advances a held clock by `by` (a no-op while open).
     fn step(&self, by: Duration) {
         let by = u64::try_from(by.as_nanos()).expect("a test step fits u64 ns");
@@ -1040,13 +1051,20 @@ impl Node {
                 node.run_id.set(run_id);
                 *node.conn_default_ns.borrow_mut() = default_ns;
                 // Real wall anchor (the infinityd boot pattern): LASTSAVE/
-                // rdb_last_save_time report true unix seconds (M2-S20).
+                // rdb_last_save_time report true unix seconds (M2-S20). The
+                // clock starts first and what it has run comes off, so a wait
+                // between the two readings puts no cell's wall time off.
+                let clock = match held_clock {
+                    Some(held) => CellClock::Held(held.internal),
+                    None => CellClock::Running(gate.start()),
+                };
                 let unix_ms = match held_clock {
                     Some(held) => held.anchor_unix_ms,
                     None => std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0),
+                        .unwrap_or(0)
+                        .saturating_sub(clock.now().as_millis()),
                 };
                 node.wall_anchor.set((0, unix_ms));
                 // A durable node's keyspace is cataloged, as `infinityd`'s.
@@ -1104,10 +1122,6 @@ impl Node {
                     park_default: inf_runtime::ParkCeiling::new(Duration::from_millis(5))
                         .expect("a park ceiling within the maximum"),
                     ..Default::default()
-                };
-                let clock = match held_clock {
-                    Some(held) => CellClock::Held(held.internal),
-                    None => CellClock::Running(gate.start()),
                 };
                 let mut cell_loop =
                     CellLoop::new(driver, clock, pool, config, serve_mark, timer_set, executor);
@@ -1168,7 +1182,11 @@ impl Node {
                         std::thread::sleep(Duration::from_millis(1));
                     },
                 );
-                dir_marks::CellEnd::read(i as u16, plane.durable_stats(), at_default)
+                let end = dir_marks::CellEnd::read(i as u16, plane.durable_stats(), at_default);
+                // A hard end leaves reads and writes over the plane's memory, and a closed
+                // ring ends none: freed, it takes their bytes (ADR-0222 D4).
+                cell_loop.release(plane);
+                end
             }));
         }
         let control = boot.map(|(_, _, control)| control);

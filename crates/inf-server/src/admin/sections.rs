@@ -1545,7 +1545,8 @@ fn tiering_namespace_lines(ks: &Keyspace, text: &mut String) {
                  disk_waiting_bytes={},disk_full={},\
                  diskfull_refusals={},compact_idle_pressure={},promotions={},\
                  promoted_bytes={},shadow_pending={},shadow_pinned_bytes={},long_kept={},\
-                 low_files={low_files},low_bytes={low_bytes}",
+                 low_files={low_files},low_bytes={low_bytes},disk_adds_limit={},\
+                 disk_rewrite_room={},disk_region_dead={}",
                 ns.0,
                 space.head().to_raw(),
                 space.flushed().to_raw(),
@@ -1582,6 +1583,11 @@ fn tiering_namespace_lines(ks: &Keyspace, text: &mut String) {
                 table.shadow_pending(),
                 table.shadow_pinned_bytes(),
                 table.live_set().kept_files(),
+                // The adds' line in force, the room above it for rewrites, and
+                // what died in the mutable region (ADR-0266 D5).
+                table.disk_adds_limit(),
+                table.disk_rewrite_room(),
+                table.disk_region_dead(),
             ),
         );
     }

@@ -745,6 +745,14 @@ struct SyncHold {
     scope: HoldScope,
 }
 
+/// The directories whose `open_dir` is refused, and with what: `EMFILE` or
+/// `ENFILE` where the process or the box has no descriptor left.
+#[derive(Copy, Clone, Debug)]
+pub struct RefusedDirs {
+    pub named: fn(&Path) -> bool,
+    pub errno: i32,
+}
+
 #[derive(Clone, Debug, Default)]
 struct DiskState {
     cfg: SimDiskConfig,
@@ -756,6 +764,12 @@ struct DiskState {
     unsynced_dirs: BTreeMap<PathBuf, u64>,
     /// Those a failed sync of the parent dropped: a cut takes each.
     forgotten_dirs: BTreeSet<PathBuf>,
+    /// Whether a cut takes `unsynced_dirs` too, as `fsync(2)` allows
+    /// ([`SimDisk::cut_unsynced_dirs`]).
+    unsynced_dirs_go: bool,
+    /// Whose `open_dir` is refused, and with what
+    /// ([`SimDisk::refuse_dir_opens`]).
+    dir_opens_refused: Option<RefusedDirs>,
     /// OS-view namespace: name → inode.
     os_names: BTreeMap<PathBuf, u64>,
     /// Dir-fsync-committed namespace (what a cut starts from).
@@ -1071,7 +1085,10 @@ impl DiskState {
 
     /// A cut takes the forgotten directories, each with all it holds.
     fn cut_forgotten_dirs(&mut self) {
-        self.unsynced_dirs.clear();
+        let unsynced = std::mem::take(&mut self.unsynced_dirs);
+        if self.unsynced_dirs_go {
+            self.forgotten_dirs.extend(unsynced.into_keys());
+        }
         for gone in std::mem::take(&mut self.forgotten_dirs) {
             self.dirs.retain(|dir| !dir.starts_with(&gone));
             self.pending_meta.retain(|dir, _| !dir.starts_with(&gone));
@@ -1601,6 +1618,22 @@ impl SimDisk {
         if let Some(stall) = &mut state.stall {
             stall.device_free_at = 0;
         }
+    }
+
+    /// A cut takes each directory made from now on that no sync of its parent
+    /// covered, with all it holds: `fsync(2)` proves no entry of a parent. A
+    /// switch, for by default a directory is durable at its creation, and a
+    /// fixture that makes its own syncs no parent.
+    pub fn cut_unsynced_dirs(&self) {
+        let mut state = self.state.borrow_mut();
+        state.unsynced_dirs.clear();
+        state.unsynced_dirs_go = true;
+    }
+
+    /// From now on `open_dir` of each directory `refused` names answers its
+    /// number; `None` ends it.
+    pub fn refuse_dir_opens(&self, refused: Option<RefusedDirs>) {
+        self.state.borrow_mut().dir_opens_refused = refused;
     }
 
     /// What a power cut at `seed` would leave now, as a disk of its own:
@@ -2381,6 +2414,11 @@ impl SegmentFs for SimDisk {
     fn open_dir(&self, dir: &Path) -> io::Result<SegmentDir<Self::File>> {
         let mut state = self.state.borrow_mut();
         state.dead_check()?;
+        if let Some(RefusedDirs { named, errno }) = state.dir_opens_refused
+            && named(dir)
+        {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
         if !state.dirs.contains(dir) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,

@@ -140,6 +140,11 @@ impl Cold {
         self.end()
     }
 
+    /// Pushes the close of `fd` under `class`.
+    pub fn push_close(&mut self, fd: RawFd, class: TokenClass, slot: u32) {
+        self.driver.push(IoOp::Close { fd, token: CompletionToken::new(class, slot, 1) });
+    }
+
     pub fn close(&mut self, fd: RawFd) -> CompletionResult {
         let token = CompletionToken::new(TokenClass::TierClose, 1, 1);
         self.driver.push(IoOp::Close { fd, token });

@@ -48,6 +48,7 @@ use crate::store::{DiskFullCause, OpError};
 use crate::write_accounting::WriteAccounting;
 
 use covered::{Covered, MoveRight};
+use rooms::DiskLine;
 use stored::{StoredBounds, StoredExtent, StoredForm, StoredInline, StoredLong};
 
 mod covered;
@@ -56,6 +57,7 @@ mod flush;
 mod landing;
 mod measure;
 pub mod need;
+mod rooms;
 mod seal_marks;
 mod search;
 pub mod select;
@@ -139,6 +141,10 @@ pub struct TieredTable {
     /// counted in the ticket registry's bytes).
     walk_image_addrs: Vec<u64>,
     live_bytes: u64,
+    /// Dead record bytes of the mutable region, which no file is to hold while it
+    /// stands (ADR-0266 D2): a death there adds, and the seal takes off what it
+    /// passes.
+    region_dead: u64,
     demote: DemotionConfig,
     /// The longest record the tail takes, `demote`'s own bound (ADR-0257
     /// D1): [`set_demotion`](Self::set_demotion) moves the two together.
@@ -248,10 +254,13 @@ pub struct TieredTable {
 /// failure (D5 — boot performs no tier writes).
 #[derive(Copy, Clone, Debug, Default)]
 struct DiskAdmission {
-    /// Foreground bytes admissible before `budget − reserve` under the
-    /// projection `disk_used + (tail − flushed)`; `None` = unbounded
-    /// (zero budget, or no usage snapshot yet).
-    headroom: Option<u64>,
+    /// Bytes that writes which add live bytes may still take (ADR-0266 D2), below
+    /// 0 where the disk stands above their line; `None` = unbounded (zero budget,
+    /// or no usage snapshot yet).
+    headroom: Option<i64>,
+    /// How much further a rewrite goes than an add: fixed for the turn, so that
+    /// one debit keeps both.
+    rewrites_further: i64,
     /// Device leg (ADR-0063 D4): a tier-flush write refused with
     /// ENOSPC; cleared by the next successful flush barrier — MAINTAIN
     /// retries the unflushed backlog, so recovery is automatic.
@@ -259,12 +268,20 @@ struct DiskAdmission {
     /// The tier-file byte half at the last refresh (`None` = never
     /// refreshed). Lets `set_disk_budget` recompute without the plane.
     last_tier_bytes: Option<TierFileBytes>,
+    /// Where the filed bytes ended then: a span that a round files between two looks
+    /// is not in that half yet.
+    filed: u64,
     /// `disk_used` at the last recompute — the refusal payload numbers.
     used: u64,
-    /// The longest write the countdown refused, until a recompute finds room
-    /// for it or compaction finds no dead byte left to give; 0 where there is
-    /// none. The few bytes a recompute may leave are no room for that write.
-    refused: u64,
+    /// The longest write that adds live bytes among those refused, until a
+    /// recompute finds room for it, or that the live bytes leave it none, or
+    /// compaction finds no dead byte left to give; 0 where there is none. The few
+    /// bytes a recompute may leave are no room for that write.
+    refused_add: u64,
+    /// The same of the rewrites, which one number for both would forget late.
+    refused_rewrite: u64,
+    /// The live bytes as the turn's first refused write found them.
+    live: Option<u64>,
     /// Typed refusals issued (observable; `INFO tiering`).
     refusals: u64,
     /// Bytes of the emptied files that wait for a landing or their unlink, as
@@ -295,28 +312,58 @@ impl DiskAdmission {
     /// The one test of disk pressure, for the write that is refused and for
     /// the compaction that gives the space back (ADR-0063 D2): whether a
     /// placement of `bytes` is refused, and by which leg.
-    fn short_of(&self, bytes: u64, budget: u64) -> Option<DiskFullCause> {
+    fn short_of(&self, bytes: u64, line: DiskLine, budget: u64) -> Option<DiskFullCause> {
         if self.device_full {
             return Some(DiskFullCause::Device);
         }
-        let headroom = self.headroom?;
-        (headroom < bytes).then_some(DiskFullCause::Budget { used: self.used, budget })
+        let further = if line.rewrites() { self.rewrites_further } else { 0 };
+        let room = self.headroom?.saturating_add(further);
+        // A length above the signed range fits no room.
+        let fits = i64::try_from(bytes).is_ok_and(|bytes| bytes <= room);
+        (!fits).then_some(DiskFullCause::Budget { used: self.used, budget })
     }
 
-    /// The bytes that a landing already gave up and the disk still holds.
+    /// The bytes that a landing already gave up and the disk still holds, as the
+    /// picker reads them.
     fn unlinking(&self) -> u64 {
         // The planted canary counts none: beside a file whose unlink is out,
         // one more is taken past the budget.
-        if cfg!(inf_canary_pick_forgets_unlinks) {
-            return 0;
-        }
+        if cfg!(inf_canary_pick_forgets_unlinks) { 0 } else { self.given_up() }
+    }
+
+    /// Those bytes as the sums read them, in the same count as the `used` they are
+    /// part of.
+    fn given_up(&self) -> u64 {
         self.last_tier_bytes.map_or(0, |bytes| bytes.unlinking)
     }
 
-    /// What compaction works for: the refused write, or any at all.
-    fn asked(&self) -> u64 {
+    /// A landing gives up files of `bytes`: they are on their way out from this
+    /// step on, whoever asks before the cell counts them.
+    fn note_given_up(&mut self, bytes: u64) {
+        if let Some(counted) = &mut self.last_tier_bytes {
+            counted.unlinking += bytes;
+        }
+    }
+
+    /// Whether compaction works for a refused write: a new byte, or the longest
+    /// one that stands refused at either line, does not fit.
+    fn asked(&self, budget: u64) -> bool {
         // Canary: a refusal is forgotten at the recompute behind it.
-        if cfg!(inf_canary_disk_refusal_forgotten) { 1 } else { self.refused.max(1) }
+        let forgets = cfg!(inf_canary_disk_refusal_forgotten);
+        let (add, rewrite) =
+            if forgets { (0, 0) } else { (self.refused_add, self.refused_rewrite) };
+        self.short_of(add.max(1), DiskLine::ADDS, budget).is_some()
+            || rewrite > 0 && self.short_of(rewrite, DiskLine::REWRITES, budget).is_some()
+    }
+
+    /// Whether a write stands refused, at either line.
+    fn refused(&self) -> bool {
+        self.refused_add > 0 || self.refused_rewrite > 0
+    }
+
+    /// Nothing is left to give: the refused writes ask for no more.
+    fn forget_refused(&mut self) {
+        (self.refused_add, self.refused_rewrite) = (0, 0);
     }
 }
 
@@ -472,6 +519,7 @@ impl TieredTable {
             walk_begun: None,
             walk_image_addrs: Vec::new(),
             live_bytes: 0,
+            region_dead: 0,
             demote,
             record_len_max,
             need: need::RoomNeed::default(),
@@ -688,7 +736,7 @@ impl TieredTable {
         hash: u64,
     ) -> Result<LogicalAddr, OpError> {
         // Before the index grows: a refusal mutates nothing (ADR-0063 D1).
-        let addr = self.append(admitted, 0, Covered::logged())?;
+        let addr = self.append(admitted, 0, DiskLine::ADDS, Covered::logged())?;
         if self.index.needs_grow() {
             // Sidecar-only re-placement: cold-addressed slots re-place
             // without a record read (§3.3 — the closure has no record
@@ -796,7 +844,9 @@ impl TieredTable {
         old_len: usize,
         old_version: u32,
     ) -> Result<LogicalAddr, OpError> {
-        let new_addr = self.append(admitted, old_version.wrapping_add(1), Covered::logged())?;
+        let line = self.line_over((old, old_len), admitted.len.bytes() as u64);
+        let new_addr =
+            self.append(admitted, old_version.wrapping_add(1), line, Covered::logged())?;
         self.index.replace(hash, old, new_addr);
         self.shadow_note_moved(hash, old, new_addr);
         self.note_death(old, old_len as u64);
@@ -910,52 +960,62 @@ impl TieredTable {
     /// [`disk_pressure`](Self::disk_pressure) poll already rides.
     pub fn refresh_disk_admission(&mut self, bytes: TierFileBytes) {
         self.disk_admit.last_tier_bytes = Some(bytes);
+        self.disk_admit.filed = self.live.filed_end();
+        if bytes.unlinking == 0 {
+            self.live.note_unlinked();
+        }
         self.recompute_disk_admission(bytes.used);
     }
 
     fn recompute_disk_admission(&mut self, tier_file_bytes: u64) {
+        debug_assert_eq!(
+            self.region_dead,
+            self.live.pending_dead_in(self.space.ro_boundary().to_raw(), u64::MAX),
+            "the count of the region's dead bytes is not its spans'"
+        );
+        debug_assert!(
+            self.live.filed_end() >= self.space.flushed().to_raw()
+                || cfg!(inf_canary_gap_left_unfiled),
+            "the flush moved without the end of what is filed"
+        );
         let used = self.disk_used(tier_file_bytes);
-        self.disk_admit.used = used;
+        (self.disk_admit.used, self.disk_admit.live) = (used, None);
         if self.disk_budget_bytes == 0 {
-            (self.disk_admit.headroom, self.disk_admit.refused) = (None, 0);
+            self.disk_admit.headroom = None;
+            self.disk_admit.forget_refused();
             return;
         }
-        let headroom = self.disk_admit_limit().saturating_sub(self.with_unflushed(used));
-        self.disk_admit.headroom = Some(headroom);
-        if headroom >= self.disk_admit.refused {
-            self.disk_admit.refused = 0;
-        }
+        let sums = self.disk_sums(used);
+        let adds = sums.room_for_adds();
+        self.disk_admit.refused_add =
+            self.still_refused(self.disk_admit.refused_add, adds, DiskLine::ADDS);
+        let rewrites = sums.room_for_rewrites(self.disk_admit.refused_add > 0);
+        self.disk_admit.refused_rewrite =
+            self.still_refused(self.disk_admit.refused_rewrite, rewrites, DiskLine::REWRITES);
+        self.disk_admit.headroom = Some(adds);
+        self.disk_admit.rewrites_further = rewrites - adds;
     }
 
-    /// The projection of `used`: every admitted byte between `flushed` and
-    /// `tail` reaches a tier file exactly once (files are hole-free,
-    /// ADR-0056) — admission must provision for it or the cap is
-    /// fiction once the RAM window drains.
-    fn with_unflushed(&self, used: u64) -> u64 {
-        used.saturating_add(self.space.tail().to_raw() - self.space.flushed().to_raw())
+    /// `bytes`, the longest write refused by its line, where it still is and the
+    /// dead bytes would let it in; else 0.
+    fn still_refused(&mut self, bytes: u64, room: i64, line: DiskLine) -> u64 {
+        let refused = i128::from(bytes) > i128::from(room.max(0));
+        if refused && self.dead_bytes_would_do(bytes, line) { bytes } else { 0 }
     }
 
     /// What the budget bounds, now: the disk usage of the last refresh's tier
-    /// files with every byte still to be flushed. `None` where nothing bounds
+    /// files with every byte still to be filed. `None` where nothing bounds
     /// it: no budget, or no usage snapshot yet.
     fn disk_projected(&self) -> Option<u64> {
         let bytes = self.disk_admit.last_tier_bytes.filter(|_| self.disk_budget_bytes > 0)?;
-        Some(self.with_unflushed(self.disk_used(bytes.used)))
+        Some(self.disk_sums(self.disk_used(bytes.used)).gross)
     }
 
-    /// Where foreground stops, `budget − reserve` (ADR-0063 D3): the 5% gap
-    /// is what compaction copies forward into when the disk is full — held
-    /// open by asymmetry (`relocate` and flush are never budget-refused), not
-    /// by a second accounted bucket.
-    fn disk_admit_limit(&self) -> u64 {
-        self.disk_budget_bytes - self.disk_budget_bytes / 20
-    }
-
-    /// The current disk-admission refusal cause, if admission is closed
-    /// (`INFO tiering`). A write asks [`full_for`](Self::full_for).
+    /// The current disk-admission refusal cause, if admission is closed to a write
+    /// that adds bytes (`INFO tiering`). A write asks [`full_for`](Self::full_for).
     #[must_use]
     pub fn disk_full(&self) -> Option<DiskFullCause> {
-        self.disk_admit.short_of(1, self.disk_budget_bytes)
+        self.disk_admit.short_of(1, DiskLine::ADDS, self.disk_budget_bytes)
     }
 
     /// Refuses the write of a value of `value_len` bytes at `key` ahead of its
@@ -970,29 +1030,43 @@ impl TieredTable {
     /// no checkpoint that would end the log lands there.
     ///
     /// Counted and remembered as each refused write is: one that is not would
-    /// ask for no compaction and for no landing. Without the frames of an
-    /// extent, whose exact cost its placement asks.
+    /// ask for no compaction and for no landing. Asked by the write's own line
+    /// (ADR-0266 D1): `old` is the record it displaces.
     pub fn full_for(
         &mut self,
         key: &[u8],
         value_len: usize,
         takes_extent: bool,
+        old: Option<(LogicalAddr, usize)>,
     ) -> Option<DiskFullCause> {
-        let full = self.disk_full()?;
-        // Canaries: a full budget refuses a write in place, and a full device
-        // lets one in.
-        let judged_here = takes_extent
-            || match full {
-                DiskFullCause::Budget { .. } => cfg!(inf_canary_full_refuses_in_place),
-                DiskFullCause::Device => !cfg!(inf_canary_full_device_lets_in_place),
-            };
-        if !judged_here {
+        // Canaries: a full budget refuses a write in place, asked as new bytes, and
+        // a full device lets one in.
+        let device = self.disk_admit.device_full && !cfg!(inf_canary_full_device_lets_in_place);
+        if !(takes_extent || device || cfg!(inf_canary_full_refuses_in_place)) {
             return None;
         }
-        let admitted =
-            self.disk_admit_write((Self::RECORD_HEADER_LEN + key.len() + value_len) as u64);
+        let record = (Self::RECORD_HEADER_LEN + key.len()) as u64;
+        let bytes = match takes_extent {
+            true => record.saturating_add(inf_log::blob::extent_device_bytes(value_len as u64)),
+            false => record + value_len as u64,
+        };
+        let line = match cfg!(inf_canary_full_refuses_in_place) {
+            true => DiskLine::ADDS,
+            false => self.line_of(old, bytes),
+        };
+        let full = self.disk_admit.short_of(1, line, self.disk_budget_bytes)?;
+        let admitted = self.disk_admit_write(bytes, line);
         debug_assert_eq!(admitted, Err(OpError::DiskFull(full)), "closed for one byte");
         Some(full)
+    }
+
+    /// Whether the disk budget refuses a new record of `bytes` now, which is
+    /// neither counted nor remembered: for a write that knows another way in
+    /// (ADR-0266 D1).
+    #[must_use]
+    pub fn budget_refuses_add(&self, bytes: usize) -> bool {
+        let short = self.disk_admit.short_of(bytes as u64, DiskLine::ADDS, self.disk_budget_bytes);
+        matches!(short, Some(DiskFullCause::Budget { .. }))
     }
 
     /// Typed `DISKFULL` refusals issued by this table (observable).
@@ -1019,8 +1093,8 @@ impl TieredTable {
 
     /// Times pressure asked compaction for space and nothing was
     /// compactable (ADR-0063 D5 — the operator alarm: no tier file holds a
-    /// dead byte that is worth its copy; bytes that died in the mutable region
-    /// are not seen by it).
+    /// dead byte that is worth its copy, and the mutable region none that a cut of
+    /// it would give back).
     #[must_use]
     pub fn compact_idle_pressure(&self) -> u64 {
         self.compact_idle_pressure
@@ -1031,15 +1105,20 @@ impl TieredTable {
     /// [`disk_admit_debit`](Self::disk_admit_debit) so the debit can sit
     /// *after* the fallible alloc — a debit on a path that then refuses
     /// for memory would leak headroom until the next refresh.
-    fn disk_admit_check(&mut self, bytes: u64) -> Result<(), OpError> {
-        let Some(cause) = self.disk_admit.short_of(bytes, self.disk_budget_bytes) else {
+    fn disk_admit_check(&mut self, bytes: u64, line: DiskLine) -> Result<(), OpError> {
+        let Some(cause) = self.disk_admit.short_of(bytes, line, self.disk_budget_bytes) else {
             return Ok(());
         };
-        if matches!(cause, DiskFullCause::Budget { .. }) {
-            // The first refusal closes the verdict for the round:
-            // a residual sub-record headroom must not read as
-            // "open" in `INFO` while every real write refuses.
+        if let (DiskFullCause::Budget { .. }, Some(left @ 1..), false) =
+            (cause, self.disk_admit.headroom, line.rewrites())
+        {
+            // The first refusal closes the adds' line for the round: a residual
+            // sub-record headroom must not read as "open" in `INFO` while every
+            // real write refuses. The rewrites keep theirs, and a count below 0
+            // is never raised.
             self.disk_admit.headroom = Some(0);
+            self.disk_admit.rewrites_further =
+                self.disk_admit.rewrites_further.saturating_add(left);
         }
         self.disk_admit.refusals += 1;
         Err(OpError::DiskFull(cause))
@@ -1047,23 +1126,27 @@ impl TieredTable {
 
     /// [`disk_admit_check`](Self::disk_admit_check) for a write, whose refusal
     /// asks compaction for its bytes past the round. A promotion, which is
-    /// skipped and answers nobody, asks for none, nor does a write no
-    /// compaction could let in.
-    fn disk_admit_write(&mut self, bytes: u64) -> Result<(), OpError> {
-        let admitted = self.disk_admit_check(bytes);
-        let fits_an_empty_disk = bytes <= self.disk_admit_limit();
-        if let (Err(OpError::DiskFull(_)), true) = (&admitted, fits_an_empty_disk) {
-            self.disk_admit.refused = self.disk_admit.refused.max(bytes);
+    /// skipped and answers nobody, asks for none, nor does a write that all the
+    /// dead bytes, given back, would not let in (ADR-0266 D6).
+    fn disk_admit_write(&mut self, bytes: u64, line: DiskLine) -> Result<(), OpError> {
+        let admitted = self.disk_admit_check(bytes, line);
+        if matches!(admitted, Err(OpError::DiskFull(_))) && self.dead_bytes_would_do(bytes, line) {
+            // The planted canary has one memory for both lines.
+            let apart = line.rewrites() && !cfg!(inf_canary_one_refusal_memory);
+            let admit = &mut self.disk_admit;
+            let longest = if apart { &mut admit.refused_rewrite } else { &mut admit.refused_add };
+            *longest = bytes.max(*longest);
         }
         admitted
     }
 
-    /// Debits an admitted placement from the budget countdown.
-    /// Approximation (frame/header overhead is not debited) cannot
-    /// accumulate: the countdown is re-derived every refresh, and the
-    /// D3 reserve absorbs one round's worth.
+    /// Debits an admitted placement from the budget countdown, both lines' by one
+    /// count. Approximation (frame/header overhead is not debited) cannot
+    /// accumulate: the countdown is re-derived every refresh, and the hundredth
+    /// above the rewrites' line absorbs one round's worth.
     fn disk_admit_debit(&mut self, bytes: u64) {
         if let Some(headroom) = self.disk_admit.headroom {
+            let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
             self.disk_admit.headroom = Some(headroom.saturating_sub(bytes));
         }
     }
@@ -1107,8 +1190,7 @@ impl TieredTable {
 
     /// [`compaction_pressure`](Self::compaction_pressure) at `used` bytes.
     fn pressure_at(&self, used: u64) -> bool {
-        let short = self.disk_admit.short_of(self.disk_admit.asked(), self.disk_budget_bytes);
-        self.pressed_at(used) || short.is_some()
+        self.pressed_at(used) || self.disk_admit.asked(self.disk_budget_bytes)
     }
 
     /// Mutable-region bytes (`tail − ro_boundary`; includes counted-dead
@@ -1447,6 +1529,7 @@ impl TieredTable {
         &mut self,
         admitted: AdmittedInline<'_>,
         version: u32,
+        line: DiskLine,
         covered: Covered,
     ) -> Result<LogicalAddr, OpError> {
         let AdmittedInline { key, value, len } = admitted;
@@ -1464,7 +1547,7 @@ impl TieredTable {
         // memory refusal never leaks headroom. Recovery re-appends pass
         // unrefused by construction (admission is open until the
         // plane's first post-recovery refresh).
-        self.disk_admit_write(len_bytes as u64)?;
+        self.disk_admit_write(len_bytes as u64, line)?;
         let addr = self.space.alloc(len).ok_or(OpError::OutOfMemory)?;
         self.disk_admit_debit(len_bytes as u64);
         self.shadow_note_alloc();
@@ -1645,16 +1728,218 @@ mod tests {
     fn a_write_refused_where_nothing_fits_is_remembered() {
         let mut t = table();
         t.set_disk_budget(1 << 20);
-        let limit = t.disk_admit_limit();
-        let len = (TieredTable::RECORD_HEADER_LEN + 3 + 1_000) as u64;
+        let limit = t.disk_adds_limit();
+        let len =
+            (TieredTable::RECORD_HEADER_LEN + 3) as u64 + inf_log::blob::extent_device_bytes(1_000);
         t.refresh_disk_admission(TierFileBytes::standing(limit - 1));
-        assert_eq!((t.full_for(b"key", 1_000, true), t.diskfull_refusals()), (None, 0));
+        assert_eq!((t.full_for(b"key", 1_000, true, None), t.diskfull_refusals()), (None, 0));
         t.refresh_disk_admission(TierFileBytes::standing(limit));
-        assert!(matches!(t.full_for(b"key", 1_000, true), Some(DiskFullCause::Budget { .. })));
+        assert!(matches!(
+            t.full_for(b"key", 1_000, true, None),
+            Some(DiskFullCause::Budget { .. })
+        ));
         assert_eq!(t.diskfull_refusals(), 1);
         for (free, stands) in [(len - 1, true), (len, false)] {
             t.refresh_disk_admission(TierFileBytes::standing(limit - free));
             assert_eq!(t.compaction_pressure(0), stands, "{free} bytes free of {len}");
+        }
+    }
+
+    /// A refused add closes the adds' line for the turn and no more: the rewrites
+    /// keep every byte of theirs, and a count that stands below 0 is not raised to
+    /// it (ADR-0266 D2).
+    #[test]
+    fn a_refused_add_takes_nothing_from_the_rewrites_and_gives_them_nothing() {
+        const BUDGET: u64 = 1 << 20;
+        for (headroom, further, left) in [(10, 30, 0), (0, 30, 0), (-10, 30, -10), (-10, 5, -10)] {
+            let mut t = table();
+            t.set_disk_budget(BUDGET);
+            t.disk_admit.headroom = Some(headroom);
+            t.disk_admit.rewrites_further = further;
+            for _ in 0..2 {
+                assert!(t.disk_admit_check(11, DiskLine::ADDS).is_err());
+            }
+            assert_eq!(t.disk_admit.headroom, Some(left), "{headroom}, {further}");
+            let room = headroom + further;
+            let short = |bytes| t.disk_admit.short_of(bytes, DiskLine::REWRITES, BUDGET);
+            let one_more = short(room.max(0) as u64 + 1).is_some();
+            let all = room <= 0 || short(room as u64).is_none();
+            assert!(all && one_more, "RAISED or LOWERED: {headroom}, {further}");
+        }
+    }
+
+    /// A write that the live bytes alone leave no room is refused and not
+    /// remembered: compaction would copy file after file for one that no byte given
+    /// back lets in (ADR-0266 D6). Of the same length it is, once the live bytes
+    /// leave it room.
+    #[test]
+    fn a_write_that_no_dead_byte_would_let_in_is_not_remembered() {
+        let hasher = KeyHasher::default();
+        for deleted in [false, true] {
+            let mut t = table();
+            let value = [7u8; 1_000];
+            let len = TieredTable::RECORD_HEADER_LEN + 1 + value.len();
+            let at = t.insert(b"a", &value, hasher.hash(b"a")).expect("an empty table");
+            t.insert(b"b", &value, hasher.hash(b"b")).expect("room");
+            if deleted {
+                t.delete(hasher.hash(b"a"), at, len);
+            }
+            t.set_disk_budget(2 * len as u64);
+            // A file's worth beside it, so that both are refused.
+            t.refresh_disk_admission(TierFileBytes::standing(4 * len as u64));
+            for line in [DiskLine::ADDS, DiskLine::REWRITES] {
+                assert!(t.disk_admit_write(500, line).is_err());
+            }
+            let remembered = (t.disk_admit.refused_add, t.disk_admit.refused_rewrite);
+            let bytes = if deleted { 500 } else { 0 };
+            assert_eq!(remembered, (bytes, bytes), "REMEMBERED beside {deleted}");
+            // Nor for longer than that holds: the budget falls below what lives.
+            t.set_disk_budget(len as u64);
+            let remembered = (t.disk_admit.refused_add, t.disk_admit.refused_rewrite);
+            assert_eq!(remembered, (0, 0), "REMEMBERED under a lower budget");
+            (t.disk_admit.refused_add, t.disk_admit.refused_rewrite) = (500, 500);
+            t.set_disk_budget(0);
+            let remembered = (t.disk_admit.refused_add, t.disk_admit.refused_rewrite);
+            assert_eq!(remembered, (0, 0), "REMEMBERED with no budget");
+        }
+    }
+
+    /// Sealed bytes that no file holds yet may be dead, and are then a file's to give
+    /// back: the region and the hot keys in it are cut for a refused write once they
+    /// are filed, and not ahead of it (ADR-0266 D6).
+    #[test]
+    fn the_region_is_not_cut_while_sealed_bytes_wait_for_their_file() {
+        for sealed in [false, true] {
+            let census = CapCensus::new(inf_foundation::CellId(0)).0;
+            let mut t = paged_table(16, &census);
+            let starts = place_one_record_a_page(&mut t, 12);
+            if sealed {
+                assert!(t.seal_slice() > 0, "VACUOUS: nothing is sealed");
+            }
+            let last = starts[11];
+            let len = t.record(last).encoded_len;
+            let hash = t.hash_key(b"k00011");
+            t.delete(hash, last, len);
+            t.set_disk_budget(12 * 4_096 * 100 / 95 - 4_096);
+            t.refresh_disk_admission(TierFileBytes::standing(0));
+            t.disk_admit.refused_add = 1;
+            assert_eq!(t.region_dead, len as u64);
+            assert_eq!(t.the_regions_dead_would_do(), !sealed, "CUT AHEAD of the flush");
+            // A rewrite asks as an add does, up to the last byte that fits its line
+            // once the dead ones are gone; and where nothing is refused nothing asks.
+            let without = t.disk_admit.used + 11 * 4_096;
+            let fits = crate::limits::disk_rewrites_line_bytes(t.disk_budget_bytes) - without;
+            for (rewrite, asks) in [(0, false), (1, true), (fits, true), (fits + 1, false)] {
+                (t.disk_admit.refused_add, t.disk_admit.refused_rewrite) = (0, rewrite);
+                assert_eq!(
+                    t.the_regions_dead_would_do(),
+                    asks && !sealed,
+                    "a rewrite of {rewrite}"
+                );
+            }
+        }
+    }
+
+    /// Each line remembers its own refused write: a rewrite's is not forgotten late
+    /// for a longer add, nor asked of the adds' line (ADR-0266 D2).
+    #[test]
+    fn each_line_remembers_its_own_refused_write() {
+        let mut t = table();
+        t.set_disk_budget(1 << 20);
+        t.refresh_disk_admission(TierFileBytes::standing(2 << 20));
+        assert!(t.disk_admit_write(700, DiskLine::ADDS).is_err());
+        assert!(t.disk_admit_write(300, DiskLine::REWRITES).is_err());
+        assert!(t.disk_admit_write(200, DiskLine::REWRITES).is_err());
+        let refused = (t.disk_admit.refused_add, t.disk_admit.refused_rewrite);
+        assert_eq!(refused, (700, 300), "ONE MEMORY for two lines");
+        // Between the two lines the rewrite is let in, and the add is not.
+        let between = t.disk_adds_limit() + 1;
+        t.refresh_disk_admission(TierFileBytes::standing(between));
+        assert_eq!((t.disk_admit.refused_add, t.disk_admit.refused_rewrite), (700, 0));
+        // The region's dead bytes may leave the adds room where rewrites have none:
+        // a refused rewrite asks for itself.
+        (t.disk_admit.refused_add, t.disk_admit.refused_rewrite) = (0, 300);
+        (t.disk_admit.headroom, t.disk_admit.rewrites_further) = (Some(400), -200);
+        assert!(t.disk_admit.asked(1 << 20), "FORGOTTEN: a rewrite alone");
+        (t.disk_admit.headroom, t.disk_admit.rewrites_further) = (Some(400), -100);
+        assert!(!t.disk_admit.asked(1 << 20), "it fits");
+        (t.disk_admit.refused_rewrite, t.disk_admit.rewrites_further) = (0, -900);
+        assert!(!t.disk_admit.asked(1 << 20), "nobody was refused");
+    }
+
+    /// The live bytes may stand between the two lines, as behind a lowered budget: a
+    /// refused rewrite is remembered there by its own line, and a new key is not. An
+    /// extent that a record names is alive with it (ADR-0266 D6).
+    #[test]
+    fn a_refused_rewrite_is_remembered_by_its_own_line() {
+        const BYTES: u64 = 100;
+        for extent in [false, true] {
+            let mut t = table();
+            let hash = t.hash_key(b"a");
+            let at = t.insert(b"a", &[7; 1_000], hash).expect("an empty table");
+            let fits = t.record(at).encoded_len as u64 + BYTES;
+            if extent {
+                t.extents.register(at.to_raw(), 7, 5_000);
+            }
+            t.set_disk_budget(fits * 100 / 98);
+            assert!(t.disk_adds_limit() < fits, "VACUOUS: one line would do");
+            t.refresh_disk_admission(TierFileBytes::standing(fits));
+            for line in [DiskLine::ADDS, DiskLine::REWRITES] {
+                assert!(t.disk_admit_write(BYTES, line).is_err());
+            }
+            let remembered = (t.disk_admit.refused_add, t.disk_admit.refused_rewrite);
+            let bytes = if extent { 0 } else { BYTES };
+            assert_eq!(remembered, (0, bytes), "beside an extent: {extent}");
+        }
+    }
+
+    /// Between two turns a rewrite that is let in takes its bytes off the one count:
+    /// the next finds that much less, and a new key too (ADR-0266 D2).
+    #[test]
+    fn a_rewrite_is_debited_within_its_turn() {
+        let mut t = table();
+        let hash = t.hash_key(b"a");
+        let at = t.insert(b"a", &[7; 1_000], hash).expect("an empty table");
+        let len = t.record(at).encoded_len as u64;
+        t.set_disk_budget(1 << 20);
+        let line = crate::limits::disk_rewrites_line_bytes(1 << 20);
+        t.refresh_disk_admission(TierFileBytes::standing(line - len - len * 3 / 2));
+        let shorter = |t: &mut TieredTable, len: usize| {
+            let (at, old, version) = find(t, b"a");
+            t.update(b"a", &vec![8; len], hash, at, old, version)
+        };
+        assert!(shorter(&mut t, 999).is_ok(), "VACUOUS: no rewrite is let in");
+        assert!(matches!(shorter(&mut t, 998), Err(OpError::DiskFull(_))), "NOT DEBITED");
+        let held = find(&t, b"a").0;
+        assert_eq!(t.record(held).value, [8; 999], "the refused one changes nothing");
+    }
+
+    /// Rewrites stop the rewrite room above the adds' line while a refused add waits,
+    /// go on to their own without one, and the region is cut for one by the same rule.
+    #[test]
+    fn a_waiting_add_alone_holds_the_rewrites_short_of_their_line() {
+        const BUDGET: u64 = 16 << 20;
+        let census = CapCensus::new(inf_foundation::CellId(0)).0;
+        let mut t = paged_table(16, &census);
+        let hash = t.hash_key(b"dead");
+        let at = t.insert(b"dead", &[7; 1_000], hash).expect("an empty table");
+        t.delete(hash, at, t.record(at).encoded_len);
+        t.set_disk_budget(BUDGET);
+        // A little above the rewrite room, which ends far below the rewrites' line.
+        let short = t.disk_adds_limit() + t.disk_rewrite_room() + 100;
+        assert!(short + 4_096 < crate::limits::disk_rewrites_line_bytes(BUDGET), "VACUOUS");
+        t.refresh_disk_admission(TierFileBytes::standing(short - t.disk_used(0)));
+        assert!(t.disk_admit_check(1, DiskLine::REWRITES).is_ok(), "nobody waits");
+        assert!(t.disk_admit_write(1, DiskLine::ADDS).is_err());
+        t.refresh_disk_admission(TierFileBytes::standing(short - t.disk_used(0)));
+        assert!(t.disk_admit_check(1, DiskLine::REWRITES).is_err(), "an add does");
+        // The dead record gone, a short rewrite fits beside an add, and one of the
+        // rewrites' own line fits without.
+        let further = short + 2_000;
+        t.refresh_disk_admission(TierFileBytes::standing(further - t.disk_used(0)));
+        for (add, cut) in [(0, true), (1, false)] {
+            (t.disk_admit.refused_add, t.disk_admit.refused_rewrite) = (add, 500);
+            assert_eq!(t.the_regions_dead_would_do(), cut, "beside an add of {add}");
         }
     }
 
@@ -1664,13 +1949,22 @@ mod tests {
     #[test]
     fn a_full_device_alone_refuses_an_inline_write_ahead_of_its_placement() {
         let mut t = table();
+        let hash = t.hash_key(b"held");
+        let at = t.insert(b"held", b"value", hash).expect("no budget yet");
+        let len = t.record(at).encoded_len;
         t.set_disk_budget(1 << 20);
         t.refresh_disk_admission(TierFileBytes::standing(1 << 20));
         assert!(matches!(t.disk_full(), Some(DiskFullCause::Budget { .. })));
-        assert_eq!((t.full_for(b"key", 1_000, false), t.diskfull_refusals()), (None, 0));
+        assert!(t.disk_admit_check(1, DiskLine::REWRITES).is_err(), "VACUOUS: a line is open");
+        let refusals = t.diskfull_refusals();
+        assert_eq!(t.full_for(b"key", 1_000, false, None), None);
+        // In place, a write takes no byte: neither line is asked.
+        assert_eq!(t.full_for(b"held", 5, false, Some((at, len))), None, "REFUSED IN PLACE");
+        assert_eq!(t.update(b"held", b"other", hash, at, len, 0), Ok(at));
+        assert_eq!(t.diskfull_refusals(), refusals);
         t.note_flush_device_full();
-        assert_eq!(t.full_for(b"key", 1_000, false), Some(DiskFullCause::Device));
-        assert_eq!(t.diskfull_refusals(), 1);
+        assert_eq!(t.full_for(b"key", 1_000, false, None), Some(DiskFullCause::Device));
+        assert_eq!(t.diskfull_refusals(), refusals + 1);
     }
 
     /// An insert that the disk refuses leaves the table as it was, the index
