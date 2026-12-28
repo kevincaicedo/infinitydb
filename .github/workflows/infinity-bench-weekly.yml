@@ -89,7 +89,7 @@ jobs:
         with:
           toolchain: 1.95.0
       - name: build the harness
-        run: cargo build --release --locked -p inf-bench -p inf-compare -p infinityd
+        run: cargo build --release --locked -p inf-bench -p inf-compare
       - name: build the node by the release's script
         run: ./scripts/release-build.sh target/release-files/weekly
       - name: reduced pressure-row campaign (binding tier)
@@ -111,6 +111,7 @@ jobs:
         # memtier_benchmark on the runner (the reference-box profile).
         run: |
           ./target/release/inf-compare run --reference-box \
+            --infinityd-bin target/release-files/weekly/infinityd \
             --threads 4 --pin-start 0 --load-pin-start 4 --load-cpus 4 \
             --workload set,get,mixed,memory --pipeline 1,16 \
             --duration 15 --out .artifacts/compare

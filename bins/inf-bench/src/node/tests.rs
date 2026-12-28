@@ -243,3 +243,53 @@ fn a_scripts_check_is_the_constructors_word() {
     release.plant(COMMIT, "main");
     assert!(probe(&release.path()).detail().contains("`# commit main`"));
 }
+
+fn flags(args: &[&str]) -> Flags {
+    let args: Vec<String> = args.iter().map(|&arg| arg.to_owned()).collect();
+    let known = ["reference-box", "infinityd-bin", "baseline-bin", "attach-port"];
+    Flags::parse(&args, &["reference-box"], &known).expect("flags")
+}
+
+fn run(args: &[&str]) -> Result<RunNodes, String> {
+    RunNodes::of_env(&flags(args), |_| false)
+}
+
+/// The candidate and the baseline both: a binding run starts no other file,
+/// and a dev run says that it did.
+#[test]
+fn a_binding_run_takes_the_releases_file_alone() {
+    let (release, other) = (Release::new("binds"), Release::new("native"));
+    std::fs::remove_file(other.0.join("MANIFEST")).expect("removed");
+    let (file, native) = (release.path(), other.path());
+    let bound = run(&["--reference-box", "--infinityd-bin", &file, "--baseline-bin", &file]);
+    let lines = bound.expect("the release's files").lines();
+    assert_eq!(lines.matches("the release's file, commit").count(), 2, "{lines}");
+    for args in [
+        ["--infinityd-bin", &native, "--baseline-bin", &file],
+        ["--infinityd-bin", &file, "--baseline-bin", &native],
+    ] {
+        let named = run(&args).expect("a dev run").lines();
+        assert_eq!(named.matches("node: native build, not the release's (").count(), 1, "{named}");
+        let why = run(&[&["--reference-box"], &args[..]].concat()).err().expect("refused");
+        assert!(why.starts_with("--reference-box starts the release's infinityd alone"), "{why}");
+        assert!(why.contains(&format!("{}/MANIFEST: No such file", other.0.display())), "{why}");
+    }
+}
+
+#[test]
+fn a_binding_run_attaches_to_no_node() {
+    let named = run(&["--attach-port", "7000"]).expect("a dev run").lines();
+    assert!(named.contains("this run did not start it"), "{named}");
+    let why = run(&["--reference-box", "--attach-port", "7000"]).err().expect("refused");
+    assert!(why.starts_with("--attach-port 7000 with --reference-box"), "{why}");
+}
+
+#[test]
+fn a_binding_run_refuses_an_environment_that_moves_the_file() {
+    let release = Release::new("environment");
+    let args = ["--infinityd-bin", &release.path(), "--reference-box"];
+    let of = |args: &[&str]| RunNodes::of_env(&flags(args), |name| name == "LD_PRELOAD");
+    of(&args[..2]).expect("a dev run");
+    let why = of(&args).err().expect("refused");
+    assert!(why.starts_with("--reference-box: LD_PRELOAD set"), "{why}");
+}
