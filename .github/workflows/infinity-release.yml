@@ -19,8 +19,10 @@
 # What a rehearsal CANNOT verify, by construction: the right to push to GHCR
 # and the draft-release step.
 #
-# Each action here is pinned by its commit: a tag can be moved under a token that
-# may write, and under the files that are published.
+# Each action here is pinned by its commit, and each program it is not one of by an
+# image's digest: a tag can be moved under a token that may write, and any action can
+# replace another job's artefact. So what `build` judged goes to the later jobs by its
+# outputs too, and each holds the files it was handed to them.
 #
 # Layout: the repository root IS the Cargo workspace (no nested `infinitydb/`
 # directory).
@@ -122,6 +124,9 @@ jobs:
           - os: ubuntu-24.04-arm
             arch: aarch64
     runs-on: ${{ matrix.os }}
+    outputs:
+      x86_64: ${{ steps.verdict.outputs.x86_64 }}
+      aarch64: ${{ steps.verdict.outputs.aarch64 }}
     env:
       REF: infinitydb:${{ needs.meta.outputs.version }}
       OUT: target/release-files
@@ -151,9 +156,13 @@ jobs:
       - name: scan gate
         run: ./scripts/image-gates.sh scan "$REF" "$GATE_LINES" "$OUT"
       - name: every gate left its line
+        id: verdict
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           ./scripts/image-gates.sh verdict "$REF" "$GATE_LINES" "$OUT"
           cat "$GATE_LINES" >> "$GITHUB_STEP_SUMMARY"
+          echo "$ARCH=$(sed -n 's/^scan //p' "$GATE_LINES")" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-${{ matrix.arch }}
@@ -180,6 +189,7 @@ jobs:
       - name: push to a local registry, pull by digest, start
         env:
           VERSION: ${{ needs.meta.outputs.version }}
+          GATED: ${{ toJSON(needs.build.outputs) }}
         run: COMMIT=$(git rev-parse HEAD) ./scripts/release-publish.sh rehearse dist
 
   sbom:
@@ -188,13 +198,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: generate SBOM (SPDX)
-        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
-        with:
-          path: .
-          format: spdx-json
-          output-file: infinitydb-${{ needs.meta.outputs.version }}.spdx.json
-          upload-artifact: false
-          upload-release-assets: false
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          SYFT: ghcr.io/anchore/syft:v1.57.2@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a
+        run: |
+          docker run --rm -v "$PWD:/src:ro" "$SYFT" dir:/src --source-name infinitydb --source-version "$VERSION" \
+            -o spdx-json > "infinitydb-$VERSION.spdx.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sbom
@@ -220,6 +229,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.meta.outputs.version }}
+          GATED: ${{ toJSON(needs.build.outputs) }}
           APPROVALS: approvals.json
         run: |
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" > "$APPROVALS"
@@ -228,7 +238,7 @@ jobs:
   # The one job that may push an image. It reads the files, the gates' lines and
   # the approval again before its first write.
   publish:
-    needs: [meta, approval]
+    needs: [meta, build, approval]
     if: needs.meta.outputs.publish == 'true'
     concurrency:
       group: publish-${{ needs.meta.outputs.version }}
@@ -250,6 +260,7 @@ jobs:
           REGISTRY_USER: ${{ github.actor }}
           REGISTRY_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.meta.outputs.version }}
+          GATED: ${{ toJSON(needs.build.outputs) }}
           APPROVALS: approvals.json
         run: |
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" > "$APPROVALS"
@@ -258,7 +269,7 @@ jobs:
   # Run again after a red, it takes up the draft it finds; a release that somebody
   # has published is left as it is.
   release:
-    needs: [meta, publish]
+    needs: [meta, build, publish]
     if: needs.meta.outputs.publish == 'true'
     concurrency:
       group: release-${{ needs.meta.outputs.version }}
@@ -269,6 +280,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ needs.meta.outputs.version }}
+      GATED: ${{ toJSON(needs.build.outputs) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -284,7 +296,7 @@ jobs:
         run: |
           COMMIT=$(git rev-parse HEAD) ./scripts/release-publish.sh notes dist "$IMAGE" > notes.md
           mkdir assets
-          cp dist/release-*/*.tar.gz dist/sbom/*.spdx.json assets/
+          cp dist/release-{x86_64,aarch64}/*.tar.gz "dist/sbom/infinitydb-$VERSION.spdx.json" assets/
           (cd assets && sha256sum infinitydb-* > SHA256SUMS)
           draft=$(gh release view "$VERSION" --json isDraft --jq .isDraft 2> said) ||
             { cat said; grep -qx 'release not found' said; draft=none; }
