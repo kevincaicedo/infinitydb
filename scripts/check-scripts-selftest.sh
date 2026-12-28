@@ -300,8 +300,14 @@ expect green "early-readers: the same match, read to the end" early_race -E
 group_copies() {
 # The copies of whole directories: one helper a kind, and nothing else in the gates' scripts
 # copies a directory (copy_forms). Every script and Python file of scripts/ is read, the
-# self-test and its lib among them, so a plant below spells its verb through a variable.
-copy_scope=("$SCRIPT_DIR"/*.sh "$SCRIPT_DIR"/*.py)
+# self-test and its lib among them, so a plant below spells its verb through a variable. The
+# release's three are not: images and tarballs are what they pack and unpack, and those are
+# made of a commit's archive, which holds no ignored file (ADR-0254 D2).
+copy_scope=()
+for f in "$SCRIPT_DIR"/*.sh "$SCRIPT_DIR"/*.py; do
+    case ${f##*/} in image-gates.sh | release-build.sh | release-publish.sh) continue ;; esac
+    copy_scope+=("$f")
+done
 expect green "copies: no script of the gates copies a directory but through its helper" \
     copy_forms "${copy_scope[@]}"
 expect_output "copies: the scan reads every script of the gates" \
@@ -3414,6 +3420,15 @@ done
 expect_output "run-sweep: a day past is said" "A-FINDING: its day 2030-01-02 is past" env INF_SIM_BIN="$stub" INF_SWEEP_SHARDS=1 INF_SWEEP_ALLOWANCES="$work/allowances.tsv" INF_CHECK_TODAY=2030-01-03 $SWEEP stub 8 0x1
 mkdir "$work/bare"
 expect_red_because "run-sweep: no table of allowances" "run-sweep: no .*/bare/allowances.tsv" env INF_SIM_BIN="$stub" INF_SWEEP_SHARDS=1 INF_SWEEP_ALLOWANCES="$work/bare/allowances.tsv" $SWEEP stub 8 0x1
+}
+
+# ------------------------------------------------------ the release's push
+group_release_publish() {
+# It runs on Linux alone (ADR-0254 D3), with GNU's tools and jq.
+case $(uname -s) in
+    Linux) expect_output "release-publish: each planted fault is refused by its own words" "RELEASE PUBLISH self-test OK" ./scripts/release-publish.sh --self-test ;;
+    *) expect green "release-publish: not run here, no Linux" true ;;
+esac
 }
 
 # ------------------------------------------------------ shipping features
