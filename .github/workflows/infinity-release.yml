@@ -62,15 +62,21 @@ jobs:
           version="v0.0.0-rehearsal.$GITHUB_RUN_ID" publish=false
           reviewed=$(gh api "repos/$GITHUB_REPOSITORY/environments/release" --jq \
             '(.can_admins_bypass == false) and any(.protection_rules[]; .type == "required_reviewers")') || reviewed=false
+          # A ruleset's list of who may pass it is shown to its owner alone.
           ruled=$(gh api "repos/$GITHUB_REPOSITORY/rulesets?targets=tag" --jq \
-            'any(.[]; .target == "tag" and .enforcement == "active")') || ruled=false
+            '.[] | select(.target == "tag" and .enforcement == "active") | .id' |
+            while read -r id; do
+              gh api "repos/$GITHUB_REPOSITORY/rulesets/$id" --jq \
+                '(.conditions.ref_name | (.exclude | length == 0) and any(.include[]; . == "refs/tags/v*" or . == "~ALL"))
+                 and ([.rules[].type] | contains(["creation", "update", "deletion"]))'
+            done | sort -u | grep -x true) || ruled=false
           if [ "$OPEN $GITHUB_EVENT_NAME $GITHUB_REF_TYPE" = "true push tag" ]; then
             version=$GITHUB_REF_NAME publish=true
             [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$ ]] ||
               { echo "::error::the tag is no version: v1.2.3, or v1.2.3-alpha.1, -beta.1 or -rc.1"; exit 1; }
             [ "$reviewed" = true ] ||
               { echo "::error::the environment \`release\` asks for no reviewer, or lets an administrator pass"; exit 1; }
-            [ "$ruled" = true ] || { echo "::error::no active ruleset guards the repository's tags"; exit 1; }
+            [ "$ruled" = true ] || { echo "::error::no active ruleset holds the creation, update and deletion of \`v*\` tags"; exit 1; }
           fi
           printf '%s\n' "version=$version" "publish=$publish" "reviewed=$reviewed" >> "$GITHUB_OUTPUT"
           {

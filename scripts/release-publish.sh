@@ -274,12 +274,12 @@ fake_layout() {
     tar -C "$dir" -cf "$1" .
 }
 
-# fake <architecture> <Docker's name of it> [<commit line's end>]: its directory,
-# with a line of every gate for the files it holds.
+# fake <architecture> <Docker's name of it> [<commit line's end> [<a package's
+# version> [<recipe line's end>]]]: its directory, with a line of every gate.
 fake() {
     local dir=$files/release-$1 name=infinitydb-$VERSION-linux-$1 gate gates sum
     mkdir -p "$dir" "$tmp/$name"
-    printf '# %s\n' "InfinityDB $VERSION for $1 Linux" "commit $COMMIT${3:-}" "recipe $COMMIT" "pin a@1" "package libc6 ${4:-1} of source glibc 1" >"$tmp/$name/MANIFEST"
+    printf '# %s\n' "InfinityDB $VERSION for $1 Linux" "commit $COMMIT${3:-}" "recipe $COMMIT${5:-}" "pin a@1" "package libc6 ${4:-1} of source glibc 1" >"$tmp/$name/MANIFEST"
     tar -C "$tmp" -czf "$dir/$name.tar.gz" "$name"
     fake_layout "$dir/image.tar" "$2" image
     fake_layout "$dir/sources.tar" amd64 sources
@@ -301,6 +301,12 @@ self_test() {
         image=$(digest "$x86/image.tar")
         approve "$image"
     }
+    # shellcheck disable=SC2329 # called by the faults below
+    edit_index() { # <jq filter>, over the x86-64 image's index
+        mkdir -p "$tmp/index.d"
+        tar -xOf "$x86/image.tar" ./index.json | jq -c "$1" >"$tmp/index.d/index.json"
+        tar -C "$tmp/index.d" -rf "$x86/image.tar" ./index.json
+    }
     sound
     "$BASH" "$0" approved "$files" >/dev/null
     while IFS='|' read -r says fault; do
@@ -318,6 +324,7 @@ no line of smoke for|sed -i /^smoke/d "$files/release-aarch64/gates.txt"
 No such file|rm "$x86/gates.txt"
 are not of `# commit|fake x86_64 amd64 ' -dirty'
 are not of `# commit|fake x86_64 amd64 -dirty
+are not of `# recipe|fake x86_64 amd64 '' 1 -dirty
 are not of `# commit|export COMMIT=9${COMMIT#0}; approve "$image"; COMMIT=0${COMMIT#9} fake aarch64 arm64; COMMIT=0${COMMIT#9} fake x86_64 amd64
 does not hold the one tarball|export VERSION=v0.0.0-rehearsal.2
 does not hold the one tarball|cp "$x86"/*.tar.gz "$x86/other.tar.gz"
@@ -326,6 +333,8 @@ is for linux/arm64|fake x86_64 arm64
 not of the same packages|fake aarch64 arm64 '' 2
 not what they are named|mkdir -p "$tmp/x/blobs/sha256"; echo >"$tmp/x/blobs/sha256/00"; tar -C "$tmp/x" -rf "$x86/image.tar" ./blobs/sha256/00
 something else than one image|mkdir -p "$tmp/y"; echo '{"manifests":[]}' >"$tmp/y/index.json"; tar -C "$tmp/y" -rf "$x86/image.tar" ./index.json
+something else than one image|edit_index '.manifests += .manifests'
+does not hold its own manifest|edit_index '.manifests[0].digest = "sha256:00"'
 no approval of the environment|echo '[]' >"$APPROVALS"
 no approval of the environment|sed -i 's/"approved"/"rejected"/' "$APPROVALS"
 no approval of the environment|sed -i 's/"release"/"github-pages"/' "$APPROVALS"
@@ -335,15 +344,20 @@ no approval holds a line|approve sha256:00
 is no PASS|approve "$image" "shipped_speed UNDECIDED $image"
 is no PASS|approve "$image" "shipped_speed PASS $image ${SHAPES[0]} 0.982 (middle 0.986)"
 is no PASS|approve "$image"; sed -i "s/shipped_speed.*)/&\\\\n&/" "$APPROVALS"
-under the bar|approve "$image"; sed -i 's/ 0.975 / 0.875 /' "$APPROVALS"
-no line `why|approve "$image"; sed -i 's/middle 0.986) set/middle 0.960) set/' "$APPROVALS"
+under the bar|sed -i 's/ 0.982 / 0.882 /' "$APPROVALS"
+under the bar|sed -i 's/ 0.975 / 0.875 /' "$APPROVALS"
+no line `why|sed -i 's/middle 0.986) set/middle 0.960) set/' "$APPROVALS"
+no line `why|sed -i 's/middle 0.986)"/middle 0.960)"/' "$APPROVALS"
 END
-    [ "$count" -eq 27 ] || red "self-test: $count faults read"
+    [ "$count" -eq 32 ] || red "self-test: $count faults read"
     sound
     approve "$image" "$(jq -r '.[0].comment' "$APPROVALS" | sed 's/(middle 0.986)$/(middle 0.960)/')"$'\r\n'"why: a reason"
     "$BASH" "$0" approved "$files" >/dev/null
-    ! seen=$("$BASH" "$0" push "$files" registry.invalid/x 2>&1) || red "self-test: a push from no run of the tag"
-    [[ $seen == *'only a run of the tag'* ]] || red "self-test: that push is refused for another reason: $seen"
+    for says in 'only a run of the tag' 'no approval of the environment'; do
+        ! seen=$("$BASH" "$0" push "$files" registry.invalid/x 2>&1) || red "self-test: a push where $says"
+        [[ $seen == *"$says"* ]] || red "self-test: a push is refused without \`$says\`: $seen"
+        echo '[]' >"$APPROVALS"
+    done
     echo "RELEASE PUBLISH self-test OK: $count faults, each refused by its own words"
 }
 
