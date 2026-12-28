@@ -371,11 +371,6 @@ impl<'a, 'r> Wraps<'a, 'r> {
     fn close(&mut self) {
         self.top = self.outer.pop();
     }
-
-    #[inline]
-    fn depth(&self) -> usize {
-        self.outer.len().saturating_add(usize::from(self.top.is_some()))
-    }
 }
 
 /// What the walk writes next: a reply of the tree, or a value of a lent
@@ -393,8 +388,8 @@ enum Next<'a, 'r> {
 #[inline(never)]
 #[allow(
     clippy::arithmetic_side_effects,
-    reason = "bound: `at` counts the items of a slice below its length; `depth - 1` is under \
-              a frame on the stack, so depth >= 1"
+    reason = "bound: `at` counts the items of a slice below its length; `depth` is a \
+              vector's length and one; `depth - 1` is under an open container, so depth >= 1"
 )]
 fn reply_walk(
     reply: &Reply<'_>,
@@ -408,10 +403,10 @@ fn reply_walk(
     let mut next: Option<Next<'_, '_>> = Some(Next::Reply(reply));
     loop {
         check::<true>(out, limit)?;
+        let depth = open.outer.len() + usize::from(open.top.is_some());
         if let Some(r) = next.take() {
             match r {
                 Next::Reply(Reply::Value(v)) | Next::Match(v) => {
-                    let depth = open.depth();
                     let value = v.raw();
                     value_text::<true>(&mut emitter, value, opts, compact_mode, depth, out, limit)?;
                 }
@@ -430,7 +425,6 @@ fn reply_walk(
             }
             continue;
         }
-        let depth = open.depth();
         let Some(frame) = &mut open.top else {
             return Ok(emitter.take_table_passed());
         };
