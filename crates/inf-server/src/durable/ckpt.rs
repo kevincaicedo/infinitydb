@@ -952,7 +952,8 @@ impl<F: SegmentFs> DurableCell<F> {
         let durable = self.durable_through();
         self.ckpt.end_sync.observed(durable, cx.now);
         let before = self.manifest.stats();
-        let mut units = self.manifest.swap_slice(cx, durable, ks, tier);
+        let dirs_named = !self.extents.names_owed();
+        let mut units = self.manifest.swap_slice(cx, durable, dirs_named, ks, tier);
         if self.manifest.seal_cut() {
             let point = inf_log::fault::CKPT_COMMIT_SEAL_CUT;
             self.fail_stop("checkpoint commit", &format!("injected fault: {point}"));

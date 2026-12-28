@@ -1849,6 +1849,7 @@ ordered_rows=(
   # ADR-0261 D4, D6: the attach's three syncs, their charge, their holds.
   "inf_canary_attach_names_unsynced crate-test inf-sim/dst lib boot_order::attach::a_new_namespaces_first_extent_outlives_a_cut_of_the_unsynced_names acknowledged: true"
   "inf_canary_frame_before_attach_syncs crate-test inf-sim/dst lib boot_order::attach::a_first_extents_answer_waits_for_its_directorys_names ANSWERED BEFORE ITS DIRECTORY'S NAMES"
+  "inf_canary_unit_before_attach_syncs crate-test inf-sim/dst lib boot_order::attach::a_checkpoints_unit_waits_for_the_names_above_its_tier_files A UNIT OVER A DIRECTORY A CUT MAY TAKE"
   "inf_canary_dir_sync_unmetered crate-test inf-sim/dst lib boot_order::attach::an_attach_syncs_its_three_directories_once_and_charges_each UNMETERED"
   "inf_canary_dir_sync_error_swallowed crate-test inf-sim/dst lib boot_order::attach::a_failed_sync_of_a_new_namespaces_directory_stops_the_node the node ran on over a failed directory sync"
   "inf_canary_stop_skips_extents crate-test inf-sim/dst lib boot_order::attach::a_stop_waits_for_a_directorys_sync STOPPED OVER A DIRECTORY'S SYNC"

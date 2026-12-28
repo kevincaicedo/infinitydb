@@ -5,7 +5,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use inf_foundation::grants::{DirectoryPayload, GrantDirectory};
-use inf_log::blob::{Batch, ExtentId};
+use inf_log::blob::{Batch, ExtentId, Name, Unnamed};
 use inf_log::fs::SegmentFs;
 use inf_log::fs::sim::SimDisk;
 
@@ -136,29 +136,67 @@ fn a_directorys_sync_names_the_units_opened_before_its_push() {
     }
 }
 
-/// Every directory that owes a sync has it pushed in one pass, and its end is
-/// the units' of its own namespace.
+/// Every directory that owes a sync has it pushed in one pass.
 #[test]
-fn one_pass_pushes_each_owed_sync_and_its_end_names_the_units_under_it() {
+fn one_pass_pushes_each_owed_sync() {
     let mut rig = Rig::new();
     rig.attach();
     let first = rig.pos;
     let (_, writer) = GrantDirectory::new(DirectoryPayload::try_new().expect("allocates"));
     rig.pos = writer.positions().nth(9).expect("sixty-four positions");
     rig.attach();
+    let slots: Vec<_> = rig.issued().iter().map(|(_, token)| token.slot() as usize).collect();
+    assert_eq!(slots, [first.index(), rig.pos.index()], "both in one pass");
+}
+
+/// An extent's name is in `cold/`: the sync of the shard's directory or of
+/// `ns-N`, ended while its unit is out, proves nothing of it, and `cold/`'s own
+/// does.
+#[test]
+fn the_sync_of_a_directory_above_cold_names_no_extent() {
+    let mut rig = Rig::new();
+    rig.attach();
     let extent = ExtentPlan::new(NS, ExtentId(1), 100).expect("legal");
     let unit = rig.extents.units.open(extent).expect("a free unit");
     let ended = |rig: &mut Rig, event| rig.extents.units.ended(unit, event).expect("it was out");
     assert_eq!(ended(&mut rig, UnitEvent::Opened { fd: 9 }), UnitEffect::Write { fd: 9 });
-    let pushed = rig.issued();
-    let slots: Vec<_> = pushed.iter().map(|(_, token)| token.slot() as usize).collect();
-    assert_eq!(slots, [first.index(), rig.pos.index()], "both in one pass");
-    rig.extents.synced(pushed[0].1);
     let state = &mut rig.extents.units.units[unit.slot() as usize].state;
     *state = mem::replace(state, UnitState::Free).push_write(Batch::Last).expect("owed");
+    for above in ["the shard's directory", "ns-N"] {
+        let (_, token) = rig.issued()[0];
+        rig.extents.synced(token);
+        let UnitState::Writing { name, .. } = &rig.extents.units.units[0].state else {
+            panic!("the unit writes");
+        };
+        assert_eq!(*name, Name::Not(Unnamed::Owed), "NAMED BY THE SYNC OF {above}");
+    }
+    let (_, token) = rig.issued()[0];
+    rig.extents.synced(token);
     assert_eq!(ended(&mut rig, UnitEvent::Write(Ok(()))), UnitEffect::Nothing);
     assert_eq!(ended(&mut rig, UnitEvent::Barrier(Ok(()))), UnitEffect::Close { fd: 9 });
-    assert_eq!(ended(&mut rig, UnitEvent::Closed), UnitEffect::Publish, "its name is durable");
+    assert_eq!(ended(&mut rig, UnitEvent::Closed), UnitEffect::Publish, "cold/'s sync names it");
+}
+
+/// The names are owed from the attach to the second sync's end, at every
+/// position that has them so, whether an extent was made or none.
+#[test]
+fn a_directorys_names_are_owed_until_each_attachs_second_sync_ended() {
+    let mut rig = Rig::new();
+    assert!(!rig.extents.names_owed());
+    rig.attach();
+    let (_, shard) = rig.issued()[0];
+    let (_, writer) = GrantDirectory::new(DirectoryPayload::try_new().expect("allocates"));
+    rig.pos = writer.positions().nth(9).expect("sixty-four positions");
+    rig.attach();
+    rig.extents.synced(shard);
+    let pushed = rig.issued();
+    rig.extents.synced(pushed[0].1);
+    assert!(rig.extents.names_owed(), "the first has its names and the second has none");
+    rig.extents.synced(pushed[1].1);
+    let second = rig.issued();
+    assert!(rig.extents.names_owed());
+    second.iter().for_each(|(_, token)| rig.extents.synced(*token));
+    assert!(!rig.extents.names_owed(), "cold/'s own sync is none of them");
 }
 
 /// Sixteen are out at most, and a completion of another use ends nothing.

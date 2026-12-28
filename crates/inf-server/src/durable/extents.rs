@@ -9,8 +9,10 @@
 //! is attached, `ns-N` in the shard's and `cold` in `ns-N`, and three syncs are
 //! owed for it, one at a time: the shard's directory, `ns-N`, `cold/`. The first
 //! two are asked once a life. Until they ended, a power cut may take the whole
-//! directory, so a frame that may name an extent under it is not sealed
-//! ([`Extents::names_awaited`]).
+//! directory, so nothing that names a file under it is made durable: no frame
+//! that may name an extent is sealed ([`Extents::names_awaited`]), and no
+//! checkpoint's unit, which lists the tier files, is staged
+//! ([`Extents::names_owed`]).
 
 use core::mem;
 
@@ -199,7 +201,9 @@ impl<File: SegmentFile> DirSync<File> {
 enum DirState<File> {
     /// No sync is out; one may be owed.
     Idle(Option<DirSync<File>>),
-    Syncing(DirSync<File>, Covered),
+    /// One is, with the marks it lands: `cold/`'s own sync alone names an
+    /// extent, and the other two have none.
+    Syncing(DirSync<File>, Option<Covered>),
 }
 
 struct NsDir<File> {
@@ -222,15 +226,17 @@ pub(crate) struct Extents<File> {
     dirs: [NsDir<File>; POSITIONS],
     /// The positions that owe a sync, bit `p` for position `p`.
     owed: u64,
-    /// The positions with an extent made before its directory's own names were
-    /// durable.
+    /// The positions whose directory a power cut may still take: neither of its
+    /// own two names is durable before the attach's second sync ended.
+    unnamed: u64,
+    /// Those of them with an extent made under it.
     awaited: u64,
 }
 
 impl<File: SegmentFile> Extents<File> {
     pub(crate) fn new() -> Extents<File> {
         let dirs = core::array::from_fn(|_| NsDir { syncs: 0, state: DirState::Idle(None) });
-        Extents { units: BlobUnits::new(), dirs, owed: 0, awaited: 0 }
+        Extents { units: BlobUnits::new(), dirs, owed: 0, unnamed: 0, awaited: 0 }
     }
 
     /// A namespace is attached: its three syncs are owed from here.
@@ -247,7 +253,9 @@ impl<File: SegmentFile> Extents<File> {
         } else {
             Step::Shard { shard, ns }
         };
-        *state = DirState::Idle(Some(DirSync { step, out }));
+        let sync = DirSync { step, out };
+        self.unnamed |= u64::from(sync.owes_names()) << pos.index();
+        *state = DirState::Idle(Some(sync));
         self.owed |= 1 << pos.index();
     }
 
@@ -265,7 +273,10 @@ impl<File: SegmentFile> Extents<File> {
                     // Canary: a directory's sync beside its own.
                     #[cfg(inf_canary_dir_sync_twice)]
                     push(IoOp::DirSync { fd: sync.dir(), token });
-                    let covered = self.units.sync_pushed(sync.out.ns);
+                    let covered = match sync.step {
+                        Step::Shard { .. } | Step::Namespace { .. } => None,
+                        Step::Cold => Some(self.units.sync_pushed(sync.out.ns)),
+                    };
                     dir.state = DirState::Syncing(sync, covered);
                 }
                 other @ (DirState::Idle(None) | DirState::Syncing(..)) => {
@@ -285,10 +296,13 @@ impl<File: SegmentFile> Extents<File> {
         else {
             unreachable!("a directory's sync ended with none out");
         };
-        self.units.sync_landed(covered);
+        if let Some(covered) = covered {
+            self.units.sync_landed(covered);
+        }
         let next = sync.next();
         if !next.as_ref().is_some_and(DirSync::owes_names) {
-            self.awaited &= !(1 << at);
+            self.unnamed &= !(1 << at);
+            self.awaited &= self.unnamed;
         }
         self.owed |= u64::from(next.is_some()) << at;
         dir.state = DirState::Idle(next);
@@ -296,17 +310,20 @@ impl<File: SegmentFile> Extents<File> {
 
     /// An extent was made under `pos`'s directory, its record to be staged.
     pub(crate) fn note_extent(&mut self, pos: GrantPos) {
-        let sync = match &self.dirs[pos.index()].state {
-            DirState::Idle(sync) => sync.as_ref(),
-            DirState::Syncing(sync, _) => Some(sync),
-        };
-        self.awaited |= u64::from(sync.is_some_and(DirSync::owes_names)) << pos.index();
+        self.awaited |= self.unnamed & (1 << pos.index());
     }
 
     /// Whether the staged frame may name an extent whose directory a power cut
     /// may take: it is not sealed until the syncs ended.
     pub(crate) fn names_awaited(&self) -> bool {
         self.awaited != 0
+    }
+
+    /// Whether a power cut may take the directory of any namespace attached
+    /// here, with every tier file in it: a checkpoint's unit lists those files
+    /// and is not staged until the syncs ended.
+    pub(crate) fn names_owed(&self) -> bool {
+        self.unnamed != 0
     }
 
     /// Units not free, and directories with a sync owed or in the driver.
