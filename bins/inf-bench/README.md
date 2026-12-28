@@ -42,7 +42,8 @@ headline). Deterministic from `--seed` (op-stream checksums +
 `--verify-seed` assert + a DBSIZE-integrity loader). Tiered rows need the
 tiered command wiring; a build without it drops to harness-validation mode
 with the tiered split named-absent. `--attach-port`/`--ns`/`--skip-fill`
-drive an already-running node (long-running soak legs).
+drive an already-running node (long-running soak legs), whose file the report
+calls `not judged`, since this run did not start it.
 
 ### `env-check`
 
@@ -153,6 +154,7 @@ Common flags:
 --replicates N      --duration S        --cells N
 --reference-box     --unsafe-env        --allow-dirty   --skip-fill
 --infinityd-bin P   --redis-bin P       --artifacts-root DIR
+--baseline-bin P    # m1, m2, m4: the build beside it
 # m1 sizing:
 --storm-keys N      --flushall-keys N   --fill-keys N
 --maxmemory-mb N    --subs N            --sub-channels N
@@ -163,7 +165,9 @@ Common flags:
 Example (full reference-box M1 campaign):
 
 ```bash
-inf-bench gate-run m1 --reference-box --with-zipfian \
+./scripts/release-build.sh target/release-files/m1
+./target/release/inf-bench gate-run m1 --reference-box --with-zipfian \
+  --infinityd-bin target/release-files/m1/infinityd \
   --storm-keys 1000000 --flushall-keys 50000000 --fill-keys 10000000 \
   --maxmemory-mb 4096 --subs 100000 --sub-channels 50
 ```
@@ -395,6 +399,37 @@ fails `env-check` (which includes every dev laptop) is labeled
 `DEV-TIER`/non-binding in the report; `--unsafe-env` lets such a run proceed
 but stamps it non-citation-grade. macOS runs validate plumbing only.
 
+### The node of a binding run
+
+A published number is read on the file a user downloads: the `infinityd` of a
+directory that `scripts/release-build.sh` wrote, or of an unpacked release. The
+harness judges `--infinityd-bin` and `--baseline-bin` by the `MANIFEST` beside
+each, and the report's head says what it read: the release's commit, sum and
+C library, or `node: native build, not the release's`, with the reason. A node
+that `--attach-port` names is `not judged`, and a variable that moves a node from
+outside its file has a line of its own.
+
+No number is published that was read on another file than the release's. What
+makes a file another one:
+
+- a SHA-256 that is not the manifest's, no manifest, or another name than
+  `infinityd`;
+- a `-dirty` commit or recipe, and pins other than the `Dockerfile`'s that this
+  harness was built with;
+- a loader that is not glibc's for this box's architecture.
+
+`GLIBC_TUNABLES`, and any `LD_*`, `MALLOC_*` or `INF_URING_*`, move a node from
+outside its file. `cargo run` sets `LD_LIBRARY_PATH`: start
+`target/release/inf-bench` itself.
+
+The release's file is read again before each start, in every run: one that a
+build has replaced since the head was written ends the run.
+
+`--source <checkout>` of the script builds an older commit's baseline.
+`boot-storm`, `fork-cost`, `idle-resident` and `scan-storm` know no
+`--reference-box`, so they never bind. A script that starts its node itself asks
+`inf-bench env-check --node <file>`, whose row `release-node` is the same judge.
+
 ## Reference-box requirements
 
 `env-check` (and therefore `gate-run` without `--unsafe-env`) requires:
@@ -405,9 +440,10 @@ but stamps it non-citation-grade. macOS runs validate plumbing only.
 | `cpufreq-governor` | every CPU `performance` | `cpupower frequency-set -g performance` |
 | `cpufreq-epp` | every CPU `energy_performance_preference=performance` | write `performance` to each `…/cpufreq/energy_performance_preference` |
 | `thermal-throttle` | zero `core/package_throttle_count` events during the run | adequate cooling; disable turbo for stability |
+| `release-node`, with `--node FILE` | FILE is the `infinityd` of a clean `scripts/release-build.sh` directory, and no variable moves its libc | the line says what it read and what it wants |
 | `foreign-load` | for 3 s before the rows, and in one of three reads of 3 s after them, no other thread bound to a cell's CPU or its hyperthread sibling, and at most 0.5 CPUs' time taken by all other processes together | stop what the line names; `--pin-start` and `--pin-stride` say where the cells run |
 
-A run that passes all five is "reference-box tier" and may bind a milestone
+A run that passes all of them is "reference-box tier" and may bind a milestone
 verdict; any other run is `DEV-TIER`/non-binding.
 
 ## What this tool deliberately is not

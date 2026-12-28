@@ -30,8 +30,9 @@ use std::io::{Read as _, Write as _};
 
 use super::{Bar, PRICES, Row, Session, Verdict};
 use crate::cli::Flags;
-use crate::forkcost::sha256;
 use crate::gates::Gate;
+use crate::node::NodeFile;
+use crate::node::sha256;
 
 /// The passes an exit asks of each row.
 pub(super) const ASKED: usize = 3;
@@ -233,7 +234,7 @@ pub(super) struct Book {
 }
 
 impl Book {
-    pub(super) fn open(flags: &Flags, infinityd: &str) -> Result<Book, String> {
+    pub(super) fn open(flags: &Flags, infinityd: &NodeFile) -> Result<Book, String> {
         let path = flags.get("price-log").ok_or(
             "--only-s17's writes need --price-log FILE: what the earlier passes read, an empty \
              file before the first",
@@ -242,7 +243,10 @@ impl Book {
             Book::locked(path).map_err(|why| format!("--price-log {path}: {why}"))?;
         let harness = std::env::current_exe().map_err(|e| format!("this binary: {e}"))?;
         let half = |path: &str| sha256(path).map(|digest| digest[..32].to_owned());
-        let now = Binaries { server: half(infinityd)?, harness: half(&harness.to_string_lossy())? };
+        let now = Binaries {
+            server: half(infinityd.path())?,
+            harness: half(&harness.to_string_lossy())?,
+        };
         Ok(Book { path: path.to_owned(), _lock: lock, entries, now })
     }
 

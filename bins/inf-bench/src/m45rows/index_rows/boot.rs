@@ -385,7 +385,7 @@ mod tests {
     fn read(boots: &[Boot]) -> Verdict {
         let run = Run {
             flags: &Flags::parse(&[], &[], &[]).expect("no flag"),
-            infinityd: "",
+            infinityd: &crate::node::NodeFile::for_test(""),
             data_root: "",
             gates: &[],
             size: &PASS,

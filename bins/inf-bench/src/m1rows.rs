@@ -25,6 +25,7 @@ use crate::gaterun::{
     sum_field,
 };
 use crate::load::{LoadSpec, render, run_checked as run_load};
+use crate::node::RunNodes;
 use crate::resp::{connect, encode_command, request};
 
 mod empty_node;
@@ -132,9 +133,10 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
     let maxmemory_mb: u64 = flags.u64_or("maxmemory-mb", 256)?;
     let subs: usize = flags.usize_or("subs", 512)?;
     let sub_channels: usize = flags.usize_or("sub-channels", 50)?;
-    let infinityd = flags.str_or("infinityd-bin", &crate::cli::default_infinityd_bin());
+    let nodes = RunNodes::of(flags)?;
+    let infinityd = &nodes.candidate;
     let redis_bin = flags.str_or("redis-bin", "redis-server");
-    let reference_box = flags.bool("reference-box");
+    let reference_box = nodes.reference_box;
 
     // Its nodes run where the scheduler puts them: the row of a pinned one runs alone.
     let subscribed_only = flags.bool("only-subscribed-commands");
@@ -149,13 +151,13 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
     }
 
     if subscribed_only {
-        subscribed_commands::run(flags, &mut m, &infinityd, (replicates, duration))?;
+        subscribed_commands::run(flags, &mut m, &nodes, (replicates, duration))?;
         return finish_report(
             "m1",
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!("cells: 1 · replicates: {replicates} · subscribed commands only"),
         );
@@ -163,14 +165,14 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
 
     // The empty-node rows run first, before any fill leaves dirty
     // writeback on the device the durable legs boot from.
-    empty_node::run(flags, &gates_list, &mut m, &infinityd, cells, reference_box)?;
+    empty_node::run(flags, &gates_list, &mut m, infinityd, cells, reference_box)?;
     if flags.bool("only-empty-node") {
         return finish_report(
             "m1",
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!("cells: {cells} · replicates: {replicates} · empty-node rows only"),
         );
@@ -180,7 +182,7 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
     // replicates; comparison against the M0 baseline artifact is a manual
     // A/B (the gate's source stays external).
     println!("\n== row: baseline pipelined ({duration}s × {replicates}) ==");
-    let server = spawn_infinityd(&infinityd, cells, &[])?;
+    let server = spawn_infinityd(infinityd, cells, &[])?;
     let mut base_ops: Vec<f64> = Vec::new();
     let mut base_p999: Vec<f64> = Vec::new();
     for rep in 0..replicates {
@@ -495,7 +497,7 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
         m.note("RSS fill leg skipped (--skip-fill)");
     } else {
         println!("\n== row: RSS @ {fill_keys} keys × (16 B, 64 B) vs Redis ==");
-        let ours = spawn_infinityd(&infinityd, cells, &[])?;
+        let ours = spawn_infinityd(infinityd, cells, &[])?;
         let fill = LoadSpec {
             port: ours.port,
             conns: 32,
@@ -549,7 +551,7 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
             cells: 1,
             window: 256,
         };
-        let parity = crate::zipfian::run_parity(&infinityd, &redis_bin, &params)?;
+        let parity = crate::zipfian::run_parity(infinityd, &redis_bin, &params)?;
         let pp = parity.pp_below();
         println!(
             "  InfinityDB {:.2}% vs Redis {:.2}% => {pp:+.2} pp below Redis",
@@ -569,7 +571,7 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
         &gates_list,
         &m,
         &env,
-        reference_box,
+        &nodes,
         &artifacts_root,
         &format!(
             "cells: {cells} · replicates: {replicates} · duration: {duration}s · storm: \

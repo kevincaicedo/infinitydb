@@ -40,6 +40,7 @@ use crate::cli::Flags;
 use crate::contention::PIN_STRIDE;
 use crate::forkcost::{generator_affinity, placement, thread_siblings};
 use crate::gaterun::{Measurements, median, spawn_serving};
+use crate::node::{NodeFile, RunNodes};
 use crate::resp::{connect, encode_command, reply_len, request};
 
 const SUBSCRIBERS: usize = 512;
@@ -182,7 +183,7 @@ fn publish(port: u16, over: &AtomicBool) -> Result<(), String> {
 }
 
 /// One leg on a fresh node of `bin`, its cell on CPU `pin`.
-fn leg(bin: &str, pin: Option<usize>, window: Duration) -> Result<Leg, String> {
+fn leg(bin: &NodeFile, pin: Option<usize>, window: Duration) -> Result<Leg, String> {
     let pin = pin.map(|cpu| cpu.to_string());
     let pinned: Vec<&str> = pin.iter().flat_map(|cpu| ["--pin-start", cpu.as_str()]).collect();
     let server = spawn_serving(bin, 1, &pinned)?;
@@ -291,7 +292,7 @@ fn judge(base: &[Leg], candidate: &[Leg], pinned: bool) -> Verdict {
 pub(super) fn run(
     flags: &Flags,
     m: &mut Measurements,
-    infinityd: &str,
+    nodes: &RunNodes,
     (replicates, duration): (usize, u64),
 ) -> Result<(), String> {
     println!("\n== row: {SUBSCRIBERS} subscribers' commands under one publisher, one cell ==");
@@ -304,7 +305,7 @@ pub(super) fn run(
         None => None,
     };
     let window = fixed_window(duration, WINDOW_S);
-    let mut read = |name: &str, bin: &str| -> Result<Leg, String> {
+    let mut read = |name: &str, bin: &NodeFile| -> Result<Leg, String> {
         let leg = leg(bin, pin, window)?;
         let line = format!(
             "{name}: {:.0} commands/s, {:.0} deliveries/s, the cell {:.2} cores, the generator \
@@ -318,8 +319,8 @@ pub(super) fn run(
         m.raw_section(&format!("subscribed commands {name}"), &line);
         Ok(leg)
     };
-    let Some(baseline) = flags.get("baseline-bin") else {
-        let leg = read("candidate", infinityd)?;
+    let Some(baseline) = &nodes.baseline else {
+        let leg = read("candidate", &nodes.candidate)?;
         m.set("loadgen:subscribed_commands_per_sec", leg.commands_per_s);
         m.set("loadgen:subscribed_deliveries_per_sec", leg.messages_per_s);
         match void(&leg) {
@@ -338,7 +339,7 @@ pub(super) fn run(
                     if first == replicate.is_multiple_of(2) {
                         base.push(read(&format!("base {replicate}"), baseline)?);
                     } else {
-                        candidate.push(read(&format!("candidate {replicate}"), infinityd)?);
+                        candidate.push(read(&format!("candidate {replicate}"), &nodes.candidate)?);
                     }
                     Ok(())
                 };

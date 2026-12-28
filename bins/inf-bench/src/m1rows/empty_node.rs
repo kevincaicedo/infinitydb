@@ -22,6 +22,7 @@ use crate::gaterun::{
     ProcSample, SourceValue, launch_infinityd, read_proc, serve,
 };
 use crate::gates::Gate;
+use crate::node::NodeFile;
 use crate::resident_delta::{Host, NoVerdictReason, preflight};
 
 #[cfg(test)]
@@ -165,7 +166,7 @@ enum Tier {
 }
 
 struct Context<'a> {
-    infinityd: &'a str,
+    infinityd: &'a NodeFile,
     replicates: usize,
     gates: &'a [Gate],
 }
@@ -177,7 +178,7 @@ pub(super) fn run(
     flags: &Flags,
     gates: &[Gate],
     m: &mut Measurements,
-    infinityd: &str,
+    infinityd: &NodeFile,
     cells: u16,
     reference_box: bool,
 ) -> Result<(), String> {
@@ -210,11 +211,7 @@ pub(super) fn run(
 }
 
 fn environment_notes(m: &mut Measurements, ctx: &Context<'_>, root: &Path, fstype: &str) {
-    let version = std::process::Command::new(ctx.infinityd)
-        .arg("--version")
-        .output()
-        .map_err(|e| e.to_string())
-        .map(|out| String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").to_string());
+    let version = ctx.infinityd.version();
     let thp = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
         .map(|text| text.trim().to_string());
     m.note(format!(
@@ -450,13 +447,13 @@ impl MemoryLeg {
 /// `empty_idle_rss`'s memory leg at the shipped defaults on `infinityd`:
 /// the one implementation gate-run m1's control legs and the `idle-resident`
 /// instrument both boot.
-pub(crate) fn idle_leg(infinityd: &str) -> Result<MemoryLeg, String> {
+pub(crate) fn idle_leg(infinityd: &NodeFile) -> Result<MemoryLeg, String> {
     memory_leg(infinityd, MemoryArm::Control)
 }
 
 /// Spawn → first `+PONG` → settle → window → INFO per cell → SIGKILL
 /// (memory-only: nothing to keep).
-fn memory_leg(infinityd: &str, arm: MemoryArm) -> Result<MemoryLeg, String> {
+fn memory_leg(infinityd: &NodeFile, arm: MemoryArm) -> Result<MemoryLeg, String> {
     let args = arm.args();
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let (mut guard, spawned_at) = launch_infinityd(infinityd, EMPTY_NODE_CELLS, &refs)?;

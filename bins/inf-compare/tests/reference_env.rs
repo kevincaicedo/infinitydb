@@ -7,6 +7,17 @@
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
+/// A script that this process may run at once. Its bytes are written by `cp`,
+/// never by this process: a child that the other test forks holds, until
+/// its own exec, each file that is open for writing here, and Linux refuses to
+/// run a program that is open for writing.
+fn script(path: &std::path::Path, text: &str) {
+    let source = path.with_extension("text");
+    std::fs::write(&source, text).unwrap();
+    let copied = std::process::Command::new("cp").arg(&source).arg(path).status().unwrap();
+    assert!(copied.success(), "copy {}", source.display());
+}
+
 #[test]
 fn missing_unexecutable_and_failed_checkers_refuse_before_launch_or_artifacts() {
     let root = std::env::temp_dir().join(format!("inf-compare-reference-{}", std::process::id()));
@@ -22,7 +33,7 @@ fn missing_unexecutable_and_failed_checkers_refuse_before_launch_or_artifacts() 
         [(None, "unavailable"), (Some(0o600), "unavailable"), (Some(0o700), "failed")]
     {
         if let Some(mode) = mode {
-            std::fs::write(&checker, "#!/bin/sh\nexit 7\n").unwrap();
+            script(&checker, "#!/bin/sh\nexit 7\n");
             std::fs::set_permissions(&checker, std::fs::Permissions::from_mode(mode)).unwrap();
         }
         let output = Command::new(&bin)

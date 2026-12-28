@@ -62,6 +62,7 @@ use crate::index_corpus::{
 };
 use crate::load::split_line;
 use crate::loop_histogram::LoadWindow;
+use crate::node::NodeFile;
 
 use super::ql_load::{Acked, PIPELINE, WriteLoad, WriteReport, fill};
 use super::ql_talk::{Order, Touched};
@@ -745,7 +746,7 @@ struct Node {
 impl Node {
     /// A node of `cells` pinned cells on a fresh directory, serving.
     fn launch(
-        infinityd: &str,
+        infinityd: &NodeFile,
         dir: &str,
         (cells, documents): (NonZeroUsize, u64),
         size: &'static Size,
@@ -770,7 +771,12 @@ impl Node {
     }
 
     /// The write row's node: its three namespaces.
-    fn up(infinityd: &str, dir: &str, size: &'static Size, log: &mut Log) -> Result<Node, String> {
+    fn up(
+        infinityd: &NodeFile,
+        dir: &str,
+        size: &'static Size,
+        log: &mut Log,
+    ) -> Result<Node, String> {
         let mut node = Node::launch(infinityd, dir, (CELLS, size.documents), size)?;
         for arm in [Arm::Zero, Arm::One, Arm::Four] {
             node.namespace(arm.namespace(), &FIELDS[..arm.indexes()], log)?;
@@ -1076,7 +1082,7 @@ struct Session {
 }
 
 fn write_session(
-    infinityd: &str,
+    infinityd: &NodeFile,
     dir: &str,
     gates: &[Gate],
     size: &'static Size,
@@ -1373,7 +1379,7 @@ impl Part {
 /// What every part of a run is given.
 struct Run<'a> {
     flags: &'a Flags,
-    infinityd: &'a str,
+    infinityd: &'a NodeFile,
     data_root: &'a str,
     gates: &'a [Gate],
     size: &'static Size,
@@ -1400,7 +1406,7 @@ impl Run<'_> {
 /// box, where it lets a row be cited.
 pub(super) fn index_rows(
     flags: &Flags,
-    infinityd: &str,
+    infinityd: &NodeFile,
     data_root: &str,
     gates: &[Gate],
     citable: Option<&EnvGate>,
@@ -1595,7 +1601,7 @@ fn source(gate: &str) -> String {
 /// broken leg, a counter that did not move, or a planted red that read green.
 pub(super) fn smoke(
     flags: &Flags,
-    infinityd: &str,
+    infinityd: &NodeFile,
     data_root: &str,
     gates: &[Gate],
 ) -> Result<(), String> {

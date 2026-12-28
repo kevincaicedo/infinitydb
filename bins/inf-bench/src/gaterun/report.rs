@@ -3,6 +3,7 @@ use std::time::SystemTime;
 
 use super::{EnvFacts, EnvGate, Measurements, gates};
 use crate::envcheck::ProbeResult;
+use crate::node::RunNodes;
 
 struct Verdicts {
     table: String,
@@ -71,12 +72,12 @@ pub(crate) fn finish_report(
     gates: &[gates::Gate],
     m: &Measurements,
     env: &EnvGate,
-    reference_box: bool,
+    nodes: &RunNodes,
     artifacts_root: &str,
     header_facts: &str,
 ) -> Result<(), String> {
     let env = env.after_rows();
-    finish(milestone, gates, m, &env, reference_box, artifacts_root, header_facts)
+    finish(milestone, gates, m, &env, nodes, artifacts_root, header_facts)
 }
 
 /// Others beside the node after the rows fail the run; its figures are
@@ -86,7 +87,7 @@ pub(super) fn finish(
     gates: &[gates::Gate],
     m: &Measurements,
     env: &EnvFacts,
-    reference_box: bool,
+    nodes: &RunNodes,
     artifacts_root: &str,
     header_facts: &str,
 ) -> Result<(), String> {
@@ -99,7 +100,7 @@ pub(super) fn finish(
             unreported.join(", ")
         ));
     }
-    let verdicts = gate_verdicts(gates, m, reference_box);
+    let verdicts = gate_verdicts(gates, m, nodes.reference_box);
     let (generator_report, generator_error) = m.generator_verdict(milestone);
     let mut failures = m.failures.clone();
     failures.extend(generator_error);
@@ -120,10 +121,10 @@ pub(super) fn finish(
         .as_secs();
     let mut report = format!(
         "# {} gate-run report\n\ndate: {stamp} (unix) · {header_facts}\n\
-         env-check: {}\nforeign load after the rows: {after}\ntier: {}\n\n",
+         env-check: {}\nforeign load after the rows: {after}\n{}\n\n",
         milestone.to_uppercase(),
         if env.ok { "OK" } else { "FAILED (overridden — NOT citation-grade)" },
-        if reference_box { "reference-box (binding thresholds)" } else { "dev (non-binding)" },
+        nodes.tier("reference-box (binding thresholds)", "dev (non-binding)"),
     );
     report.push_str(&generator_report);
     if let Some(reason) = &error {

@@ -85,7 +85,7 @@ fn report(milestone: &str, measurements: &Measurements, reference: bool) -> (boo
         &[],
         measurements,
         &crate::gaterun::EnvFacts::quiet(),
-        reference,
+        &crate::node::RunNodes::for_test(reference),
         root.to_str().unwrap(),
         "probe test",
     );

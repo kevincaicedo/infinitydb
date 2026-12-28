@@ -185,8 +185,10 @@ Build and check the measured revision before starting load:
 git rev-parse HEAD
 git status --short
 rustc --version --verbose
-cargo build --locked --release -p infinityd -p inf-bench -p inf-compare -p inf
-./target/release/inf-bench env-check --pin-start 0
+cargo build --locked --release -p inf-bench -p inf-compare -p inf
+./scripts/release-build.sh "target/release-files/$(git rev-parse HEAD)"
+./target/release/inf-bench env-check --pin-start 0 \
+  --node "target/release-files/$(git rev-parse HEAD)/infinityd"
 ```
 
 For an A/B, build both declared revisions with the same toolchain/features

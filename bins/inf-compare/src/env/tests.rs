@@ -180,21 +180,33 @@ fn the_running_binary_searches_its_own_root_never_the_working_directory() {
     assert!(found.iter().all(|path| path.is_absolute()), "{found:?}");
 }
 
-#[test]
+/// A script that this process may run at once. Its bytes are written by `cp`,
+/// never by this process: a child that another test's thread forks holds, until
+/// its own exec, each file that is open for writing here, and Linux refuses to
+/// run a program that is open for writing.
 #[cfg(unix)]
+fn script(path: &std::path::Path, text: &str) {
+    let source = path.with_extension("text");
+    std::fs::write(&source, text).unwrap();
+    let copied = std::process::Command::new("cp").arg(&source).arg(path).status().unwrap();
+    assert!(copied.success(), "copy {}", source.display());
+}
+
+#[cfg(unix)]
+#[test]
 fn checker_execution_requires_an_executable_successful_process() {
     use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new("checker-status");
     let path = fixture.0.join("checker");
     assert_eq!(run_envcheck(std::slice::from_ref(&path)), (None, None));
-    std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+    script(&path, "#!/bin/sh\nexit 0\n");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let (detail, status) = run_envcheck(std::slice::from_ref(&path));
     assert_eq!(status, None);
     assert!(detail.unwrap().contains("failed to run"));
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(run_envcheck(std::slice::from_ref(&path)).1, Some(true));
-    std::fs::write(&path, "#!/bin/sh\nexit 7\n").unwrap();
+    script(&path, "#!/bin/sh\nexit 7\n");
     let (detail, status) = run_envcheck(&[path]);
     assert_eq!(status, Some(false));
     assert!(detail.unwrap().contains("exit 7"));

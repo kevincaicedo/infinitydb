@@ -54,6 +54,7 @@ mod m2rows;
 mod m45rows;
 mod m4rows;
 mod mixedaudit;
+mod node;
 mod resident_delta;
 mod resp;
 mod writeamp;
@@ -67,8 +68,10 @@ inf-bench — InfinityDB benchmark harness (M0)
 
 USAGE:
     inf-bench env-check [--allow-dirty] [--cells N] [--pin-start N] [--pin-stride N]
+                   [--node FILE]
                    (what else runs is read for 3 s; the pins are those of the
-                    node about to be measured)
+                    node about to be measured; --node also wants FILE to be the
+                    `infinityd` of a scripts/release-build.sh directory)
     inf-bench load --host H --port P [--threads N] [--conns-per-thread N] [--pipeline P]
                    [--duration SECS] [--mix SET:GET] [--keys N] [--key-prefix S]
                    [--value-size BYTES] [--seed N] [--out FILE.toml]
