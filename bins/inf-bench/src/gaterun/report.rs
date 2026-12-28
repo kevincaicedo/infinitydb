@@ -121,15 +121,10 @@ pub(super) fn finish(
         .as_secs();
     let mut report = format!(
         "# {} gate-run report\n\ndate: {stamp} (unix) · {header_facts}\n\
-         env-check: {}\nforeign load after the rows: {after}\ntier: {}\n{}\n\n",
+         env-check: {}\nforeign load after the rows: {after}\n{}\n\n",
         milestone.to_uppercase(),
         if env.ok { "OK" } else { "FAILED (overridden — NOT citation-grade)" },
-        if nodes.reference_box {
-            "reference-box (binding thresholds)"
-        } else {
-            "dev (non-binding)"
-        },
-        nodes.lines(),
+        nodes.tier("reference-box (binding thresholds)", "dev (non-binding)"),
     );
     report.push_str(&generator_report);
     if let Some(reason) = &error {

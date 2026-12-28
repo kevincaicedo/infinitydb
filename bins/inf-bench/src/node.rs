@@ -77,6 +77,13 @@ impl RunNodes {
         Ok(nodes)
     }
 
+    /// A report head's tier, in the words of its verb, over [`Self::lines`]: one
+    /// text, so none says that it binds and leaves out what it was read on.
+    pub(crate) fn tier(&self, binding: &str, dev: &str) -> String {
+        let tier = if self.reference_box { binding } else { dev };
+        format!("tier: {tier}\n{}", self.lines())
+    }
+
     /// The report head's line for each file, and for an environment that moves
     /// them.
     pub(crate) fn lines(&self) -> String {

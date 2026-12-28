@@ -88,8 +88,8 @@ OPTIONS (run):
     --redis-no-auto-rewrite         # diagnostic only: Redis auto-aof-rewrite-percentage 0
 
   Placement:
-    --infinityd-bin FILE            # the InfinityDB node; --reference-box wants a release's
-                                    # own; default: the build beside this program
+    --infinityd-bin FILE            # the InfinityDB node, by default the build beside this
+                                    # program; a published number is read on a release's
     --docker        # run servers in containers; generator stays on host
     --attach        redis=127.0.0.1:6379,dragonfly=...   # use running servers, skip launch
     --port-base     N               # launched legs get N, N+1, ...; default: 7000

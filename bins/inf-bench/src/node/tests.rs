@@ -320,6 +320,14 @@ fn a_report_names_an_environment_that_moves_its_node() {
     assert!(lines[1].starts_with("node environment: INF_URING_FORCE_DEGRADED set"), "{moved}");
 }
 
+/// The tier's word and the file's are one text, which every report's head takes.
+#[test]
+fn a_report_binds_by_its_flag_alone_and_names_its_node() {
+    let head = |reference_box| RunNodes::for_test(reference_box).tier("binds", "does not");
+    assert_eq!(head(true), format!("tier: binds\nnode: {NATIVE} (a test)"));
+    assert_eq!(head(false), format!("tier: does not\nnode: {NATIVE} (a test)"));
+}
+
 /// Which file an attached node runs is not known: it is not called a native
 /// build, since a soak's is the release's.
 #[test]

@@ -616,13 +616,12 @@ pub fn cmd_mixed_audit(args: &[String]) -> Result<(), String> {
     push("# M4-S20 mixed-node coexistence audit");
     push("");
     push(&format!(
-        "- date: {stamp} (unix) · tier: **{}** · env-check: {}",
-        if reference_box { "reference-box (binding)" } else { "dev (non-binding)" },
+        "- date: {stamp} (unix) · env-check: {}",
         if env_ok { "pass" } else { "FAILED (recorded, non-citable)" },
     ));
     let version = infinityd.version().unwrap_or_else(|e| format!("unreadable ({e})"));
     push(&format!("- server: {version} · {cells} cells · pin-start {pin_start}"));
-    push(&format!("- {}", nodes.lines()));
+    push(&format!("- {}", nodes.tier("reference-box (binding)", "dev (non-binding)")));
     push(&format!(
         "- loadgen cpus_allowed: {} (server cells pinned from {pin_start}; a loadgen set \
          overlapping the cell cpus invalidates the run — the C5 lesson)",

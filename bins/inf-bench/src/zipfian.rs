@@ -291,7 +291,6 @@ pub fn cmd_zipfian(args: &[String]) -> Result<(), String> {
     let infinityd = &nodes.candidate;
     let redis_bin = flags.str_or("redis-bin", "redis-server");
     let artifacts_root = flags.str_or("artifacts-root", ".artifacts/m1");
-    let reference_box = nodes.reference_box;
 
     if keyspace == 0 || keyspace > u64::from(u32::MAX) {
         return Err("--keyspace must be in 1..=4294967295".into());
@@ -312,9 +311,9 @@ pub fn cmd_zipfian(args: &[String]) -> Result<(), String> {
         window,
     };
 
-    let tier = if reference_box { "reference-box" } else { "DEV-TIER (indicative)" };
+    let tier = nodes.tier("reference-box", "DEV-TIER (indicative)");
     println!(
-        "zipfian LFU parity [{tier}]: keyspace {keyspace}, θ={theta}, maxmemory {maxmemory_mb} \
+        "{tier}\nzipfian LFU parity: keyspace {keyspace}, θ={theta}, maxmemory {maxmemory_mb} \
         MiB, \
          {warmup} warmup + {ops} measured ops, {cells} cell(s)"
     );
@@ -334,10 +333,9 @@ pub fn cmd_zipfian(args: &[String]) -> Result<(), String> {
     let stamp = unix_stamp();
     let dir = format!("{artifacts_root}/{stamp}-zipfian");
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {dir}: {e}"))?;
-    let node = nodes.lines();
     let report = format!(
         "# zipfian LFU hit-rate parity\n\n\
-         tier: {tier}\n{node}\n\
+         {tier}\n\
          seed: {seed:#x} · keyspace: {keyspace} · theta: {theta} · maxmemory: {maxmemory_mb} MiB · \
          cells: {cells} · value: {value_size} B · ops: {ops} (warmup {warmup})\n\n\
          | engine | policy | hits | measured | hit rate |\n\
