@@ -1845,6 +1845,7 @@ ordered_rows=(
   "inf_canary_extent_unit_free_at_close crate-test inf-log lib a_unit_ends_once_with_nothing_out_in_every_order a close was out"
   "inf_canary_extent_pair_reaped_half crate-test inf-log lib a_unit_ends_once_with_nothing_out_in_every_order a close beside an operation"
   "inf_canary_extent_name_any_sync crate-test inf-log lib a_unit_ends_once_with_nothing_out_in_every_order a receipt before its name's sync"
+  "inf_canary_extent_close_same_entry crate-test inf-sim/dst test:tier_ops an_extents_close_ends_an_entry_after_its_push an extent's close ended in its own entry"
   # A write the disk budget refused asks compaction for its bytes until they fit (ADR-0063 D2).
   # Planted, the refusal is forgotten at the next refresh, which leaves a few bytes to admit: the
   # table is refused for good beside its dead bytes.
