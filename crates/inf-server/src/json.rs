@@ -603,11 +603,27 @@ struct GetArgs<'a> {
 
 /// Which reply a `JSON.GET` asks for, a value of its parse (ADR-0229 D2):
 /// `Whole`, no path or exactly the one path `.`, is the document's own
-/// serialization, the one form a stream's emitter walks; `Paths` is a `$`
-/// path, a path below the root or several paths, each answered whole.
+/// serialization, the one form a stream's emitter walks; `Path` is one `$`
+/// path or path below the root and `Paths` several, each answered whole.
+/// One path is held in place: the common command keeps no list.
 enum GetForm<'a> {
     Whole,
+    Path(&'a [u8]),
     Paths(Vec<&'a [u8]>),
+}
+
+impl<'a> GetForm<'a> {
+    /// The form with one more path argument.
+    fn with(self, path: &'a [u8]) -> GetForm<'a> {
+        match self {
+            GetForm::Whole => GetForm::Path(path),
+            GetForm::Path(first) => GetForm::Paths(vec![first, path]),
+            GetForm::Paths(mut paths) => {
+                paths.push(path);
+                GetForm::Paths(paths)
+            }
+        }
+    }
 }
 
 /// The root's one legacy path: a `Whole` reply is its first match.
@@ -620,7 +636,7 @@ const GET_FORMAT_OPTIONS_BYTES_MAX: usize = inf_store::MAX_VAL_LEN;
 
 fn parse_get_args<'a>(argv: &'a (impl Argv + ?Sized)) -> Result<GetArgs<'a>, ReplyError<'a>> {
     let mut opts = SerializeOpts::default();
-    let mut paths: Vec<&[u8]> = Vec::new();
+    let mut form = GetForm::Whole;
     let mut i = 2;
     while i < argv.len() {
         let arg = argv.arg(i);
@@ -642,7 +658,7 @@ fn parse_get_args<'a>(argv: &'a (impl Argv + ?Sized)) -> Result<GetArgs<'a>, Rep
         } else if arg.eq_ignore_ascii_case(b"NOESCAPE") {
             i += 1; // Accepted and ignored (RedisJSON legacy no-op).
         } else {
-            paths.push(arg);
+            form = form.with(arg);
             i += 1;
         }
     }
@@ -651,11 +667,9 @@ fn parse_get_args<'a>(argv: &'a (impl Argv + ?Sized)) -> Result<GetArgs<'a>, Rep
     if options_bytes > GET_FORMAT_OPTIONS_BYTES_MAX {
         return Err(ReplyError::Line(REPLY_TOO_LARGE));
     }
-    let form = match paths.as_slice() {
-        [] => GetForm::Whole,
-        [path] if *path == WHOLE_PATH => GetForm::Whole,
-        _ => GetForm::Paths(paths),
-    };
+    if let GetForm::Path(WHOLE_PATH) = form {
+        form = GetForm::Whole;
+    }
     Ok(GetArgs { opts, form })
 }
 
@@ -678,18 +692,27 @@ fn get_build<'a>(
     reply: &mut JsonReply<'_, '_>,
 ) -> ReplyBuild<'a> {
     let args = parse_get_args(argv)?;
-    let paths: &[&[u8]] = match &args.form {
-        GetForm::Whole => &[WHOLE_PATH],
-        GetForm::Paths(paths) => paths,
-    };
-    // Compile every path before touching the store (cheap misses beat a
-    // half-evaluated command), collecting owned programs; a repeated filter
-    // path reads the VMs its first occurrence built (ADR-0246 D3).
-    let mut programs = CommandPaths::with_capacity(paths.len());
-    for &path in paths {
-        programs.add(path, || compile(store, cx, path))?;
+    match &args.form {
+        GetForm::Whole => get_one(WHOLE_PATH, &args, argv.arg(1), store, cx, now, reply),
+        GetForm::Path(path) => get_one(path, &args, argv.arg(1), store, cx, now, reply),
+        GetForm::Paths(paths) => get_many(paths, &args.opts, argv.arg(1), store, cx, now, reply),
     }
-    match open_stream(&args, store, argv.arg(1), cx, now) {
+}
+
+/// One path's reply, the value of its match set: the common `JSON.GET`. Its
+/// one program stands on the stack, and no list is made for it.
+fn get_one<'a>(
+    path: &'a [u8],
+    args: &GetArgs<'_>,
+    key: &[u8],
+    store: &mut StoreMut<'_>,
+    cx: &ConnCx,
+    now: Nanos,
+    reply: &mut JsonReply<'_, '_>,
+) -> ReplyBuild<'a> {
+    // Compiled before the store is touched: a refused path reads nothing.
+    let mut program = compile(store, cx, path)?;
+    match open_stream(args, store, key, cx, now) {
         Some(WholeOpen::Opened) => return Ok(()),
         Some(WholeOpen::Refused) => {
             return Err(ReplyError::Line(Refusal::CapacityBusy(Domain::Reply).render()).into());
@@ -697,23 +720,48 @@ fn get_build<'a>(
         Some(WholeOpen::Inline) | None => {}
     }
     let limits = eval_limits(store);
-    let Some(read) = read_doc(store, argv.arg(1), now)? else {
+    let Some(read) = read_doc(store, key, now)? else {
+        return Ok(reply.null()?);
+    };
+    let evaluation = program.eval(read.root, &limits, reply.meter())?;
+    let Some(tree) = path_reply(&program, evaluation) else {
+        return Err(ReplyError::PathMissing(path).into());
+    };
+    reply.reply_tree(&tree, &args.opts)
+}
+
+/// Several paths' reply: an object of each path's match set, keyed by the
+/// path texts. No stream opens for it: its form is never the whole document.
+fn get_many<'a>(
+    paths: &[&'a [u8]],
+    opts: &SerializeOpts<'_>,
+    key: &[u8],
+    store: &mut StoreMut<'_>,
+    cx: &ConnCx,
+    now: Nanos,
+    reply: &mut JsonReply<'_, '_>,
+) -> ReplyBuild<'a> {
+    // Compile every path before touching the store (cheap misses beat a
+    // half-evaluated command), collecting owned programs; a repeated filter
+    // path reads the VMs its first occurrence built (ADR-0246 D3).
+    let mut programs = CommandPaths::with_capacity(paths.len());
+    for &path in paths {
+        programs.add(path, || compile(store, cx, path))?;
+    }
+    let limits = eval_limits(store);
+    let Some(read) = read_doc(store, key, now)? else {
         return Ok(reply.null()?);
     };
     let mut members: Vec<(&[u8], Reply<'_>)> = Vec::with_capacity(paths.len());
-    for (at, path) in paths.iter().enumerate() {
+    for (at, &path) in paths.iter().enumerate() {
         let program = programs.argument(at);
         let evaluation = program.eval(read.root, &limits, reply.meter())?;
         let Some(tree) = path_reply(program, evaluation) else {
             return Err(ReplyError::PathMissing(path).into());
         };
-        members.push((*path, tree));
+        members.push((path, tree));
     }
-    let tree = match members.len() {
-        1 => members.swap_remove(0).1,
-        _ => Reply::Object(members),
-    };
-    reply.reply_tree(&tree, &args.opts)
+    reply.reply_tree(&Reply::Object(members), opts)
 }
 
 /// The stream a remote `JSON.GET` opens on its owner (ADR-0229 D2, D5):
@@ -736,8 +784,10 @@ fn open_stream(
     match args.form {
         GetForm::Whole if eager => None,
         GetForm::Whole => Some(mark.open_whole(store, key, &args.opts, now)),
-        GetForm::Paths(_) if ignored => Some(mark.open_whole(store, key, &args.opts, now)),
-        GetForm::Paths(_) => None,
+        GetForm::Path(_) | GetForm::Paths(_) if ignored => {
+            Some(mark.open_whole(store, key, &args.opts, now))
+        }
+        GetForm::Path(_) | GetForm::Paths(_) => None,
     }
 }
 
@@ -2181,20 +2231,21 @@ mod tests {
     use inf_wire::Protocol;
 
     /// The form is a value of the parse: no path or exactly the one path
-    /// `.` is `Whole`; a `$` path, a path below the root and several paths,
-    /// the root's twice included, are `Paths`.
+    /// `.` is `Whole`; one `$` path or path below the root is `Path`, and
+    /// several paths, the root's twice included, are `Paths`.
     #[test]
     fn get_form_is_whole_for_no_path_or_the_one_root_path() {
         let form = |argv: &[&[u8]]| match parse_get_args(argv) {
             Ok(GetArgs { form: GetForm::Whole, .. }) => "whole",
+            Ok(GetArgs { form: GetForm::Path(_), .. }) => "path",
             Ok(GetArgs { form: GetForm::Paths(_), .. }) => "paths",
             Err(_) => "refused",
         };
         assert_eq!(form(&[b"JSON.GET", b"k"]), "whole");
         assert_eq!(form(&[b"JSON.GET", b"k", b"."]), "whole");
         assert_eq!(form(&[b"JSON.GET", b"k", b"INDENT", b"  ", b"NOESCAPE", b"."]), "whole");
-        assert_eq!(form(&[b"JSON.GET", b"k", b"$"]), "paths");
-        assert_eq!(form(&[b"JSON.GET", b"k", b".a"]), "paths");
+        assert_eq!(form(&[b"JSON.GET", b"k", b"$"]), "path");
+        assert_eq!(form(&[b"JSON.GET", b"k", b".a"]), "path");
         assert_eq!(form(&[b"JSON.GET", b"k", b".", b"."]), "paths");
         assert_eq!(form(&[b"JSON.GET", b"k", b"INDENT"]), "refused");
     }
