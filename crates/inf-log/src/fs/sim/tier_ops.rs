@@ -14,7 +14,9 @@
 //! kernel reports the error once and its buffers read clean, so a later sync
 //! answers `Ok` and has written none of them. They stay in the OS view and a
 //! cut loses them, whichever call made them and whichever syncs again. A
-//! directory made in it is such a name, lost with all it holds.
+//! directory made in it is such a name, lost with all it holds. The disk is
+//! harsher here than ext4 with a journal, XFS and btrfs: a commit that fails
+//! ends each of them, and no later change is taken until it is mounted again.
 
 use std::io;
 use std::os::fd::RawFd;

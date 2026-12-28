@@ -16,8 +16,9 @@ use std::os::fd::RawFd;
 ///
 /// Its number is a driver's to read, `clippy.toml` holding every other reader
 /// off: a number that reaches a file's operation is synced for its data alone.
-/// Made of a file's descriptor it asks more of the device than the file needs
-/// and loses nothing, so making one is open to every filesystem of the seam.
+/// Made of a file's descriptor it loses none of the file's bytes, whose sync is
+/// then a full one, but a kernel answers `Ok` and promises no name: the one that
+/// `SegmentDir` hands out is of a directory the seam opened.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct DirFd(RawFd);
 

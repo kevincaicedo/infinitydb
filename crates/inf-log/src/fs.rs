@@ -470,9 +470,9 @@ pub trait SegmentFile {
 
 /// A directory open for its sync alone: the handle an operation in flight
 /// needs to stay open, and the descriptor that operation names. It has no
-/// blocking sync, which [`SegmentFs::sync_dir`] is, and it hands its file to
-/// nobody, so a name's barrier is asked by a [`DirFd`] or not at all
-/// (ADR-0261 D1).
+/// blocking sync, which [`SegmentFs::sync_dir`] is, and it hands its file to a
+/// wrapping filesystem alone ([`map`](Self::map)), so a name's barrier is asked
+/// by a [`DirFd`] or not at all (ADR-0261 D1).
 pub struct SegmentDir<File>(File);
 
 impl<File> SegmentDir<File> {

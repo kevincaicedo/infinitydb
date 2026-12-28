@@ -425,7 +425,9 @@ mod tests {
     /// The value a start stores in a `cold/` it found: the life that made the
     /// directory ended at the failed sync of the namespace's, the flush round's
     /// (ADR-0084 D4). The start's own sync answers `Ok` and proves nothing of
-    /// that name (ADR-0255 D8), and a power cut takes the value.
+    /// that name (ADR-0255 D8), and a power cut takes the value. A file system
+    /// that keeps a journal has ended by then and refuses the start; one that
+    /// keeps none may answer as this disk does.
     #[test]
     #[ignore = "a start takes the directory a failed sync left for durable once its own sync \
                 answers, so a cut takes the extents under it"]
