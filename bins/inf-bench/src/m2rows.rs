@@ -24,6 +24,7 @@ use crate::gaterun::{
     Measurements, PeakRssSampler, ServerGuard, attributed_bytes, env_gate, finish_report,
     load_gates, max_field, median, scrape_cells, spawn_infinityd, sum_field,
 };
+use crate::gates::Reader;
 use crate::load::{LoadSpec, render, run_checked as run_load};
 use crate::node::{NodeFile, RunNodes};
 use crate::resp::{connect, request};
@@ -899,6 +900,17 @@ const CARRIERS: [Carrier; 5] = {
     ]
 };
 
+/// The commands a `gate-run m2` covers, whose rows it owes (ADR-0132 A1).
+pub(crate) fn readers(flags: &Flags) -> Vec<Reader> {
+    if flags.bool("only-always") {
+        vec![Reader::M2Always]
+    } else if flags.bool("only-everysec") {
+        vec![Reader::M2Everysec]
+    } else {
+        vec![Reader::M2, Reader::M2Always, Reader::M2Everysec]
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "shape: orchestration script: linear rows, not branchy logic"
@@ -945,7 +957,7 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
     // filesystem refuses here (never a note the reader may miss).
     let root_fstype = crate::gaterun::admit_device_root(flags, &data_root, reference_box)?;
     sweep_stale_row_dirs(&data_root);
-    let mut m = Measurements::new();
+    let mut m = Measurements::owing(&readers(flags));
     m.note("generator scope: deterministic attribution fills measure memory, not capacity");
     if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");

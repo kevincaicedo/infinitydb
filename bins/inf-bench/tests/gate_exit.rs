@@ -58,6 +58,11 @@ impl Fixture {
     fn new(name: &str, source: &str, informational: bool) -> Self {
         let (threshold, comparator) =
             if source == "tripwire:loop_iter_p999_us" { (500, "<") } else { (1, "<=") };
+        // The one row of a run is its own: `m0`'s, or the always row's that reads its spawns.
+        let reader = match source {
+            "tripwire:spawn_retries" => "gate-run m2 --only-always",
+            _ => "gate-run m0",
+        };
         let root =
             std::env::temp_dir().join(format!("inf-bench-gate-{}-{name}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
@@ -72,7 +77,7 @@ impl Fixture {
                 "[[gate]]\nid = \"probe\"\nname = \"probe\"\nthreshold = {threshold}\n\
              comparator = \"{comparator}\"\n\
              tier = \"linux-reference-box\"\nsource = \"{source}\"\n\
-             informational = {informational}\n"
+             reader = \"{reader}\"\ninformational = {informational}\n"
             ),
         )
         .unwrap();

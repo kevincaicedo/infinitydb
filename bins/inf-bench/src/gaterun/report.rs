@@ -9,6 +9,8 @@ struct Verdicts {
     table: String,
     missing: Vec<String>,
     failed: Vec<String>,
+    /// Rows that other commands read and that this run has no value of.
+    others: usize,
 }
 
 impl Verdicts {
@@ -30,11 +32,16 @@ fn gate_verdicts(gates: &[gates::Gate], m: &Measurements, reference_box: bool) -
         table: "\n| gate | threshold | measured | verdict |\n|---|---|---|---|\n".into(),
         missing: Vec::new(),
         failed: Vec::new(),
+        others: 0,
     };
     println!("\n== gate verdicts ==");
     for gate in gates {
         let measured = m.measured(gate.source.as_str()).filter(|v| v.is_finite());
         let (value, verdict) = match measured {
+            None if !m.owes(gate) => {
+                result.others += 1;
+                ("—".into(), format!("not this verb's ({})", gate.reader.command()))
+            }
             None if gate.informational => ("—".into(), "UNMEASURED (informational)".into()),
             None => {
                 result.missing.push(format!("{} ({})", gate.id, gate.source));
@@ -65,7 +72,8 @@ fn gate_verdicts(gates: &[gates::Gate], m: &Measurements, reference_box: bool) -
     result
 }
 
-/// Missing STOP measurements and operational failures fail in every tier.
+/// A row that this run owes and did not measure, and an operational failure,
+/// fail it in every tier; another command's row moves nothing (ADR-0132 A1).
 /// Missing write-amplification dispositions refuse before writing any file.
 pub(crate) fn finish_report(
     milestone: &str,
@@ -130,7 +138,12 @@ pub(super) fn finish(
     if let Some(reason) = &error {
         report.push_str(&format!("**INCOMPLETE / FAILED — NOT citation-grade**\n\n{reason}\n\n"));
     } else {
-        report.push_str("status: COMPLETE — all required gate measurements present\n\n");
+        report.push_str(&format!(
+            "status: COMPLETE — every row this run owes is measured; {} of the file's {} rows are \
+             other commands' and are judged by none of this\n\n",
+            verdicts.others,
+            gates.len()
+        ));
     }
     report.push_str("notes:\n");
     for note in &m.notes {

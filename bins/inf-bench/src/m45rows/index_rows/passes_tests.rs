@@ -187,7 +187,7 @@ fn a_session_is_written_as_it_is_read_back() {
     let (mut book, path) = book("written", "# before the first pass\n");
     book.begin().expect("begun");
     let session = price_session([Verdict::Pass, Verdict::Unresolved], &[]);
-    let mut m = Measurements::new();
+    let mut m = Measurements::owing(crate::gates::Reader::ALL);
     book.end(&session, &gates).expect("ended");
     count(&session, &gates, Some(&book), &mut m).expect("counted");
     let told = m.notes.join("; ");
@@ -292,7 +292,7 @@ fn part(part: Part, text: &str, after: Option<&str>) -> (String, Measurements) {
     let gates = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/milestones/m4.5-gates.toml");
     let gates = crate::gates::load(gates).expect("the gates file");
     let (kept, path) = book(&format!("part-{}-{}", text.len(), after.is_some()), text);
-    let (mut kept, mut m) = (Some(kept), Measurements::new());
+    let (mut kept, mut m) = (Some(kept), Measurements::owing(crate::gates::Reader::ALL));
     let read = |_: &mut Log| {
         assert!(!text.contains("RED"), "a shut row was read");
         Ok(price_session([Verdict::Pass, Verdict::Red], &[]))
@@ -335,7 +335,7 @@ fn a_part_has_its_word_by_the_box_after_it() {
 /// A part that broke fails the run by its name, beside what its log holds.
 #[test]
 fn a_broken_part_is_told() {
-    let (mut log, mut m) = (Log::default(), Measurements::new());
+    let (mut log, mut m) = (Log::default(), Measurements::owing(crate::gates::Reader::ALL));
     log.note("a leg".into());
     log.note("another".into());
     let broken = |_: &mut Log| Err("the node ended".to_owned());
@@ -351,7 +351,7 @@ fn a_shut_row_is_told_and_its_neighbour_is_not_read() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/milestones/m4.5-gates.toml");
     let gates = crate::gates::load(path).expect("the gates file");
     let (mut open, path) = book("refused", "");
-    let mut m = Measurements::new();
+    let mut m = Measurements::owing(crate::gates::Reader::ALL);
     assert!(!refused(&open, &gates, &mut m));
     assert_eq!(m.failures(), [""; 0]);
     open.entries = history(&["b b RED"]);

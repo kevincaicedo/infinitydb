@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use crate::cli::Flags;
 use crate::contention::{self, MeasuredNode, PIN_STRIDE};
 use crate::envcheck;
-use crate::gates;
+use crate::gates::{self, Reader};
 use crate::load::{LoadSpec, render, run_checked as run_load};
 use crate::node::{NodeFile, RunNodes};
 use crate::resp::{connect, parse_info, request};
@@ -523,6 +523,10 @@ struct RowWriteAmp {
 }
 
 pub(crate) struct Measurements {
+    /// The commands this run covers: it owes their rows of the gates file and no
+    /// other's (ADR-0132 A1). Named when the run begins, so a leg that is lost
+    /// takes no row off the list.
+    readers: Vec<Reader>,
     pub(crate) values: BTreeMap<String, f64>,
     /// The empty-node rows' values. Its one writer consumes a row's proof,
     /// and [`measured`](Self::measured) reads those rows' sources only
@@ -537,8 +541,9 @@ pub(crate) struct Measurements {
 }
 
 impl Measurements {
-    pub(crate) fn new() -> Measurements {
+    pub(crate) fn owing(readers: &[Reader]) -> Measurements {
         Measurements {
+            readers: readers.to_vec(),
             values: BTreeMap::new(),
             empty_node: crate::m1rows::EmptyNodeValues::default(),
             notes: Vec::new(),
@@ -592,6 +597,11 @@ impl Measurements {
         }
     }
 
+    /// Whether this run is the one that reads `gate`.
+    pub(crate) fn owes(&self, gate: &gates::Gate) -> bool {
+        self.readers.contains(&gate.reader)
+    }
+
     pub(crate) fn note(&mut self, text: impl Into<String>) {
         self.notes.push(text.into());
     }
@@ -613,17 +623,20 @@ impl Measurements {
 /// Loads a milestone gates file via the usual relative-path candidates.
 ///
 /// `docs/milestones/` is the single authority for gate values, and its path
-/// from the workspace root is tried first. When that candidate fails to load
-/// for any reason, the `../` and `../../` forms are tried and the first error
-/// is discarded: from a crate/bin subdirectory they reach the workspace root;
-/// from the workspace root they leave the checkout, where a nested checkout
-/// can meet a second, silently drifting copy of the same file.
+/// from the workspace root is tried first; from a crate/bin subdirectory the
+/// `../` and `../../` forms reach it. A file that is there and does not parse
+/// stops the run: another copy is never read in its place. `--gates` names the
+/// one file to read.
 pub(crate) fn load_gates(flags: &Flags, milestone: &str) -> Result<Vec<gates::Gate>, String> {
-    let default = format!("docs/milestones/{milestone}-gates.toml");
-    let gates_path = flags.str_or("gates", &default);
-    gates::load(&gates_path)
-        .or_else(|_| gates::load(&format!("../docs/milestones/{milestone}-gates.toml")))
-        .or_else(|_| gates::load(&format!("../../docs/milestones/{milestone}-gates.toml")))
+    if let Some(named) = flags.get("gates") {
+        return gates::load(named);
+    }
+    let own = format!("docs/milestones/{milestone}-gates.toml");
+    let found = ["", "../", "../../"]
+        .map(|up| format!("{up}{own}"))
+        .into_iter()
+        .find(|path| std::path::Path::new(path).exists());
+    gates::load(&found.unwrap_or(own))
 }
 
 /// The env-check refusal shared by every gate campaign (M0-S18 AC):
@@ -1034,7 +1047,7 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
     // Its nodes run where the scheduler puts them.
     let env = env_gate(flags, MeasuredNode::Floating)?;
 
-    let mut m = Measurements::new();
+    let mut m = Measurements::owing(&[Reader::M0]);
     if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");
     }
@@ -1416,7 +1429,7 @@ mod tests {
             let result = report::finish(
                 "m0",
                 &gates,
-                &Measurements::new(),
+                &Measurements::owing(Reader::ALL),
                 &EnvFacts::quiet(),
                 &RunNodes::for_test(reference_box),
                 root,
@@ -1582,6 +1595,7 @@ mod tests {
 
     fn one_gate() -> Vec<gates::Gate> {
         vec![gates::Gate {
+            reader: crate::gates::Reader::M4,
             id: "probe".into(),
             name: "probe".into(),
             threshold: 1.0,
@@ -1600,7 +1614,7 @@ mod tests {
     fn a_row_without_write_amplification_refuses_the_report() {
         let dir = std::env::temp_dir().join(format!("inf-bench-wa-{}", std::process::id()));
         let root = dir.to_str().expect("utf-8 temp path");
-        let mut m = Measurements::new();
+        let mut m = Measurements::owing(Reader::ALL);
         m.set("probe:value", 0.5);
         m.row_open("silent row");
         let err = report::finish(

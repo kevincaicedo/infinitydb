@@ -35,6 +35,7 @@ use crate::gaterun::{
     Measurements, ServerGuard, env_gate, finish_report, load_gates, median, scrape_cells,
     spawn_infinityd, sum_field,
 };
+use crate::gates::Reader;
 use crate::load::{LoadSpec, render, run as run_load};
 use crate::m2rows::{delta_pct, rel_spread_pct};
 use crate::node::{NodeFile, RunNodes};
@@ -349,7 +350,7 @@ pub fn cmd_gate_run_m4(flags: &Flags) -> Result<(), String> {
     let server_extra: Vec<&str> = pin_args.iter().map(String::as_str).collect();
 
     let env = env_gate(flags, MeasuredNode::of(flags, cells)?)?;
-    let mut m = Measurements::new();
+    let mut m = Measurements::owing(&[Reader::M4]);
     if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");
     }

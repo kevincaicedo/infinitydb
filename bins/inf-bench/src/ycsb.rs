@@ -52,6 +52,7 @@ use crate::gaterun::{
     Measurements, ServerGuard, env_gate, finish_report, load_gates, max_field, scrape_cells,
     spawn_infinityd, sum_field,
 };
+use crate::gates::Reader;
 use crate::load::{LoadSpec, make_key, render, run as run_load};
 use crate::m2rows::delta_pct;
 use crate::node::RunNodes;
@@ -1268,6 +1269,67 @@ impl Drop for DataDirGuard {
     }
 }
 
+/// The flags with no value, then every flag.
+pub(crate) const FLAGS: (&[&str], &[&str]) = (
+    &[
+        "unsafe-env",
+        "allow-dirty",
+        "reference-box",
+        "verify-seed",
+        "skip-fill",
+        "fill-only",
+        "named-absent",
+    ],
+    &[
+        "workloads",
+        "distribution",
+        "theta",
+        "mem-budget-mb",
+        "dataset-multiple",
+        "value-size",
+        "duration",
+        "conns",
+        "pipeline",
+        "cells",
+        "pin-start",
+        "seed",
+        "data-root",
+        "infinityd-bin",
+        "artifacts-root",
+        "gates",
+        "unsafe-env",
+        "allow-dirty",
+        "reference-box",
+        "verify-seed",
+        // Soak/attach mode (M4-S23): drive an already-running node.
+        "attach-port",
+        "ns",
+        "skip-fill",
+        "fill-only",
+        "named-absent",
+        // Hot-set gate (ADR-0071 D3): the RAM-resident reference leg's
+        // gate-run dir (or its mem-hit.tsv) to compare against.
+        "hot-set-reference",
+    ],
+);
+
+/// The commands a `ycsb` run covers, whose rows it owes (ADR-0132 A1). A fill
+/// reads nothing, a run told that no tier is there has no tiered row, and the
+/// leg whose dataset fits its memory is the reference of another run's.
+pub(crate) fn readers(flags: &Flags) -> Result<Vec<Reader>, String> {
+    if flags.bool("fill-only")
+        || flags.bool("named-absent")
+        || flags.u64_or("dataset-multiple", 10)? <= 1
+    {
+        return Ok(Vec::new());
+    }
+    let mut covered = vec![Reader::Ycsb];
+    if flags.get("hot-set-reference").is_some() {
+        covered.push(Reader::YcsbHotSet);
+    }
+    Ok(covered)
+}
+
 /// `inf-bench ycsb` — see the module doc. Artifacts default to
 /// `.artifacts/m4/s22`.
 #[allow(
@@ -1275,49 +1337,7 @@ impl Drop for DataDirGuard {
     reason = "shape: orchestration script: linear rows, not branchy logic"
 )]
 pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
-    let flags = Flags::parse(
-        args,
-        &[
-            "unsafe-env",
-            "allow-dirty",
-            "reference-box",
-            "verify-seed",
-            "skip-fill",
-            "fill-only",
-            "named-absent",
-        ],
-        &[
-            "workloads",
-            "distribution",
-            "theta",
-            "mem-budget-mb",
-            "dataset-multiple",
-            "value-size",
-            "duration",
-            "conns",
-            "pipeline",
-            "cells",
-            "pin-start",
-            "seed",
-            "data-root",
-            "infinityd-bin",
-            "artifacts-root",
-            "gates",
-            "unsafe-env",
-            "allow-dirty",
-            "reference-box",
-            "verify-seed",
-            // Soak/attach mode (M4-S23): drive an already-running node.
-            "attach-port",
-            "ns",
-            "skip-fill",
-            "fill-only",
-            "named-absent",
-            // Hot-set gate (ADR-0071 D3): the RAM-resident reference leg's
-            // gate-run dir (or its mem-hit.tsv) to compare against.
-            "hot-set-reference",
-        ],
-    )?;
+    let flags = Flags::parse(args, FLAGS.0, FLAGS.1)?;
     let gates_list = load_gates(&flags, "m4")?;
     let artifacts_root = flags.str_or("artifacts-root", ".artifacts/m4/s22");
     let workloads = flags.str_or("workloads", "a,b,c,d,e,f");
@@ -1351,7 +1371,7 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
 
     let dataset_bytes = mem_budget_mb * (1 << 20) * dataset_multiple;
     let keys = (dataset_bytes / value_size as u64).max(100);
-    let mut m = Measurements::new();
+    let mut m = Measurements::owing(&readers(&flags)?);
 
     // Preamble (ADR-0025 D3): every adaptation named before any number.
     m.note("harness: inf-bench ycsb — memtier cannot drive a 10× RAM zipfian tier workload (§6)");
@@ -1996,7 +2016,7 @@ mod tests {
             "ycsb-a-zipfian".to_string(),
             RefRow { p50_us: 80, p99_us: 80, p999_us: 80, eligible: true },
         );
-        let mut m = Measurements::new();
+        let mut m = Measurements::owing(Reader::ALL);
         let this = LegConfig { conns: 8, pipeline: 1, value_size: 1024 };
         let other = LegConfig { conns: 8, pipeline: 8, value_size: 1024 };
         let (note, _) = compare_hot_set(&mut m, &mem_hits, &reference, Some(other), &this, "ref");

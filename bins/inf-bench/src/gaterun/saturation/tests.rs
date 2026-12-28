@@ -106,7 +106,7 @@ fn every_gate_entry_point_invalidates_bad_probes_in_both_tiers() {
                 (Ok(sample(0.0)), false, "UNMEASURED"),
                 (Err("probe connection failed".into()), false, "UNMEASURED"),
             ] {
-                let mut measurements = Measurements::new();
+                let mut measurements = Measurements::owing(crate::gates::Reader::ALL);
                 measurements.set("loadgen:unchanged", 123.0);
                 measurements.record_generator_probe(
                     "fixture",
@@ -130,7 +130,7 @@ fn every_gate_entry_point_invalidates_bad_probes_in_both_tiers() {
 
 #[test]
 fn one_healthy_probe_cannot_hide_an_invalid_row_or_a_failed_probe() {
-    let mut measurements = Measurements::new();
+    let mut measurements = Measurements::owing(crate::gates::Reader::ALL);
     measurements.record_generator_probe(
         "good",
         &LoadSpec::default(),

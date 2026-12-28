@@ -24,6 +24,7 @@ use crate::gaterun::{
     Measurements, env_gate, finish_report, load_gates, scrape_cells, spawn_infinityd, spawn_redis,
     sum_field,
 };
+use crate::gates::Reader;
 use crate::load::{LoadSpec, render, run_checked as run_load};
 use crate::node::RunNodes;
 use crate::resp::{connect, encode_command, request};
@@ -117,6 +118,21 @@ impl SubFleet {
     }
 }
 
+/// The commands a `gate-run m1` covers, whose rows it owes (ADR-0132 A1).
+pub(crate) fn readers(flags: &Flags) -> Vec<Reader> {
+    if flags.bool("only-subscribed-commands") {
+        return Vec::new();
+    }
+    if flags.bool("only-empty-node") {
+        return vec![Reader::M1EmptyNode];
+    }
+    let mut covered = vec![Reader::M1, Reader::M1EmptyNode];
+    if flags.bool("with-zipfian") {
+        covered.push(Reader::M1Zipfian);
+    }
+    covered
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "shape: orchestration script: linear rows, not branchy logic"
@@ -142,7 +158,7 @@ pub fn cmd_gate_run_m1(flags: &Flags) -> Result<(), String> {
     let subscribed_only = flags.bool("only-subscribed-commands");
     let node = if subscribed_only { MeasuredNode::of(flags, 1)? } else { MeasuredNode::Floating };
     let env = env_gate(flags, node)?;
-    let mut m = Measurements::new();
+    let mut m = Measurements::owing(&readers(flags));
     if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");
     }

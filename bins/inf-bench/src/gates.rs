@@ -3,7 +3,11 @@
 //! No TOML dependency: the format is fixed and a real parser would be the
 //! only consumer of the crate.
 
-#[derive(Clone, Debug, Default)]
+mod readers;
+
+pub use readers::Reader;
+
+#[derive(Clone, Debug)]
 pub struct Gate {
     pub id: String,
     pub name: String,
@@ -12,6 +16,8 @@ pub struct Gate {
     pub unit: String,
     pub tier: String,
     pub source: String,
+    /// The one command whose run sets `source` (ADR-0132 A1).
+    pub reader: Reader,
     pub informational: bool,
 }
 
@@ -28,24 +34,60 @@ impl Gate {
     }
 }
 
+/// A `[[gate]]` table as it is read: a row without its reader is no [`Gate`] yet.
+#[derive(Default)]
+struct Row {
+    id: String,
+    name: String,
+    threshold: f64,
+    comparator: String,
+    unit: String,
+    tier: String,
+    source: String,
+    reader: Option<Reader>,
+    informational: bool,
+}
+
+impl Row {
+    fn finish(self, path: &str) -> Result<Gate, String> {
+        let Some(reader) = self.reader else {
+            return Err(format!(
+                "{path}: gate {:?} names no reader, so no command owes it (ADR-0132 A1)",
+                self.id
+            ));
+        };
+        Ok(Gate {
+            id: self.id,
+            name: self.name,
+            threshold: self.threshold,
+            comparator: self.comparator,
+            unit: self.unit,
+            tier: self.tier,
+            source: self.source,
+            reader,
+            informational: self.informational,
+        })
+    }
+}
+
 /// Parses the gates file.
 ///
 /// # Errors
-/// Malformed lines or a missing file.
+/// Malformed lines, a row whose reader is missing or unknown, or a missing file.
 pub fn load(path: &str) -> Result<Vec<Gate>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let mut gates: Vec<Gate> = Vec::new();
-    let mut current: Option<Gate> = None;
+    let mut current: Option<Row> = None;
     for (lineno, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if line == "[[gate]]" {
-            if let Some(gate) = current.take() {
-                gates.push(gate);
+            if let Some(row) = current.take() {
+                gates.push(row.finish(path)?);
             }
-            current = Some(Gate::default());
+            current = Some(Row::default());
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
@@ -67,6 +109,10 @@ pub fn load(path: &str) -> Result<Vec<Gate>, String> {
             "unit" => gate.unit = value.into(),
             "tier" => gate.tier = value.into(),
             "source" => gate.source = value.into(),
+            "reader" => {
+                gate.reader =
+                    Some(Reader::named(value).map_err(|e| format!("{path}:{}: {e}", lineno + 1))?);
+            }
             "informational" => gate.informational = value == "true",
             "measured_by" => {}
             other => {
@@ -74,14 +120,17 @@ pub fn load(path: &str) -> Result<Vec<Gate>, String> {
             }
         }
     }
-    if let Some(gate) = current.take() {
-        gates.push(gate);
+    if let Some(row) = current.take() {
+        gates.push(row.finish(path)?);
     }
     if gates.is_empty() {
         return Err(format!("{path}: no [[gate]] entries"));
     }
     Ok(gates)
 }
+
+#[cfg(test)]
+mod readers_tests;
 
 #[cfg(test)]
 mod tests {

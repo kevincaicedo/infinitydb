@@ -512,7 +512,7 @@ fn a_verdict_that_decides_nothing_leaves_its_gate_unmeasured() {
         (Verdict::Vacuous("short".into()), 0.90, false, true),
         (Verdict::Invalid("fault".into()), 0.90, false, true),
     ] {
-        let mut m = Measurements::new();
+        let mut m = Measurements::owing(crate::gates::Reader::ALL);
         let rows = PRICES.map(|price| Row {
             gate: price.gate,
             reading: clean(value),
@@ -686,7 +686,7 @@ fn a_pass_tells_the_limit_it_owes() {
         for row in &mut session.rows {
             row.reading.value = read_ns;
         }
-        let mut m = Measurements::new();
+        let mut m = Measurements::owing(crate::gates::Reader::ALL);
         count(&session, &gates, None, &mut m).expect("counted");
         m.notes.join("; ")
     };
