@@ -55,6 +55,7 @@ use crate::gaterun::{
     sum_field,
 };
 use crate::load::{LoadSpec, run as run_load};
+use crate::node::{NodeBinary, RunNodes};
 use crate::resp::{connect, request};
 
 mod index_memory;
@@ -145,8 +146,9 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     let replicates: usize = flags.usize_or("replicates", 3)?;
     let duration: u64 = flags.u64_or("duration", 10)?;
     let cells: u16 = flags.u16_or("cells", 4)?;
-    let infinityd = flags.str_or("infinityd-bin", &crate::cli::default_infinityd_bin());
-    let reference_box = flags.bool("reference-box");
+    let nodes = RunNodes::of(flags)?;
+    let infinityd = &nodes.candidate;
+    let reference_box = nodes.reference_box;
     // Server data lives on a real filesystem: an fsync against tmpfs
     // (p50 ~77 µs) measures nothing this row cares about.
     let data_root = flags.str_or("data-root", ".artifacts/m4.5/s29-gate-data");
@@ -203,7 +205,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
         if !only_s17 {
             return Err("--smoke is --only-s17's".into());
         }
-        return index_rows::smoke(flags, &infinityd, &data_root, &gates_list);
+        return index_rows::smoke(flags, infinityd, &data_root, &gates_list);
     }
 
     let env = env_gate(flags, measured_node(flags, cells)?)?;
@@ -239,20 +241,20 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!("index memory rows only · log {log}"),
         );
     }
     if only_s27 {
         m.note("--only-s27: the S29 scaling row was skipped; its gate keys are absent");
-        s27_write_repeat_row(flags, &infinityd, cells, duration, &data_root, &mut m)?;
+        s27_write_repeat_row(flags, infinityd, cells, duration, &data_root, &mut m)?;
         return finish_report(
             "m4.5",
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!("binary {infinityd} · cells {cells} · S27 row only · {arms_note}"),
         );
@@ -263,13 +265,13 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
         );
         let duration =
             if flags.get("duration").is_some() { duration } else { S39B_DEFAULT_DURATION_S };
-        s39b_recycle_row(flags, &infinityd, cells, duration, replicates, &data_root, &mut m)?;
+        s39b_recycle_row(flags, infinityd, cells, duration, replicates, &data_root, &mut m)?;
         return finish_report(
             "m4.5",
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!(
                 "binary {infinityd} · cells {cells} · {replicates} replicates · S39b row only · \
@@ -280,13 +282,13 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     if only_s14 {
         m.note("--only-s14: every other row was skipped; their gate keys are absent");
         let tier = if reference_box { scan_storm::Tier::Reference } else { scan_storm::Tier::Dev };
-        scan_storm::scan_storm_row(&infinityd, &data_root, &mut m, tier)?;
+        scan_storm::scan_storm_row(infinityd, &data_root, &mut m, tier)?;
         return finish_report(
             "m4.5",
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!("binary {infinityd} · 8 cells · 3 sessions · the .SCAN storm row only"),
         );
@@ -294,26 +296,26 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     if only_s17 {
         m.note("--only-s17: every other row was skipped; their gate keys are absent");
         let citable = env.citable(reference_box).then_some(&env);
-        index_rows::index_rows(flags, &infinityd, &data_root, &gates_list, citable, &mut m)?;
+        index_rows::index_rows(flags, infinityd, &data_root, &gates_list, citable, &mut m)?;
         return finish_report(
             "m4.5",
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &flags.str_or("artifacts-root", ".artifacts/m4.5/s17"),
             &format!("binary {infinityd} · the indexed corpus's rows only"),
         );
     }
     if only_s42 {
         m.note("--only-s42: every other row was skipped; their gate keys are absent");
-        s42_first_boot_row(flags, &infinityd, cells, duration, replicates, &data_root, &mut m)?;
+        s42_first_boot_row(flags, infinityd, cells, duration, replicates, &data_root, &mut m)?;
         return finish_report(
             "m4.5",
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!(
                 "binary {infinityd} · cells {cells} · {replicates} replicates · S42 stock \
@@ -329,11 +331,11 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             return Err("--s37-dbsize is a separate row from DEL and shadow throughput".into());
         }
         if dbsize {
-            s37measure::dbsize_row(flags, &infinityd, cells, replicates, &data_root, &mut m)?;
+            s37measure::dbsize_row(flags, infinityd, cells, replicates, &data_root, &mut m)?;
         } else if ticketed_del {
-            s37_ticketed_del_row(flags, &infinityd, cells, replicates, &data_root, &mut m)?;
+            s37_ticketed_del_row(flags, infinityd, cells, replicates, &data_root, &mut m)?;
         } else {
-            s37_row(flags, &infinityd, cells, duration, replicates, &data_root, &mut m)?;
+            s37_row(flags, infinityd, cells, duration, replicates, &data_root, &mut m)?;
         }
         let shipping = dbsize
             || ticketed_del
@@ -344,7 +346,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!(
                 "binary {infinityd}{} · cells {cells} · {replicates} replicates · S37 {} row \
@@ -367,13 +369,13 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     if only_s40 {
         m.note("--only-s40: every other row was skipped; their gate keys are absent");
         let duration = if flags.get("duration").is_some() { duration } else { 60 };
-        s40_stall_row(flags, &infinityd, cells, duration, replicates, &data_root, &mut m)?;
+        s40_stall_row(flags, infinityd, cells, duration, replicates, &data_root, &mut m)?;
         return finish_report(
             "m4.5",
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!(
                 "binary {infinityd} · cells {cells} · {replicates} legs · S40 row only · \
@@ -386,13 +388,13 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "--only-s39d: the S29, S27, S35, S36 and S39b rows were skipped; their gate keys \
              are absent",
         );
-        s39d_recovery_row(flags, &infinityd, cells, replicates, &data_root, &mut m)?;
+        s39d_recovery_row(flags, infinityd, cells, replicates, &data_root, &mut m)?;
         return finish_report(
             "m4.5",
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!(
                 "binary {infinityd} · cells {cells} · {replicates} replicates · S39d row only · \
@@ -402,26 +404,26 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     }
     if only_s36 {
         m.note("--only-s36: the S29, S27 and S35 rows were skipped; their gate keys are absent");
-        s36_device_budget_row(flags, &infinityd, cells, duration, &data_root, &mut m)?;
+        s36_device_budget_row(flags, infinityd, cells, duration, &data_root, &mut m)?;
         return finish_report(
             "m4.5",
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!("binary {infinityd} · cells {cells} · S36 row only · {arms_note}"),
         );
     }
     if only_s35 {
         m.note("--only-s35: the S29 and S27 rows were skipped; their gate keys are absent");
-        s35_frame_pipeline_row(flags, &infinityd, cells, duration, replicates, &data_root, &mut m)?;
+        s35_frame_pipeline_row(flags, infinityd, cells, duration, replicates, &data_root, &mut m)?;
         return finish_report(
             "m4.5",
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!(
                 "binary {infinityd} · cells {cells} · {replicates} replicates · S35 row only · \
@@ -465,7 +467,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
         // this row would have compared the default against itself).
         extra.extend(crate::m2rows::pipeline_args(flags));
         let extra_refs: Vec<&str> = extra.iter().map(String::as_str).collect();
-        let server = spawn_infinityd(&infinityd, cells, &extra_refs)?;
+        let server = spawn_infinityd(infinityd, cells, &extra_refs)?;
         let port = server.port;
 
         create_ns(
@@ -564,9 +566,9 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
              gate keys are absent",
         );
     } else {
-        s27_write_repeat_row(flags, &infinityd, cells, duration, &data_root, &mut m)?;
-        s35_frame_pipeline_row(flags, &infinityd, cells, duration, replicates, &data_root, &mut m)?;
-        s36_device_budget_row(flags, &infinityd, cells, duration, &data_root, &mut m)?;
+        s27_write_repeat_row(flags, infinityd, cells, duration, &data_root, &mut m)?;
+        s35_frame_pipeline_row(flags, infinityd, cells, duration, replicates, &data_root, &mut m)?;
+        s36_device_budget_row(flags, infinityd, cells, duration, &data_root, &mut m)?;
     }
 
     finish_report(
@@ -574,7 +576,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
         &gates_list,
         &m,
         &env,
-        reference_box,
+        &nodes,
         &artifacts_root,
         &format!("binary {infinityd} · cells {cells} · {replicates} replicates · {arms_note}"),
     )
@@ -609,7 +611,7 @@ fn measured_node(flags: &Flags, cells: u16) -> Result<MeasuredNode, String> {
 /// section proves the regime engaged.
 fn s27_write_repeat_row(
     flags: &Flags,
-    infinityd: &str,
+    infinityd: &NodeBinary,
     cells: u16,
     duration: u64,
     data_root: &str,
@@ -787,7 +789,7 @@ struct S35Leg {
 #[allow(clippy::too_many_arguments)] // orchestration script
 fn s35_frame_pipeline_row(
     flags: &Flags,
-    infinityd: &str,
+    infinityd: &NodeBinary,
     cells: u16,
     duration: u64,
     replicates: usize,
@@ -1187,7 +1189,7 @@ struct S36Leg {
 /// root the admission rule exempts, labelled): the 0.85× denominator.
 fn s36_device_budget_row(
     flags: &Flags,
-    infinityd: &str,
+    infinityd: &NodeBinary,
     cells: u16,
     duration: u64,
     data_root: &str,
@@ -1344,7 +1346,7 @@ fn s36_device_budget_row(
 /// control runs the flush class and says so).
 fn s36_spawn(
     flags: &Flags,
-    infinityd: &str,
+    infinityd: &NodeBinary,
     cells: u16,
     dir: &str,
     barrier_override: Option<&str>,
@@ -1449,7 +1451,7 @@ fn s35_idle(idle_s: u64, leg: &str) {
 /// durable arms and creates + fans the flat `always` namespace.
 fn s35_spawn(
     flags: &Flags,
-    infinityd: &str,
+    infinityd: &NodeBinary,
     cells: u16,
     dir: &str,
 ) -> Result<(crate::gaterun::ServerGuard, u16), String> {
@@ -1552,7 +1554,7 @@ fn s35_write_leg(
 /// namespaces.
 fn s27_spawn(
     flags: &Flags,
-    infinityd: &str,
+    infinityd: &NodeBinary,
     cells: u16,
     data_root: &str,
     staging_mib: Option<u32>,

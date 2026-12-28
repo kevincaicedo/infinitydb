@@ -7,6 +7,7 @@ use super::{
 use crate::cli::Flags;
 use crate::gaterun::{Measurements, ServerGuard, median, scrape_cells, spawn_infinityd, sum_field};
 use crate::load::{LoadReport, LoadSpec, run as run_load};
+use crate::node::NodeBinary;
 use crate::resp::{connect, request};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -22,7 +23,7 @@ struct Shape {
 
 pub(super) fn dbsize_row(
     flags: &Flags,
-    binary: &str,
+    binary: &NodeBinary,
     cells: u16,
     replicates: usize,
     data_root: &str,
@@ -87,7 +88,7 @@ pub(super) fn dbsize_row(
 
 fn dbsize_server(
     flags: &Flags,
-    binary: &str,
+    binary: &NodeBinary,
     dir: &str,
     shape: Shape,
 ) -> Result<ServerGuard, String> {

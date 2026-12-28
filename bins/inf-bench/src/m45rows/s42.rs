@@ -1,6 +1,7 @@
 //! M4.5-S42 rows: the first-boot device probe (ADR-0086 D7 / ADR-0091).
 
 use super::*;
+use crate::node::NodeBinary;
 
 // ---- M4.5-S42: the stock first boot (ADR-0091 D1) ----------------------------
 
@@ -45,7 +46,12 @@ fn s42_agreed(infos: &[std::collections::BTreeMap<String, String>], field: &str)
 /// accepts before recovery completes (`-LOADING`), so "ready" is the
 /// cells' word, never the port's — the first smoke read a 0.00 s
 /// second boot and a provenance the cells had not all published yet.
-fn s42_boot(flags: &Flags, infinityd: &str, cells: u16, dir: &str) -> Result<S42Boot, String> {
+fn s42_boot(
+    flags: &Flags,
+    infinityd: &NodeBinary,
+    cells: u16,
+    dir: &str,
+) -> Result<S42Boot, String> {
     let mut extra: Vec<String> = vec!["--data-dir".into(), dir.to_string()];
     if let Some(pin) = flags.get("pin-start") {
         extra.push("--pin-start".into());
@@ -114,7 +120,7 @@ struct S42Boot {
 /// disclosed against the probed arm's replicate spread in the ledger.
 pub(super) fn s42_first_boot_row(
     flags: &Flags,
-    infinityd: &str,
+    infinityd: &NodeBinary,
     cells: u16,
     duration: u64,
     replicates: usize,

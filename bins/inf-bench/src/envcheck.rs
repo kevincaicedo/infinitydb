@@ -12,6 +12,7 @@
 
 use crate::cli::Flags;
 use crate::contention::{self, MeasuredNode};
+use crate::node::ReleaseNode;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeResult {
@@ -417,16 +418,26 @@ pub fn print_table(outcomes: &[ProbeOutcome]) {
 }
 
 pub fn cmd_env_check(args: &[String]) -> Result<(), String> {
-    let known = ["allow-dirty", "cells", "pin-start", "pin-stride"];
+    let known = ["allow-dirty", "cells", "pin-start", "pin-stride", "node"];
     let flags = Flags::parse(args, &["allow-dirty"], &known)?;
     let node = MeasuredNode::of(&flags, flags.u16_or("cells", 4)?)?;
-    env_check(flags.bool("allow-dirty"), &node)
+    let release = flags.get("node").map(ReleaseNode::of);
+    judge(flags.bool("allow-dirty"), &node, release)
 }
 
 /// The probes for the node a run is about to measure, printed and judged.
 pub fn env_check(allow_dirty: bool, node: &MeasuredNode) -> Result<(), String> {
+    judge(allow_dirty, node, None)
+}
+
+fn judge(
+    allow_dirty: bool,
+    node: &MeasuredNode,
+    release: Option<ReleaseNode>,
+) -> Result<(), String> {
     println!("inf-bench env-check");
-    let outcomes = run_system_probes(node);
+    let mut outcomes = run_system_probes(node);
+    outcomes.extend(release.map(|probe| ProbeOutcome::of(&probe)));
     print_table(&outcomes);
 
     let verdict = evaluate(&outcomes, allow_dirty);

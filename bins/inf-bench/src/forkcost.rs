@@ -102,6 +102,7 @@ use crate::contention::{MeasuredNode, PIN_STRIDE};
 use crate::gaterun::{CLOCK_TICKS_PER_S, env_gate, read_proc, scrape_cells, spawn_infinityd};
 use crate::load::split::{CellSplit, Placement, Split};
 use crate::load::{LoadSpec, run_checked, split_line};
+use crate::node::{NodeBinary, sha256};
 use crate::resp::{connect, request};
 
 /// The verdict lines' token: `FORK-COST-PASS:`, `FORK-COST-VACUOUS:`.
@@ -209,7 +210,7 @@ const READING_HEADING: &str = "fork (candidate over BASE)";
 
 struct Options {
     /// The candidate: every run boots it.
-    candidate: String,
+    candidate: NodeBinary,
     /// What a verdict reads beside it; `None` under `--liveness-only`.
     load: Option<LoadArms>,
     cells: u16,
@@ -224,13 +225,13 @@ struct Options {
 /// The base, the cells' CPUs, apart from the generator's, and how each leg
 /// places its connections over the cells.
 struct LoadArms {
-    base: String,
+    base: NodeBinary,
     cell_cpus: Vec<usize>,
     split: CellSplit,
 }
 
 impl Options {
-    fn binary<'a>(&'a self, load: &'a LoadArms, arm: Arm) -> &'a str {
+    fn binary<'a>(&'a self, load: &'a LoadArms, arm: Arm) -> &'a NodeBinary {
         match arm {
             Arm::Base => &load.base,
             Arm::Candidate => &self.candidate,
@@ -238,7 +239,7 @@ impl Options {
     }
 
     /// Each build the run boots, by arm.
-    fn builds(&self) -> Vec<(Arm, &str)> {
+    fn builds(&self) -> Vec<(Arm, &NodeBinary)> {
         match &self.load {
             Some(load) => ARMS.iter().map(|&arm| (arm, self.binary(load, arm))).collect(),
             None => vec![(Arm::Candidate, &self.candidate)],
@@ -481,12 +482,15 @@ fn cell_split(flags: &Flags, cells: u16) -> Result<CellSplit, String> {
 }
 
 /// A path that is a file with an execute bit.
-fn executable(flags: &Flags, name: &str) -> Result<String, String> {
+fn executable(flags: &Flags, name: &str) -> Result<NodeBinary, String> {
     use std::os::unix::fs::PermissionsExt as _;
     let path = flags.get(name).ok_or_else(|| format!("--{name} is required"))?;
     let runs = std::fs::metadata(path)
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
-    if runs { Ok(path.to_string()) } else { Err(format!("--{name} {path} is not an executable")) }
+    if !runs {
+        return Err(format!("--{name} {path} is not an executable"));
+    }
+    NodeBinary::of(flags, path)
 }
 
 /// A CPU's hyperthread siblings, itself among them: the host's topology, or a
@@ -601,8 +605,9 @@ fn session_lines(
     env_ok: bool,
 ) -> Result<Vec<String>, String> {
     let mut lines = Vec::new();
-    for (arm, path) in options.builds() {
-        lines.push(format!("fork-cost: {} {path} sha256 {}", arm.name(), sha256(path)?));
+    for (arm, node) in options.builds() {
+        lines.push(format!("fork-cost: {} {node} sha256 {}", arm.name(), sha256(node.path())?));
+        lines.push(format!("fork-cost: {} node: {}", arm.name(), node.label()));
     }
     let cells = match (&options.load, options.pin) {
         (Some(load), Some((start, stride))) => {
@@ -648,26 +653,6 @@ fn placement_line(placement: Placement) -> &'static str {
              placement's planted red): a leg on which a cell holds other than its share is VOID"
         }
     }
-}
-
-/// The sha256 of a build's bytes, by `sha256sum`.
-pub(crate) fn sha256(path: &str) -> Result<String, String> {
-    let out = std::process::Command::new("sha256sum")
-        .arg(path)
-        .output()
-        .map_err(|e| format!("sha256sum {path}: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("sha256sum {path}: {}", out.status));
-    }
-    sha256_digest(&String::from_utf8_lossy(&out.stdout))
-        .ok_or_else(|| format!("sha256sum {path} printed no digest"))
-}
-
-/// The digest `sha256sum` prints first: 64 hex digits.
-fn sha256_digest(printed: &str) -> Option<String> {
-    let digest = printed.split_whitespace().next()?;
-    let hex = digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit());
-    hex.then(|| digest.to_string())
 }
 
 fn measure(options: &Options, generator: &[usize], env_ok: bool) -> Outcome {

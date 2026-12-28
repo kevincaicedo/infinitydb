@@ -19,6 +19,7 @@ use crate::contention::{self, MeasuredNode, PIN_STRIDE};
 use crate::envcheck;
 use crate::gates;
 use crate::load::{LoadSpec, render, run_checked as run_load};
+use crate::node::{NodeBinary, RunNodes};
 use crate::resp::{connect, parse_info, request};
 
 pub(crate) mod loop_scrape;
@@ -45,7 +46,7 @@ pub(crate) struct ServerGuard {
 /// `prctl` sends none: under a millisecond after the spawn returns on a quiet
 /// box, longer on a busy one. macOS has no parent-death signal: there the
 /// server runs as named, and a harness killed outright leaves it running.
-pub(crate) struct ServerCommand {
+struct ServerCommand {
     command: Command,
     bin: String,
 }
@@ -53,7 +54,7 @@ pub(crate) struct ServerCommand {
 impl ServerCommand {
     /// Refuses, naming it, a `setpriv` that is missing or knows no
     /// `--pdeathsig`: no server starts without the signal.
-    pub(crate) fn new(bin: &str) -> Result<ServerCommand, String> {
+    fn new(bin: &str) -> Result<ServerCommand, String> {
         let bin = bin.to_owned();
         if !cfg!(target_os = "linux") {
             return Ok(ServerCommand { command: Command::new(&bin), bin });
@@ -233,7 +234,7 @@ fn wait_ready(guard: &mut ServerGuard, started: Instant) -> Result<(), String> {
 /// [`spawn_serving`], or its first command rides each `-LOADING` it meets,
 /// or it waits for `loading:0`; a review rule until a lint holds it.
 pub(crate) fn spawn_infinityd(
-    bin: &str,
+    bin: &NodeBinary,
     cells: u16,
     extra: &[&str],
 ) -> Result<ServerGuard, String> {
@@ -247,7 +248,11 @@ pub(crate) fn spawn_infinityd(
 /// ([`serve`]): the start of a row whose first command writes. An accept
 /// proves nothing: the listener binds before recovery, and until every cell
 /// serves each command without the loading flag answers `-LOADING`.
-pub(crate) fn spawn_serving(bin: &str, cells: u16, extra: &[&str]) -> Result<ServerGuard, String> {
+pub(crate) fn spawn_serving(
+    bin: &NodeBinary,
+    cells: u16,
+    extra: &[&str],
+) -> Result<ServerGuard, String> {
     let (mut guard, spawned_at) = launch_infinityd(bin, cells, extra)?;
     serve(&mut guard, spawned_at)?;
     Ok(guard)
@@ -287,12 +292,12 @@ fn node_args(port: u16, cells: u16, extra: &[&str]) -> Vec<String> {
 /// Spawns infinityd without waiting for it: the guard and the spawn
 /// instant, from which a caller times its own readiness.
 pub(crate) fn launch_infinityd(
-    bin: &str,
+    bin: &NodeBinary,
     cells: u16,
     extra: &[&str],
 ) -> Result<(ServerGuard, Instant), String> {
     let port = free_port();
-    let mut cmd = ServerCommand::new(bin)?;
+    let mut cmd = ServerCommand::new(bin.path())?;
     let args = node_args(port, cells, extra);
     cmd.args(&args.iter().map(String::as_str).collect::<Vec<_>>()).stdout(Stdio::null());
     // S22 watch item ("server closed connection under load", stderr was
@@ -1019,9 +1024,10 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
         .get("fill-keys")
         .map_or(Ok(10_000_000), str::parse)
         .map_err(|e| format!("--fill-keys: {e}"))?;
-    let infinityd = flags.str_or("infinityd-bin", &crate::cli::default_infinityd_bin());
+    let nodes = RunNodes::of(&flags)?;
+    let infinityd = &nodes.candidate;
     let redis_bin = flags.str_or("redis-bin", "redis-server");
-    let reference_box = flags.bool("reference-box");
+    let reference_box = nodes.reference_box;
 
     // 1. env-check refusal (M0-S18 AC).
     // Its nodes run where the scheduler puts them.
@@ -1065,7 +1071,7 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
     if flags.bool("no-deasync-dispatch") {
         server_extra.push("--no-deasync-dispatch");
     }
-    let natural = spawn_infinityd(&infinityd, cells, &server_extra)?;
+    let natural = spawn_infinityd(infinityd, cells, &server_extra)?;
     let mut loop_scraper = loop_scrape::LoopScraper::connect(natural.port, cells)?;
     let mut pipelined_ops: Vec<f64> = Vec::new();
     let mut pipelined_p999: Vec<f64> = Vec::new();
@@ -1130,7 +1136,7 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
     println!("\n== cross-cell penalty (natural vs --route-local-only) ==");
     let mut local_extra = server_extra.clone();
     local_extra.push("--route-local-only");
-    let local_only = spawn_infinityd(&infinityd, cells, &local_extra)?;
+    let local_only = spawn_infinityd(infinityd, cells, &local_extra)?;
     let mut natural_ops: Vec<f64> = Vec::new();
     let mut local_ops: Vec<f64> = Vec::new();
     for rep in 0..replicates {
@@ -1243,7 +1249,7 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
         m.note("fill/RSS phase skipped (--skip-fill)");
     } else {
         println!("\n== RSS fill: {fill_keys} keys x (16 B, 64 B), both engines ==");
-        let ours = spawn_infinityd(&infinityd, cells, &[])?;
+        let ours = spawn_infinityd(infinityd, cells, &[])?;
         let fill = LoadSpec {
             port: ours.port,
             conns: 32,
@@ -1299,7 +1305,7 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
         &gates_list,
         &m,
         &env,
-        reference_box,
+        &nodes,
         &artifacts_root,
         &format!("cells: {cells} · replicates: {replicates} · duration: {duration}s"),
     )
@@ -1411,7 +1417,7 @@ mod tests {
                 &gates,
                 &Measurements::new(),
                 &EnvFacts::quiet(),
-                reference_box,
+                &RunNodes::for_test(reference_box),
                 root,
                 "test",
             );
@@ -1596,17 +1602,32 @@ mod tests {
         let mut m = Measurements::new();
         m.set("probe:value", 0.5);
         m.row_open("silent row");
-        let err =
-            report::finish("m4", &one_gate(), &m, &EnvFacts::quiet(), false, root, "unit test")
-                .expect_err("an unreported row is refused");
+        let err = report::finish(
+            "m4",
+            &one_gate(),
+            &m,
+            &EnvFacts::quiet(),
+            &RunNodes::for_test(false),
+            root,
+            "unit test",
+        )
+        .expect_err("an unreported row is refused");
         assert!(err.contains("silent row"), "{err}");
         assert!(err.contains("invalid row"), "{err}");
         assert!(!dir.exists(), "the refusal must not leave a report directory behind");
 
         // The same run with the disposition filled writes its report.
         m.row_write_amp("n/a (no tiered namespace)");
-        report::finish("m4", &one_gate(), &m, &EnvFacts::quiet(), false, root, "unit test")
-            .expect("reported");
+        report::finish(
+            "m4",
+            &one_gate(),
+            &m,
+            &EnvFacts::quiet(),
+            &RunNodes::for_test(false),
+            root,
+            "unit test",
+        )
+        .expect("reported");
         assert!(dir.exists(), "the reported run wrote its artifact");
         let _ = std::fs::remove_dir_all(&dir);
     }

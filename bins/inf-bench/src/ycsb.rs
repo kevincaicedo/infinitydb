@@ -54,6 +54,7 @@ use crate::gaterun::{
 };
 use crate::load::{LoadSpec, make_key, render, run as run_load};
 use crate::m2rows::delta_pct;
+use crate::node::RunNodes;
 use crate::resp::{connect, encode_command, parse_info, reply_len, request};
 use crate::writeamp;
 
@@ -1353,8 +1354,8 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
     let pin_start = flags.str_or("pin-start", "4");
     let seed: u64 = flags.u64_or("seed", 0x1D0C_2026)?;
     let data_root = flags.str_or("data-root", &std::env::temp_dir().to_string_lossy());
-    let bin = flags.str_or("infinityd-bin", &crate::cli::default_infinityd_bin());
-    let reference_box = flags.bool("reference-box");
+    let nodes = RunNodes::of(&flags)?;
+    let infinityd = &nodes.candidate;
     // Attach mode (M4-S23 soak legs) drives an already-running node and
     // an existing namespace; otherwise this run owns node + DDL.
     let attach_port: Option<u16> = match flags.get("attach-port") {
@@ -1397,7 +1398,7 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
             )?;
             let dir_s = guard.0.to_string_lossy().into_owned();
             let server: ServerGuard =
-                spawn_infinityd(&bin, cells, &[&["--data-dir", &dir_s], &pins[..]].concat())?;
+                spawn_infinityd(infinityd, cells, &[&["--data-dir", &dir_s], &pins[..]].concat())?;
             let port = server.port;
             (Some(guard), Some(server), port)
         }
@@ -1700,7 +1701,7 @@ pub fn cmd_ycsb(args: &[String]) -> Result<(), String> {
         &gates_list,
         &m,
         &env,
-        reference_box,
+        &nodes,
         &artifacts_root,
         &format!(
             "cells: {cells} · conns: {conns} · pipeline: {pipeline} · duration: {}s · \

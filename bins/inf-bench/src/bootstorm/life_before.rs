@@ -8,6 +8,7 @@ use crate::gaterun::{
     GRACEFUL_STOP_DEADLINE_S, max_field, scrape_cells, spawn_infinityd, sum_field,
 };
 use crate::load::{LoadSpec, run_checked as run_load};
+use crate::node::NodeBinary;
 use crate::resp::{connect, request};
 
 /// The `everysec` load of a busy life, log bytes a second and cell: a tenth
@@ -52,7 +53,7 @@ impl LifeBefore {
     }
 
     /// Lives it on the directory `extra` names, and ends it.
-    pub(super) fn live(self, bin: &str, cells: u16, extra: &[&str]) -> Result<(), String> {
+    pub(super) fn live(self, bin: &NodeBinary, cells: u16, extra: &[&str]) -> Result<(), String> {
         if self == LifeBefore::None {
             return Ok(());
         }

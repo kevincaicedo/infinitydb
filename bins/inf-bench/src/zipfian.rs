@@ -22,6 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cli::Flags;
 use crate::gaterun::{ServerGuard, spawn_infinityd, spawn_redis};
+use crate::node::{NodeBinary, RunNodes};
 use crate::resp::{connect, encode_command, reply_len};
 
 /// Deterministic SplitMix64 — the trace must be byte-for-byte identical
@@ -231,7 +232,7 @@ fn replay(
 /// Spawns both engines under `allkeys-lfu`, replays the identical trace, and
 /// returns each engine's hit rate.
 pub fn run_parity(
-    infinityd_bin: &str,
+    infinityd_bin: &NodeBinary,
     redis_bin: &str,
     p: &ParityParams,
 ) -> Result<ParityResult, String> {
@@ -286,10 +287,11 @@ pub fn cmd_zipfian(args: &[String]) -> Result<(), String> {
     let cells = flags.u16_or("cells", 1)?;
     let window = flags.usize_or("window", 256)?.max(1);
     let threshold_pp = flags.f64_or("threshold-pp", 2.0)?;
-    let infinityd_bin = flags.str_or("infinityd-bin", &crate::cli::default_infinityd_bin());
+    let nodes = RunNodes::of(&flags)?;
+    let infinityd = &nodes.candidate;
     let redis_bin = flags.str_or("redis-bin", "redis-server");
     let artifacts_root = flags.str_or("artifacts-root", ".artifacts/m1");
-    let reference_box = flags.bool("reference-box");
+    let reference_box = nodes.reference_box;
 
     if keyspace == 0 || keyspace > u64::from(u32::MAX) {
         return Err("--keyspace must be in 1..=4294967295".into());
@@ -317,7 +319,7 @@ pub fn cmd_zipfian(args: &[String]) -> Result<(), String> {
          {warmup} warmup + {ops} measured ops, {cells} cell(s)"
     );
 
-    let result = run_parity(&infinityd_bin, &redis_bin, &params)?;
+    let result = run_parity(infinityd, &redis_bin, &params)?;
     let infinity_pct = result.infinity.hit_rate() * 100.0;
     let redis_pct = result.redis.hit_rate() * 100.0;
     let pp = result.pp_below();
@@ -332,9 +334,10 @@ pub fn cmd_zipfian(args: &[String]) -> Result<(), String> {
     let stamp = unix_stamp();
     let dir = format!("{artifacts_root}/{stamp}-zipfian");
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {dir}: {e}"))?;
+    let node = nodes.lines();
     let report = format!(
         "# zipfian LFU hit-rate parity\n\n\
-         tier: {tier}\n\
+         tier: {tier}\n{node}\n\
          seed: {seed:#x} · keyspace: {keyspace} · theta: {theta} · maxmemory: {maxmemory_mb} MiB · \
          cells: {cells} · value: {value_size} B · ops: {ops} (warmup {warmup})\n\n\
          | engine | policy | hits | measured | hit rate |\n\

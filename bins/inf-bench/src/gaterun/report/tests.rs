@@ -47,8 +47,15 @@ fn report_for(
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    let result =
-        finish(milestone, gates, m, &EnvFacts::quiet(), reference, root.to_str().unwrap(), "test");
+    let result = finish(
+        milestone,
+        gates,
+        m,
+        &EnvFacts::quiet(),
+        &RunNodes::for_test(reference),
+        root.to_str().unwrap(),
+        "test",
+    );
     let dir = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
     let body = std::fs::read_to_string(dir.join("report.md")).unwrap();
     std::fs::remove_dir_all(root).unwrap();
@@ -148,7 +155,15 @@ fn others_beside_the_node_after_the_rows_fail_a_strict_run() {
     let root = std::env::temp_dir().join(format!("inf-report-after-{}", std::process::id()));
     let report_of = |env: &EnvFacts, at: &str| {
         let root = root.join(at);
-        let result = finish("m9", &gates, &m, env, false, root.to_str().unwrap(), "test");
+        let result = finish(
+            "m9",
+            &gates,
+            &m,
+            env,
+            &RunNodes::for_test(false),
+            root.to_str().unwrap(),
+            "test",
+        );
         let dir = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
         (result, std::fs::read_to_string(dir.join("report.md")).unwrap())
     };

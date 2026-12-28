@@ -1,6 +1,7 @@
 //! M4.5-S39b rows: segment recycling under the pool wait (ADR-0090).
 
 use super::*;
+use crate::node::NodeBinary;
 
 // ---- M4.5-S39b: segment recycling (ADR-0090 D6 as amended) -----------------
 
@@ -142,7 +143,7 @@ impl S39bLeg {
 /// — fresh only — creates + fans the flat `always` namespace.
 pub(super) fn s39b_spawn(
     flags: &Flags,
-    infinityd: &str,
+    infinityd: &NodeBinary,
     cells: u16,
     dir: &str,
     arm_args: &[&str],
@@ -187,7 +188,7 @@ pub(super) fn s39b_spawn(
 /// every cell (the recycled log's residue is what the reader meets).
 fn s39b_recovery(
     flags: &Flags,
-    infinityd: &str,
+    infinityd: &NodeBinary,
     cells: u16,
     dir: &str,
     arm_args: &[&str],
@@ -222,7 +223,7 @@ fn s39b_recovery(
 #[allow(clippy::too_many_arguments)]
 fn s39b_leg(
     flags: &Flags,
-    infinityd: &str,
+    infinityd: &NodeBinary,
     cells: u16,
     duration: u64,
     idle_s: u64,
@@ -335,7 +336,7 @@ fn s39b_leg(
 /// `always` p50/p99 and read ratios, and the recovery-time ratio.
 pub(super) fn s39b_recycle_row(
     flags: &Flags,
-    infinityd: &str,
+    infinityd: &NodeBinary,
     cells: u16,
     duration: u64,
     replicates: usize,
