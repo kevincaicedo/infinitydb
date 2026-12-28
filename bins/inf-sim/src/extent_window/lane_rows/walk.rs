@@ -808,7 +808,7 @@ fn a_walk_of_one_cell_has_the_models_replies() {
 fn a_walk_whose_settings_move_has_the_models_replies() {
     walks(true, 1, None, 3, &[0], 0x800..0x804);
     walks(true, 2, None, 6, &[0, 1], 0x810..0x816);
-    walks(true, 4, Some(8), 6, &[1, 1, 0, 2], 0x820..0x824);
+    walks(true, 4, Some(8), 6, &[1, 1, 0, 2], 0x820..0x826);
 }
 
 #[test]

@@ -55,7 +55,6 @@ pub(crate) mod boot;
 mod ckpt;
 mod everysec_age;
 mod extent_window;
-#[cfg_attr(not(test), expect(dead_code, reason = "the attach owes its first sync next"))]
 pub(crate) mod extents;
 #[cfg(inf_canary_stage_past_footer)]
 mod past_footer;
@@ -65,6 +64,7 @@ pub(crate) use ckpt::{DurableThrough, ImageEnd};
 use everysec_age::EverysecAge;
 pub(crate) use everysec_age::EverysecMark;
 pub(crate) use extent_window::{Arrival, ExtentTurn, ExtentWaiters};
+use extents::Extents;
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
 
@@ -321,6 +321,9 @@ pub enum DrainHold {
     FramesUnwritten { count: usize },
     /// Registered fsyncs not yet completed.
     FsyncsPending { count: usize },
+    /// Extents in the making, and directories with a sync owed or in the
+    /// driver (ADR-0261 D6).
+    Extents { units: u32, syncs: u32 },
     /// A barrier is owed: the ledger's due by its values.
     BarrierOwed(Due),
     /// A checkpoint is in flight.
@@ -736,6 +739,8 @@ pub(crate) struct DurableCell<F: SegmentFs> {
     /// the ledger's extent units, in what order; opened and closed by the
     /// LOG step.
     pub extent_waiters: ExtentWaiters,
+    /// The extents in the making and the directories' syncs (ADR-0261 D4).
+    pub(crate) extents: Extents<F::File>,
     /// Fuzzy-checkpoint driver (M2-S10, ADR-0221 D10).
     pub ckpt: CkptCell<F>,
     /// MANIFEST + truncation driver (M2-S11, ADR-0221 D15, D16).
@@ -917,6 +922,7 @@ impl<F: SegmentFs> DurableCell<F> {
             ack_gate: WatermarkGate::build(ack_seat),
             drained: WaitList::unit(nodes),
             extent_waiters: ExtentWaiters::new(nodes),
+            extents: Extents::new(),
             ckpt,
             manifest,
             zero_window: AlignedBox::new(ZERO_FILL_SLICE_BYTES as usize),
@@ -1357,7 +1363,10 @@ impl<F: SegmentFs> DurableCell<F> {
     /// until it has sealed, beyond the turns already out. One closing is
     /// one hold episode.
     fn extent_hold(&mut self) -> bool {
-        if !self.commit.extent_barrier_pending() {
+        // Canary: the frame waits for the extent's own barrier alone.
+        let names_awaited =
+            self.extents.names_awaited() && !cfg!(inf_canary_frame_before_attach_syncs);
+        if !self.commit.extent_barrier_pending() && !names_awaited {
             return false;
         }
         // Canary: nothing closes the window.
@@ -1727,6 +1736,21 @@ impl<F: SegmentFs> DurableCell<F> {
         self.commit.owe_through_now(SyncAsker::Stop);
     }
 
+    /// Pushes the directories' syncs that are owed (ADR-0261 D3), each charged
+    /// as a blob write's op of no bytes.
+    pub fn issue_dir_syncs(&mut self, mut push: impl FnMut(IoOp)) {
+        let mut pushed = 0;
+        self.extents.issue(|op| {
+            pushed += 1;
+            push(op);
+        });
+        // Canary: the device's budget sees none.
+        #[cfg(not(inf_canary_dir_sync_unmetered))]
+        if pushed > 0 {
+            self.charge_foreground(IoClass::BlobWrite, 0, pushed);
+        }
+    }
+
     /// `Ok` when nothing durable is in motion: nothing staged, no frame in
     /// flight, no fsync pending, no barrier owed (the ledger's coverage
     /// target, ADR-0199 D1), no checkpoint or MANIFEST transition open; else
@@ -1748,6 +1772,13 @@ impl<F: SegmentFs> DurableCell<F> {
         let fsyncs = self.commit.pending_fsyncs();
         if fsyncs > 0 {
             return Err(DrainHold::FsyncsPending { count: fsyncs });
+        }
+        // Canary: the stop looks at no extent and no directory.
+        #[cfg(not(inf_canary_stop_skips_extents))]
+        if let (units, syncs) = self.extents.out()
+            && (units, syncs) != (0, 0)
+        {
+            return Err(DrainHold::Extents { units, syncs });
         }
         if let Some(due) = self.commit.due() {
             return Err(DrainHold::BarrierOwed(due));
@@ -1808,6 +1839,13 @@ impl<F: SegmentFs> DurableCell<F> {
             let _ = self.commit.on_fsync_error(token_ticket(token));
         }
         self.fail_stop("I/O", &format!("errno {errno} on {:?}", token.class()))
+    }
+
+    /// A directory's sync failed (ADR-0261 D4). A kernel that dropped the entry
+    /// answers the next sync with nothing to write, so no later one proves it:
+    /// the cell stops, as at a round's failed barrier.
+    pub fn on_dir_sync_error(&mut self, token: CompletionToken, errno: i32) -> ! {
+        self.fail_stop("directory sync", &format!("errno {errno} on {:?}", token.class()))
     }
 
     /// Tier-flush groups and compaction reads are offered here (ADR-0088

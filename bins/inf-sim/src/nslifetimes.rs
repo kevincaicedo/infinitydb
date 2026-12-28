@@ -2433,7 +2433,9 @@ mod tests {
     /// so a second namespace's only file, id 0 too, would wait behind it.
     #[test]
     fn tf1_a_retry_consumed_while_armed_moves_the_role_to_its_successor() {
-        const SEED: u64 = 0x2;
+        // A seed at which the older file's unlink runs ahead of the newer's
+        // retry, whose attempt would take the one failure armed below.
+        const SEED: u64 = 0x3;
         let leg = LifetimesLeg::Pace;
         let scenario = scenario(SEED, leg);
         let clock = Rc::new(VirtualClock::new(Nanos(1)));

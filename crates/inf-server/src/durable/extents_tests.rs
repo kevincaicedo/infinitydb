@@ -38,9 +38,10 @@ impl Rig {
 
     fn attach(&mut self) {
         let open = |dir: &str| self.disk.open_dir(Path::new(dir)).expect("opens");
-        let out = DirSyncOut { ns: NS, cold: self.cold, hold: LifetimeHold::of(&self.owner) };
-        let dirs = Attached { shard: open("shard-0"), ns: open("shard-0/ns-7"), out };
-        self.extents.attach(self.pos, dirs);
+        let hold = LifetimeHold::of(&self.owner);
+        let out = DirSyncOut { ns: NS, cold: Some(self.cold), hold };
+        let (shard, ns) = (open("shard-0"), open("shard-0/ns-7"));
+        self.extents.attach(Attached { pos: self.pos, shard, ns, out });
     }
 
     fn issued(&mut self) -> Vec<(DirFd, CompletionToken)> {

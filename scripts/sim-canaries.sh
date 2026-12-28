@@ -1846,6 +1846,14 @@ ordered_rows=(
   "inf_canary_extent_pair_reaped_half crate-test inf-log lib a_unit_ends_once_with_nothing_out_in_every_order a close beside an operation"
   "inf_canary_extent_name_any_sync crate-test inf-log lib a_unit_ends_once_with_nothing_out_in_every_order a receipt before its name's sync"
   "inf_canary_extent_close_same_entry crate-test inf-sim/dst test:tier_ops an_extents_close_ends_an_entry_after_its_push an extent's close ended in its own entry"
+  # ADR-0261 D4, D6: the attach's three syncs, their charge, their holds.
+  "inf_canary_attach_names_unsynced crate-test inf-sim/dst lib boot_order::attach::a_new_namespaces_first_extent_outlives_a_cut_of_the_unsynced_names acknowledged: true"
+  "inf_canary_frame_before_attach_syncs crate-test inf-sim/dst lib boot_order::attach::a_first_extents_answer_waits_for_its_directorys_names ANSWERED BEFORE ITS DIRECTORY'S NAMES"
+  "inf_canary_dir_sync_unmetered crate-test inf-sim/dst lib boot_order::attach::an_attach_syncs_its_three_directories_once_and_charges_each UNMETERED"
+  "inf_canary_dir_sync_error_swallowed crate-test inf-sim/dst lib boot_order::attach::a_failed_sync_of_a_new_namespaces_directory_stops_the_node the node ran on over a failed directory sync"
+  "inf_canary_stop_skips_extents crate-test inf-sim/dst lib boot_order::attach::a_stop_waits_for_a_directorys_sync STOPPED OVER A DIRECTORY'S SYNC"
+  "inf_canary_dir_sync_no_hold crate-test inf-server lib a_directorys_sync_holds_the_drain HANDED ON UNDER A DIRECTORY'S SYNC"
+  "inf_canary_dir_sync_twice crate-test inf-server lib an_attach_syncs_three_directories_one_at_a_time_and_holds_its_namespace one sync a turn"
   # A write the disk budget refused asks compaction for its bytes until they fit (ADR-0063 D2).
   # Planted, the refusal is forgotten at the next refresh, which leaves a few bytes to admit: the
   # table is refused for good beside its dead bytes.

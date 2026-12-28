@@ -22,6 +22,7 @@ use inf_server::{SegmentIoMode, SimDisk, StallConfig};
 
 use crate::durable::{DurableScenario, MiniClient, Node, TraceObserver, boot, build_disk, bulk};
 
+mod attach;
 mod controls;
 mod drops;
 mod empty_seal;
@@ -48,6 +49,8 @@ enum Class {
     Always,
     /// An `everysec` tiered namespace whose values ride extents.
     Blob,
+    /// An `always` one.
+    AlwaysBlob,
 }
 
 /// The namespaces of a rig whose rows read the log alone.
@@ -61,6 +64,7 @@ impl Class {
             Class::Everysec => b"everysec",
             Class::Always => b"always",
             Class::Blob => b"blob",
+            Class::AlwaysBlob => b"always-blob",
         }
     }
 
@@ -68,9 +72,9 @@ impl Class {
         let mut create: Vec<&[u8]> = vec![b"INF.NS", b"CREATE", self.name(), b"MODE", b"durable"];
         match self {
             Class::Everysec | Class::Always => create.extend([b"FSYNC".as_slice(), self.name()]),
-            Class::Blob => create.extend([
+            Class::Blob | Class::AlwaysBlob => create.extend([
                 b"FSYNC".as_slice(),
-                b"everysec",
+                if self == Class::Blob { b"everysec" } else { b"always" },
                 b"MEM-BUDGET",
                 b"3mb",
                 b"MUTABLE-FRACTION",
@@ -241,7 +245,7 @@ impl Record {
             Asked::Set(entry) => {
                 assert_eq!(reply, b"+OK\r\n", "{entry:?}");
                 self.answered.push(entry);
-                if entry.class == Class::Always {
+                if matches!(entry.class, Class::Always | Class::AlwaysBlob) {
                     self.owed.append(&mut self.answered);
                 }
             }
@@ -595,8 +599,10 @@ impl Rig {
             }
             if *value != b"$-1\r\n" {
                 let read = value.escape_ascii();
-                cuts.red
-                    .push(format!("A LIVE KEY'S VALUE IS GONE: {at}: {} reads {read}", entry.key));
+                cuts.red.push(format!(
+                    "A LIVE KEY'S VALUE IS GONE: {at}: {} reads {read}, acknowledged: {owed}",
+                    entry.key
+                ));
             } else if deleted {
                 // The `DEL` outlived the cut.
             } else if owed {

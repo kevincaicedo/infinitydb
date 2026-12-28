@@ -80,7 +80,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 self.with_durable(|cell| cell.on_manifest_synced(landed));
             }
             // Its slot is no ticket of the WAL's commit ledger.
-            TokenClass::DirSync => unreachable!("no op of the plane is a directory's own sync"),
+            TokenClass::DirSync => self.with_durable(|cell| cell.extents.synced(token)),
             TokenClass::ExtentSync => unreachable!("no op of the plane syncs an extent"),
             TokenClass::Accept
             | TokenClass::Recv
@@ -164,8 +164,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             TokenClass::TierCreate
             | TokenClass::ExtentWrite
             | TokenClass::ExtentSync
-            | TokenClass::ExtentClose
-            | TokenClass::DirSync => unreachable!("no op of the plane makes an extent"),
+            | TokenClass::ExtentClose => unreachable!("no op of the plane makes an extent"),
+            // Canary: a failed sync proves its names.
+            #[cfg(inf_canary_dir_sync_error_swallowed)]
+            TokenClass::DirSync => self.with_durable(|cell| cell.extents.synced(token)),
+            #[cfg(not(inf_canary_dir_sync_error_swallowed))]
+            TokenClass::DirSync => {
+                self.with_durable(|cell| match cell.on_dir_sync_error(token, errno) {});
+            }
             TokenClass::Wake => unreachable!("no op carries the class reserved for a wake"),
         }
     }

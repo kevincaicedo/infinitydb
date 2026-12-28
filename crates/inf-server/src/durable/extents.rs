@@ -142,7 +142,7 @@ struct Covered {
 /// descriptor, which its owner keeps, stays open under it.
 pub(crate) struct DirSyncOut {
     pub(crate) ns: NsId,
-    pub(crate) cold: DirFd,
+    pub(crate) cold: Option<DirFd>,
     #[allow(dead_code, reason = "held for its drop")]
     pub(crate) hold: LifetimeHold,
 }
@@ -167,12 +167,12 @@ struct DirSync<File> {
 impl<File: SegmentFile> DirSync<File> {
     /// The directory the sync is of.
     fn dir(&self) -> DirFd {
-        let held = |dir: &SegmentDir<File>| dir.dir_fd().expect("the plane's handles have fds");
-        match &self.step {
-            Step::Shard { shard, .. } => held(shard),
-            Step::Namespace { ns } => held(ns),
+        let fd = match &self.step {
+            Step::Shard { shard, .. } => shard.dir_fd(),
+            Step::Namespace { ns } => ns.dir_fd(),
             Step::Cold => self.out.cold,
-        }
+        };
+        fd.expect("the plane's handles have fds")
     }
 
     /// Whether the directory `cold/` itself may still be lost to a power cut.
@@ -210,6 +210,7 @@ struct NsDir<File> {
 
 /// The directories an attach opened, their syncs owed.
 pub(crate) struct Attached<File> {
+    pub(crate) pos: GrantPos,
     pub(crate) shard: SegmentDir<File>,
     pub(crate) ns: SegmentDir<File>,
     pub(crate) out: DirSyncOut,
@@ -232,15 +233,21 @@ impl<File: SegmentFile> Extents<File> {
         Extents { units: BlobUnits::new(), dirs, owed: 0, awaited: 0 }
     }
 
-    /// A namespace is attached at `pos`: its three syncs are owed from here.
-    pub(crate) fn attach(&mut self, pos: GrantPos, dirs: Attached<File>) {
-        let Attached { shard, ns, out } = dirs;
+    /// A namespace is attached: its three syncs are owed from here.
+    pub(crate) fn attach(&mut self, dirs: Attached<File>) {
+        let Attached { pos, shard, ns, out } = dirs;
         let state = &mut self.dirs[pos.index()].state;
         assert!(
             matches!(state, DirState::Idle(None)),
             "attach-over-a-sync: a grant position given out with a directory's sync owed"
         );
-        *state = DirState::Idle(Some(DirSync { step: Step::Shard { shard, ns }, out }));
+        // Canary: the names of `ns-N` and `cold` are left to the kernel.
+        let step = if cfg!(inf_canary_attach_names_unsynced) {
+            Step::Cold
+        } else {
+            Step::Shard { shard, ns }
+        };
+        *state = DirState::Idle(Some(DirSync { step, out }));
         self.owed |= 1 << pos.index();
     }
 
@@ -254,6 +261,9 @@ impl<File: SegmentFile> Extents<File> {
                 DirState::Idle(Some(sync)) => {
                     dir.syncs = dir.syncs.wrapping_add(1);
                     let token = CompletionToken::new(TokenClass::DirSync, at as u32, dir.syncs);
+                    push(IoOp::DirSync { fd: sync.dir(), token });
+                    // Canary: a directory's sync beside its own.
+                    #[cfg(inf_canary_dir_sync_twice)]
                     push(IoOp::DirSync { fd: sync.dir(), token });
                     let covered = self.units.sync_pushed(sync.out.ns);
                     dir.state = DirState::Syncing(sync, covered);
