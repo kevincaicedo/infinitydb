@@ -11,6 +11,8 @@ struct Verdicts {
     failed: Vec<String>,
     /// Rows that other commands read and that this run has no value of.
     others: usize,
+    /// Rows this run owes and has no value of, that bind nothing.
+    told_short: usize,
 }
 
 impl Verdicts {
@@ -33,6 +35,7 @@ fn gate_verdicts(gates: &[gates::Gate], m: &Measurements, reference_box: bool) -
         missing: Vec::new(),
         failed: Vec::new(),
         others: 0,
+        told_short: 0,
     };
     println!("\n== gate verdicts ==");
     for gate in gates {
@@ -42,7 +45,10 @@ fn gate_verdicts(gates: &[gates::Gate], m: &Measurements, reference_box: bool) -
                 result.others += 1;
                 ("—".into(), format!("not this verb's ({})", gate.reader.command()))
             }
-            None if gate.informational => ("—".into(), "UNMEASURED (informational)".into()),
+            None if gate.informational => {
+                result.told_short += 1;
+                ("—".into(), "UNMEASURED (informational)".into())
+            }
             None => {
                 result.missing.push(format!("{} ({})", gate.id, gate.source));
                 ("—".into(), "UNMEASURED STOP — INCOMPLETE".into())
@@ -139,8 +145,10 @@ pub(super) fn finish(
         report.push_str(&format!("**INCOMPLETE / FAILED — NOT citation-grade**\n\n{reason}\n\n"));
     } else {
         report.push_str(&format!(
-            "status: COMPLETE — every row this run owes is measured; {} of the file's {} rows are \
-             other commands' and are judged by none of this\n\n",
+            "status: COMPLETE — every binding row this run owes is measured, {} that bind nothing \
+             are not; {} of the file's {} rows are other commands' and are judged by none of \
+             this\n\n",
+            verdicts.told_short,
             verdicts.others,
             gates.len()
         ));

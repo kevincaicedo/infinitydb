@@ -116,6 +116,7 @@ fn missing_informational_measurement_does_not_fail_a_complete_run() {
     result.unwrap();
     assert!(body.contains("UNMEASURED (informational)"));
     assert!(body.contains("status: COMPLETE"));
+    assert!(body.contains("1 that bind nothing are not"), "the status hides no row: {body}");
 }
 
 #[test]
