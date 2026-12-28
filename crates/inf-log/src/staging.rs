@@ -368,6 +368,7 @@ impl StagingRing {
     /// Append one effect's record in place (EXECUTE step). Refuses with
     /// typed [`StagingFull`] when the frame would exceed capacity — the
     /// caller's backpressure signal; the effect is *not* partially staged.
+    #[inline]
     pub fn stage(&mut self, effect: &MutationEffect<'_>) -> Result<StagedAt, StagingFull> {
         let record = effect.record();
         // A record beyond `u32` is refused as full, never truncated into

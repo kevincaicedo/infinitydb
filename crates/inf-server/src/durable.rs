@@ -991,6 +991,7 @@ impl<F: SegmentFs> DurableCell<F> {
     /// Stage one effect. [`Self::admit`] answered `Fits` to a conservative
     /// estimate, so refusal here is an invariant violation, not
     /// backpressure. Returns the record's durable seq.
+    #[inline]
     pub fn stage(&mut self, effect: &MutationEffect<'_>, class: FsyncClass) -> u64 {
         // Canary: an effect applied under a walk is staged past its footer.
         #[cfg(inf_canary_stage_past_footer)]
@@ -1004,6 +1005,7 @@ impl<F: SegmentFs> DurableCell<F> {
     }
 
     /// [`Self::stage`]'s body.
+    #[inline]
     fn stage_now(&mut self, effect: &MutationEffect<'_>, class: FsyncClass) -> u64 {
         assert!(!self.failed, "staging into a failed durable cell");
         let _at = self.staging.stage(effect).expect("admission pre-checked by admit");
