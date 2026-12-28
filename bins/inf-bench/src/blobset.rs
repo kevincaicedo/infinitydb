@@ -1010,8 +1010,8 @@ fn env_header(run: &BlobSetArgs, command: &str) -> String {
         "dev (not a claim; never published)"
     };
     format!(
-        "date: {stamp} (unix)\ntier: {tier}\n{node}\nenv-check: {}\ndata-root filesystem: {filesystem}\n\
-         probes: {}\ncommand: {command}\n",
+        "date: {stamp} (unix)\ntier: {tier}\n{node}\nenv-check: {}\n\
+         data-root filesystem: {filesystem}\nprobes: {}\ncommand: {command}\n",
         if env.ok() { "OK" } else { "FAILED (overridden — not citation-grade)" },
         probes.join("; ")
     )

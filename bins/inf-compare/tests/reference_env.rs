@@ -7,8 +7,14 @@
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
+/// Each test writes a script and has it run: a child that another thread forks
+/// meanwhile holds the script open for writing, and Linux then refuses to run it.
+#[allow(clippy::disallowed_types, reason = "one test at a time writes a script and runs it")]
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn missing_unexecutable_and_failed_checkers_refuse_before_launch_or_artifacts() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let root = std::env::temp_dir().join(format!("inf-compare-reference-{}", std::process::id()));
     // The comparator reads its checker from the target root that built it, the
     // siblings of its own directory, so a copy of it in a fixture root reads
@@ -46,6 +52,7 @@ fn missing_unexecutable_and_failed_checkers_refuse_before_launch_or_artifacts() 
 #[cfg(target_os = "linux")]
 #[test]
 fn a_binding_run_starts_the_releases_node_alone() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let root = std::env::temp_dir().join(format!("inf-compare-node-{}", std::process::id()));
     let release = root.join("target/release");
     std::fs::create_dir_all(&release).unwrap();
