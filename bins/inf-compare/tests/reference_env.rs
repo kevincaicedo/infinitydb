@@ -7,15 +7,19 @@
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
-// Each test writes a script and has it run: a child that another thread forks
-// meanwhile holds the script open for writing, and Linux then refuses to run it.
-// nextest-in-process: a race between the threads of one test process
-#[allow(clippy::disallowed_types, reason = "one test at a time writes a script and runs it")]
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// A script that this process may run at once. Its bytes are written by `cp`,
+/// never by this process: a child that the other test forks holds, until
+/// its own exec, each file that is open for writing here, and Linux refuses to
+/// run a program that is open for writing.
+fn script(path: &std::path::Path, text: &str) {
+    let source = path.with_extension("text");
+    std::fs::write(&source, text).unwrap();
+    let copied = std::process::Command::new("cp").arg(&source).arg(path).status().unwrap();
+    assert!(copied.success(), "copy {}", source.display());
+}
 
 #[test]
 fn missing_unexecutable_and_failed_checkers_refuse_before_launch_or_artifacts() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let root = std::env::temp_dir().join(format!("inf-compare-reference-{}", std::process::id()));
     // The comparator reads its checker from the target root that built it, the
     // siblings of its own directory, so a copy of it in a fixture root reads
@@ -29,7 +33,7 @@ fn missing_unexecutable_and_failed_checkers_refuse_before_launch_or_artifacts() 
         [(None, "unavailable"), (Some(0o600), "unavailable"), (Some(0o700), "failed")]
     {
         if let Some(mode) = mode {
-            std::fs::write(&checker, "#!/bin/sh\nexit 7\n").unwrap();
+            script(&checker, "#!/bin/sh\nexit 7\n");
             std::fs::set_permissions(&checker, std::fs::Permissions::from_mode(mode)).unwrap();
         }
         let output = Command::new(&bin)
@@ -53,7 +57,6 @@ fn missing_unexecutable_and_failed_checkers_refuse_before_launch_or_artifacts() 
 #[cfg(target_os = "linux")]
 #[test]
 fn a_binding_run_starts_the_releases_node_alone() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let root = std::env::temp_dir().join(format!("inf-compare-node-{}", std::process::id()));
     let release = root.join("target/release");
     std::fs::create_dir_all(&release).unwrap();
@@ -62,7 +65,7 @@ fn a_binding_run_starts_the_releases_node_alone() {
     assert!(copied.unwrap().success(), "copy the comparator into {}", root.display());
     let judge = release.join("inf-bench");
     let row = "echo \"  release-node         FAIL  $3 is another build\"";
-    std::fs::write(&judge, format!("#!/bin/sh\n[ \"$2\" = --node ] && {row}\nexit 0\n")).unwrap();
+    script(&judge, &format!("#!/bin/sh\n[ \"$2\" = --node ] && {row}\nexit 0\n"));
     std::fs::set_permissions(&judge, std::fs::Permissions::from_mode(0o700)).unwrap();
     let run = |extra: &[&str]| {
         let output = Command::new(&bin)
