@@ -1107,14 +1107,19 @@ fn tiered_namespace_argument_errors_match_redis() {
     );
 }
 
-/// Batch 58 (review 2026-08-30, F-L05-05): the deadline millisecond is
-/// served. Redis's read path is `now > when` — at `now == when` `PTTL`
-/// answers 0 and `GET` the value; the key is gone from the next
-/// millisecond. Both servers get the same shape: N keys with staggered
-/// `PXAT` deadlines, and a tight loop of pipelined `PTTL` + `GET` pairs
-/// per key until `PTTL` goes negative. Loopback samples the deadline
-/// millisecond tens of times per key, so "never a 0" is a semantic, not
-/// a sampling, outcome — the pre-fix node stepped from `1` to `-2`.
+/// The deadline millisecond is served. Redis's read path is `now > when`:
+/// at `now == when` `PTTL` answers 0 and `GET` the value, and the key is
+/// gone from the next millisecond.
+///
+/// Each command reads its server's clock anew, so the millisecond may pass
+/// between two of one pipeline. The verdict is therefore taken by that same
+/// clock: a second key, whose deadline is an hour past the last of the
+/// others, stands before and after each `PTTL` + `GET` pair, and what is
+/// left of it is the millisecond its server is in. A pair is judged where
+/// both sides say one millisecond; else a tick passed inside it, and it says
+/// nothing of either. Three milliseconds are judged, and each has to be met:
+/// the one before the deadline, the deadline's own and the one after, so an
+/// expiry early or late by one is red by the answer itself.
 #[test]
 fn deadline_millisecond_read_matches_redis() {
     let Some((_node_guard, mut node)) = infinityd(1, scratch_base()) else {
@@ -1122,9 +1127,23 @@ fn deadline_millisecond_read_matches_redis() {
         return;
     };
     let (_oracle_guard, mut oracle) = oracle();
+    // Redis's active expiry, and no read of it, takes a key within its
+    // deadline millisecond when its cycle comes then; ours keeps to the one
+    // rule and stays on. It is on again after: an oracle may be another
+    // test's next.
+    let active = |oracle: &mut TcpStream, on: &str| {
+        assert_eq!(cmd(oracle, &mut Vec::new(), &["DEBUG", "SET-ACTIVE-EXPIRE", on]), b"+OK\r\n");
+    };
+    active(&mut oracle, "0");
     const KEYS: u64 = 8;
+    const STEP_MS: u64 = 60;
+    /// From a key's deadline to the clock key's, less the key's own step.
+    const FAR_MS: u64 = 3_600_000;
+    /// (the millisecond, counted from the deadline's own; the reply of
+    /// `PTTL`; the reply of `GET`), each once.
+    type Said = BTreeSet<(i64, i64, Vec<u8>)>;
     #[allow(clippy::disallowed_methods)] // wall-clock deadlines on the test thread, not cell code
-    fn sample(stream: &mut TcpStream, who: &str) -> (u64, BTreeSet<Vec<u8>>) {
+    fn sample(stream: &mut TcpStream, who: &str, said: &mut Said) {
         let mut buf = Vec::new();
         let unix_ms = || {
             std::time::SystemTime::now()
@@ -1133,62 +1152,73 @@ fn deadline_millisecond_read_matches_redis() {
                 .unwrap_or(0)
         };
         let base = unix_ms() + 300;
+        let far = (base + FAR_MS).to_string();
+        assert_eq!(cmd(stream, &mut buf, &["SET", "dl:clock", "v", "PXAT", &far]), b"+OK\r\n");
         for i in 0..KEYS {
             let key = format!("dl:{i}");
-            let at = (base + 60 * i).to_string();
+            let at = (base + STEP_MS * i).to_string();
             assert_eq!(cmd(stream, &mut buf, &["SET", &key, "v", "PXAT", &at]), b"+OK\r\n");
         }
-        let mut zero_seen = 0u64;
-        let mut gets_at_zero = BTreeSet::new();
         for i in 0..KEYS {
             let key = format!("dl:{i}");
-            let deadline = base + 60 * i;
-            while unix_ms() + 30 < deadline {
+            while unix_ms() + 30 < base + STEP_MS * i {
                 #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            let mut seen_zero_here = false;
+            let mut frame = Vec::new();
+            for argv in [["PTTL", "dl:clock"], ["PTTL", &key], ["GET", &key], ["PTTL", "dl:clock"]]
+            {
+                frame.extend_from_slice(&encode_command(&argv.map(str::to_string)));
+            }
+            // What is left of the clock key in this key's deadline millisecond.
+            let at_deadline = (FAR_MS - STEP_MS * i) as i64;
             loop {
-                let mut frame = encode_command(&["PTTL".to_string(), key.clone()]);
-                frame.extend_from_slice(&encode_command(&["GET".to_string(), key.clone()]));
                 stream.write_all(&frame).expect("write");
-                let pttl_reply = read_frames(stream, &mut buf, 1);
-                let get_reply = read_frames(stream, &mut buf, 1);
-                let pttl = parse_int_reply(&pttl_reply)
-                    .unwrap_or_else(|| panic!("{who}: PTTL reply {pttl_reply:?}"));
-                if pttl == 0 && !seen_zero_here {
-                    seen_zero_here = true;
-                    gets_at_zero.insert(get_reply);
-                }
-                if pttl < 0 {
+                let mut int = || {
+                    let reply = read_frames(stream, &mut buf, 1);
+                    parse_int_reply(&reply).unwrap_or_else(|| panic!("{who}: PTTL reply {reply:?}"))
+                };
+                let (before, pttl) = (int(), int());
+                let get = read_frames(stream, &mut buf, 1);
+                let after = parse_int_reply(&read_frames(stream, &mut buf, 1)).expect("PTTL reply");
+                let past = at_deadline - before;
+                if past > 1 {
                     break;
                 }
+                if past >= -1 && before == after {
+                    said.insert((past, pttl, get));
+                }
             }
-            zero_seen += u64::from(seen_zero_here);
         }
-        (zero_seen, gets_at_zero)
     }
-    // The engagement is reached, not timed: a loaded box samples again.
+    // The engagement is reached, not timed: a loaded box samples again, and
+    // every pair judged so far stays in the set.
     let deadline = hang::Deadline::hang("a sampled deadline millisecond");
     let reached = |stream: &mut TcpStream, who: &str| {
-        let mut gets_at_zero = BTreeSet::new();
+        let mut said = Said::new();
         loop {
-            let (zero, gets) = sample(stream, who);
-            gets_at_zero.extend(gets);
-            if zero > 0 {
-                return gets_at_zero;
+            sample(stream, who, &mut said);
+            if (-1..=1).all(|ms| said.iter().any(|(at, ..)| *at == ms)) {
+                return said;
             }
-            deadline.check(|| format!("VACUOUS: {who}: PTTL never answered 0 (inclusive expiry)"));
+            deadline.check(|| {
+                format!(
+                    "VACUOUS: {who}: no pair ran within one of the three milliseconds: {said:?}"
+                )
+            });
         }
     };
-    let oracle_gets = reached(&mut oracle, "redis");
+    let value = b"$1\r\nv\r\n";
+    let served =
+        Said::from([(-1, 1, value.to_vec()), (0, 0, value.to_vec()), (1, -2, b"$-1\r\n".to_vec())]);
+    let said = reached(&mut oracle, "redis");
+    active(&mut oracle, "1");
+    assert_eq!(said, served, "redis serves the value to PTTL 0 and no later");
     assert_eq!(
-        oracle_gets,
-        BTreeSet::from([b"$1\r\nv\r\n".to_vec()]),
-        "redis serves the value at PTTL 0"
+        reached(&mut node, "node"),
+        served,
+        "node serves the value to PTTL 0 and no later, as redis"
     );
-    let node_gets = reached(&mut node, "node");
-    assert_eq!(node_gets, oracle_gets, "node serves the value at PTTL 0, as redis");
 }
 
 // ---- `timeout` and a client the server is still answering (ADR-0193) ----
