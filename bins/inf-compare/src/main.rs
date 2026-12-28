@@ -307,7 +307,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     if engines.contains(&EngineKind::InfinityDb) {
         let elsewhere = docker || attach.contains_key(&EngineKind::InfinityDb);
         let node = if elsewhere {
-            node::Node::elsewhere(reference_box)?
+            node::Node::elsewhere()
         } else {
             let judges = env::built_binaries("inf-bench");
             node::Node::started(lp.infinityd.clone(), &judges, reference_box)?

@@ -19,32 +19,27 @@ impl Node {
     /// The node that this run starts from `path`. A binding run takes the
     /// release's file alone; `--unsafe-env` excuses the box, not the file.
     pub fn started(path: PathBuf, judges: &[PathBuf], reference_box: bool) -> Result<Node, String> {
-        let said = judge(&path, judges);
-        Node::of(path, said, reference_box)
+        match judge(&path, judges) {
+            Ok(label) => Ok(Node { path, label }),
+            Err(why) if reference_box => Err(format!(
+                "--reference-box starts the release's infinityd alone (ADR-0254 D5): {why}; name \
+                 one by --infinityd-bin <out>/infinityd, of scripts/release-build.sh <out>"
+            )),
+            Err(why) => Ok(Node::native(path, &why)),
+        }
     }
 
-    /// A node of `--attach` or `--docker`: no file here says what it runs.
-    pub fn elsewhere(reference_box: bool) -> Result<Node, String> {
-        let why = "--attach and --docker start none from a file here".to_owned();
-        Node::of(PathBuf::from("infinityd"), Err(why), reference_box)
+    /// A node of `--attach` or `--docker`: no file here says what it runs. A
+    /// binding run has none, as `affinity::placement` takes host launches alone.
+    pub fn elsewhere() -> Node {
+        Node::native(
+            PathBuf::from("infinityd"),
+            "--attach and --docker start none from a file here",
+        )
     }
 
-    fn of(
-        path: PathBuf,
-        said: Result<String, String>,
-        reference_box: bool,
-    ) -> Result<Node, String> {
-        let label = match said {
-            Ok(label) => label,
-            Err(why) if reference_box => {
-                return Err(format!(
-                    "--reference-box starts the release's infinityd alone (ADR-0254 D5): {why}; \
-                     name one by --infinityd-bin <out>/infinityd, of scripts/release-build.sh <out>"
-                ));
-            }
-            Err(why) => format!("native build, not the release's ({why})"),
-        };
-        Ok(Node { path, label })
+    fn native(path: PathBuf, why: &str) -> Node {
+        Node { path, label: format!("native build, not the release's ({why})") }
     }
 }
 
@@ -88,12 +83,9 @@ mod tests {
     fn a_binding_run_refuses_what_a_dev_run_names() {
         let absent = || Node::started("infinityd".into(), &[], false).expect("named").label;
         assert!(absent().starts_with("native build, not the release's (no `inf-bench`"));
-        let refused = [Node::started("infinityd".into(), &[], true), Node::elsewhere(true)];
-        for node in refused {
-            let why = node.expect_err("refused");
-            assert!(why.contains("the release's infinityd alone"), "{why}");
-            assert!(why.contains("--infinityd-bin <out>/infinityd"), "{why}");
-        }
-        assert!(Node::elsewhere(false).expect("named").label.contains("--attach and --docker"));
+        let why = Node::started("infinityd".into(), &[], true).expect_err("refused");
+        assert!(why.contains("the release's infinityd alone"), "{why}");
+        assert!(why.contains("--infinityd-bin <out>/infinityd"), "{why}");
+        assert!(Node::elsewhere().label.contains("--attach and --docker"));
     }
 }

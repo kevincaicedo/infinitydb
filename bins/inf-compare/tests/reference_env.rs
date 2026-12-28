@@ -41,8 +41,9 @@ fn missing_unexecutable_and_failed_checkers_refuse_before_launch_or_artifacts() 
 }
 
 /// The box is clean by a stand-in checker, so the one refusal left is the
-/// node's (ADR-0254 D5): the judge's own row, then a node this run did not
-/// start. A dev run goes on and names the file.
+/// node's (ADR-0254 D5), in the judge's own words; and it launches its engines
+/// itself.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_binding_run_starts_the_releases_node_alone() {
     let root = std::env::temp_dir().join(format!("inf-compare-node-{}", std::process::id()));
@@ -66,11 +67,14 @@ fn a_binding_run_starts_the_releases_node_alone() {
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         String::from_utf8_lossy(&output.stderr).into_owned()
     };
-    let named = run(&["--infinityd-bin", "/x/infinityd"]);
+    let pins = ["--threads", "1", "--pin-start", "0", "--load-pin-start", "1"];
+    let named = run(&[&["--infinityd-bin", "/x/infinityd"], &pins[..]].concat());
     assert!(named.contains("/x/infinityd is another build"), "{named}");
     assert!(named.contains("the release's infinityd alone"), "{named}");
-    let attached = run(&["--attach", "infinitydb=127.0.0.1:1"]);
-    assert!(attached.contains("--attach and --docker start none"), "{attached}");
+    for elsewhere in [&["--attach", "infinitydb=127.0.0.1:1"][..], &["--docker"]] {
+        let said = run(&[elsewhere, &pins[..]].concat());
+        assert!(said.contains("requires Linux host launches"), "{said}");
+    }
     assert!(!root.join("out").exists());
     std::fs::remove_dir_all(root).unwrap();
 }
