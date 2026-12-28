@@ -183,6 +183,35 @@ fn a_failed_sync_loses_the_directory_made_under_it() {
     assert_eq!([stands(&before), stands(&under), stands(&since)], [true, false, true]);
 }
 
+/// A sync covers no directory made after it was sent (ADR-0253 D1), so a failed
+/// one after it takes that directory, and in every draw of the cut each name in
+/// it, whether or not the directory's own sync was asked.
+#[test]
+fn a_sync_covers_no_directory_made_since_it_was_sent() {
+    let cold = Cold::new();
+    let ns = cold.dir.parent().expect("the namespace's").to_path_buf();
+    let handle = cold.disk.open_dir(&ns).expect("its descriptor");
+    let fd = handle.dir_fd().expect("sim fd");
+    let late = ns.join("late");
+    let sent = cold.disk.sync_mark();
+    cold.disk.create_dir_all(&late).expect("made since");
+    cold.disk.driver_sync_directory_sent(fd, sent).expect("the sync's end");
+    let names = [late.join("asked"), late.join("unasked")];
+    for (name, asked) in names.iter().zip([true, false]) {
+        drop(cold.disk.create_meta(name).expect("a file"));
+        if asked {
+            cold.disk.sync_dir(&late).expect("its name");
+        }
+    }
+    fault::arm(TIER_DIR_SYNC_FAIL, FaultSpec::Nth(1));
+    assert_eq!(errno(cold.disk.driver_sync_directory(fd)), Some(libc::EIO));
+    for seed in 0..16 {
+        let cut = cold.disk.cut_copy(seed);
+        let left = names.each_ref().map(|name| cut.contents(name).is_some());
+        assert_eq!(left, [false; 2], "seed {seed}");
+    }
+}
+
 /// A file's data sync at a directory's number answers `Ok` and promises none
 /// of its names: the page promises an entry for a full sync of its directory
 /// alone (ADR-0261 D1), and the disk keeps to the page where every kernel does
