@@ -1440,41 +1440,54 @@ mod tests {
         assert!(rig.index.len() * 100 <= rig.index.capacity() * 85);
     }
 
-    /// A growth asks for each live slot past the first [`GROW_AHEAD`] once, in
-    /// slot order and exactly that far ahead of its hash; a deleted slot never.
+    /// A growth, and a rebuild at the same size, asks for each live slot past the
+    /// first [`GROW_AHEAD`] once, to the last one, in slot order and exactly that
+    /// far ahead of its hash; a deleted slot never.
     #[test]
     fn a_growth_asks_for_each_record_once_ahead_of_its_hash() {
-        let mut rig = Rig::new();
-        for i in 0..400 {
-            rig.upsert(format!("grow:{i}").as_bytes());
+        for recycled in [false, true] {
+            let mut rig = Rig::new();
+            let mut held = 0;
+            while held < 400 || rig.index.ctrl[rig.index.capacity - 1] & 0x80 != 0 {
+                rig.upsert(format!("grow:{held}").as_bytes());
+                held += 1;
+            }
+            let last = rig.index.slots[rig.index.capacity - 1].addr_raw() as usize;
+            let kept: Vec<bool> = (0..held).map(|i| i % 3 != 0 || i == last).collect();
+            for i in (0..held).filter(|i| !kept[*i]) {
+                assert!(rig.remove(format!("grow:{i}").as_bytes()));
+            }
+            let (live, capacity) = (rig.index.live, rig.index.capacity);
+            if recycled {
+                rig.index.tombstones = live;
+            }
+            let slots = |index: &Index| -> Vec<Option<ArenaAddr>> {
+                let live = |pos| index.ctrl[pos] & 0x80 == 0;
+                let addr = |pos: usize| ArenaAddr::from_raw(index.slots[pos].addr_raw()).unwrap();
+                (0..index.capacity).map(|pos| live(pos).then(|| addr(pos))).collect()
+            };
+            let old = slots(&rig.index);
+            assert!(old[capacity - 1].is_some(), "the last slot is asked for too");
+            let (asked, mut hashed) = (core::cell::RefCell::new(Vec::new()), 0);
+            let keys = &rig.keys;
+            rig.index.grow_ahead(
+                |addr| asked.borrow_mut().push(addr),
+                |addr, _| {
+                    let pos = old.iter().position(|slot| *slot == Some(addr)).expect("a live slot");
+                    let reach = (pos + GROW_AHEAD + 1).min(old.len());
+                    let want: Vec<_> = old[GROW_AHEAD.min(reach)..reach].iter().flatten().collect();
+                    assert_eq!(asked.borrow().iter().collect::<Vec<_>>(), want, "at slot {pos}");
+                    hashed += 1;
+                    Rig::hash(&keys[addr.to_raw() as usize])
+                },
+            );
+            assert_eq!((hashed, rig.index.len()), (live, live));
+            assert_eq!(rig.index.capacity, if recycled { capacity } else { capacity * 2 });
+            assert_eq!(asked.into_inner().len(), old[GROW_AHEAD..].iter().flatten().count());
+            for (i, kept) in kept.iter().enumerate() {
+                assert_eq!(rig.get(format!("grow:{i}").as_bytes()).is_some(), *kept);
+            }
         }
-        for i in (0..400).step_by(3) {
-            assert!(rig.remove(format!("grow:{i}").as_bytes()));
-        }
-        let slots = |index: &Index| -> Vec<Option<ArenaAddr>> {
-            let live = |pos| index.ctrl[pos] & 0x80 == 0;
-            let addr = |pos: usize| ArenaAddr::from_raw(index.slots[pos].addr_raw()).expect("one");
-            (0..index.capacity).map(|pos| live(pos).then(|| addr(pos))).collect()
-        };
-        let old = slots(&rig.index);
-        let (asked, mut hashed) = (core::cell::RefCell::new(Vec::new()), 0);
-        let keys = &rig.keys;
-        rig.index.grow_ahead(
-            |addr| asked.borrow_mut().push(addr),
-            |addr, _| {
-                let pos = old.iter().position(|slot| *slot == Some(addr)).expect("a live slot");
-                let reach = (pos + GROW_AHEAD + 1).min(old.len());
-                let want: Vec<_> = old[GROW_AHEAD.min(reach)..reach].iter().flatten().collect();
-                assert_eq!(asked.borrow().iter().collect::<Vec<_>>(), want, "at slot {pos}");
-                hashed += 1;
-                Rig::hash(&keys[addr.to_raw() as usize])
-            },
-        );
-        assert_eq!((hashed, rig.index.len()), (266, 266));
-        assert_eq!(asked.into_inner().len(), old[GROW_AHEAD..].iter().flatten().count());
-        assert!(
-            (0..400).all(|i| rig.get(format!("grow:{i}").as_bytes()).is_some() == (i % 3 != 0))
-        );
     }
 
     /// A hostile but **admitted** table state (ADR-0139 D9): `full`
