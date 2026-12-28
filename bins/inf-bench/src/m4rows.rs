@@ -14,7 +14,8 @@
 //! Memory is read by legs of its own beside the same baseline, never off the
 //! timed rows, whose key count moves with their speed: what a load adds, the
 //! same with an expiry on every key and at milestone 0's ten million keys, and
-//! at rest what no decision names ([`memory`], ADR-0271 D2). The timed rows still print their nodes' memory.
+//! at rest what no decision names ([`memory`], ADR-0271 D2). The timed rows
+//! still print their nodes' memory.
 //!
 //! Tier honesty (L10): dev runs report measured values with non-binding
 //! verdicts on reference-box gates; the two zero tripwires are
