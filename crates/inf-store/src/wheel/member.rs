@@ -163,6 +163,27 @@ impl Membership {
         shard.slots[at] = entry(to, hash);
     }
 
+    /// Points `key`'s entry at `other`'s node and `other`'s at `key`'s, each
+    /// `(hash, node)`. `other`'s hash may have no entry that names its node (a
+    /// tombstone's): then `key`'s alone moves. Both are found before either is
+    /// written, by the entry's own value, so no node is read.
+    pub(super) fn trade(&mut self, key: (u64, u32), other: (u64, u32)) {
+        let at_key = self.slot_naming(key);
+        let at_other = self.slot_naming(other);
+        debug_assert!(at_key.is_some(), "a traded key has its entry");
+        for (at, (hash, _), (_, node)) in [(at_key, key, other), (at_other, other, key)] {
+            if let Some(at) = at {
+                self.shards[shard_of(hash)].slots[at] = entry(node, hash);
+            }
+        }
+    }
+
+    /// The slot of `hash`'s entry when that entry names `node`.
+    fn slot_naming(&self, (hash, node): (u64, u32)) -> Option<usize> {
+        let shard = self.shards.get(shard_of(hash))?;
+        shard.probe(hash, |e| e == entry(node, hash))
+    }
+
     /// Every `(hash, node)` entry (test-support audits).
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn entries<'a>(&'a self, pool: &'a [Node]) -> impl Iterator<Item = (u64, u32)> + 'a {
@@ -175,10 +196,28 @@ impl Membership {
     }
 }
 
+#[cfg(test)]
+impl Membership {
+    /// Every entry's hash with its shard and slot.
+    pub(super) fn places(&self, pool: &[Node]) -> Vec<(u64, usize, usize)> {
+        let shards = self.shards.iter().enumerate();
+        let entries = shards.flat_map(|(at, shard)| (0..).zip(&shard.slots).map(move |e| (at, e)));
+        let held = entries.filter(|(_, (_, e))| **e != EMPTY);
+        held.map(|(shard, (slot, e))| (pool[node_of(*e) as usize].hash, shard, slot)).collect()
+    }
+}
+
 impl Shard {
-    /// The slot holding `hash`'s entry. A probe ends at an `EMPTY`; the
-    /// 7/8 load bound guarantees one within `slots.len()` steps.
+    /// The slot holding `hash`'s entry.
     fn position(&self, hash: u64, pool: &[Node]) -> Option<usize> {
+        self.probe(hash, |e| e >> 24 == fingerprint(hash) && pool[node_of(e) as usize].hash == hash)
+    }
+
+    /// The first slot of `hash`'s probe sequence whose entry `is` accepts.
+    /// A probe ends at an `EMPTY`; the 7/8 load bound guarantees one within
+    /// `slots.len()` steps.
+    #[inline]
+    fn probe(&self, hash: u64, is: impl Fn(u32) -> bool) -> Option<usize> {
         if self.slots.is_empty() {
             return None;
         }
@@ -189,7 +228,7 @@ impl Shard {
             if e == EMPTY {
                 return None;
             }
-            if e >> 24 == fingerprint(hash) && pool[node_of(e) as usize].hash == hash {
+            if is(e) {
                 return Some(at);
             }
             at = (at + 1) & mask;
