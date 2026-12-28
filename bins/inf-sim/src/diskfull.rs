@@ -395,7 +395,7 @@ impl World {
         let key = format!("k:{key_id:06}").into_bytes();
         let value = Self::value_for(key_id, generation);
         let hash = self.table().hash_key(&key);
-        let found = match self.table().lookup(&key, hash, &[]) {
+        let found = match self.find(&key, hash) {
             TieredLookup::Ram(addr) => {
                 let parts = self.table().record(addr);
                 Some((addr, parts.encoded_len, parts.version))
@@ -462,10 +462,40 @@ impl World {
         }
     }
 
+    /// Where the key lives. The index knows a cold record by bits of its hash, which
+    /// another key may share: the key is read from the device and another's refuted,
+    /// as the server does.
+    fn find(&mut self, key: &[u8], hash: u64) -> TieredLookup {
+        let mut refuted = Vec::new();
+        // Bound: the candidates of one hash, each refuted once.
+        loop {
+            let found = self.table().lookup(key, hash, &refuted);
+            match found {
+                TieredLookup::Cold(addr) if self.holds_another_key(addr.to_raw(), key) => {
+                    refuted.push(addr);
+                }
+                found => return found,
+            }
+        }
+    }
+
+    /// Whether the record at `addr` of a sealed file is another key's. One in the
+    /// open file is taken by its hash.
+    fn holds_another_key(&self, addr: u64, key: &[u8]) -> bool {
+        let mut spans = self.flush.sealed().iter().map(|m| (m.base.to_raw(), m.data_len));
+        let Some((base, len)) = spans.find(|&(base, len)| (base..base + len).contains(&addr))
+        else {
+            return false;
+        };
+        let window = (base + len - addr).min(TieredTable::KEY_PREFIX_LEN as u64);
+        let head = self.read_cold_by_containment(addr, window as usize).expect("a sealed file");
+        TieredTable::key_from_prefix(&head).expect("the window holds the key") != key
+    }
+
     fn delete_key(&mut self, key: Vec<u8>) {
         let Some((_, len)) = self.model.remove(&key) else { return };
         let hash = self.table().hash_key(&key);
-        let addr = match self.table().lookup(&key, hash, &[]) {
+        let addr = match self.find(&key, hash) {
             TieredLookup::Ram(addr) | TieredLookup::Cold(addr) => addr,
             TieredLookup::Miss => {
                 self.violation(Clause::here(), "model key missing from the table".into());
@@ -509,7 +539,7 @@ impl World {
             self.model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         for (key, (value, len)) in model {
             let hash = self.table().hash_key(&key);
-            let ok = match self.table().lookup(&key, hash, &[]) {
+            let ok = match self.find(&key, hash) {
                 TieredLookup::Ram(addr) => {
                     let parts = self.table().record(addr);
                     parts.key == &key[..] && parts.value == &value[..]
@@ -598,7 +628,7 @@ fn run_region_leg(seed: u64, leg: Leg, report: DiskfullReport) -> DiskfullReport
     let mut owed = 0;
     for key in held {
         let hash = w.table().hash_key(&key);
-        if matches!(w.table().lookup(&key, hash, &[]), TieredLookup::Ram(at) if at >= edge) {
+        if matches!(w.find(&key, hash), TieredLookup::Ram(at) if at >= edge) {
             owed += w.model[&key].1 as u64;
             w.delete_key(key);
         }
