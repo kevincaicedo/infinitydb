@@ -45,7 +45,7 @@
 
 use std::cell::Cell;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -91,6 +91,8 @@ pub use walk::TierQuiescence;
 /// `errno` values the completion handler classifies (ADR-0084 D4).
 const ENOSPC: i32 = 28;
 const EIO: i32 = 5;
+/// No descriptor is left to this process: what a refused attach tells.
+const EMFILE: i32 = 24;
 
 /// Whether a write's `errno` says its device or its quota has no room: the
 /// one class the admission latch reads (ADR-0063 D4).
@@ -663,6 +665,17 @@ pub(crate) struct TierRetireStats {
     pub(crate) errors_operator: u64,
     /// Results whose identity no owner held (zero by design).
     pub(crate) stale: u64,
+}
+
+/// A refusal for want of a descriptor names the limit and the need: no other
+/// line says what a tiered namespace holds open.
+fn no_descriptor_told(err: std::io::Error) -> std::io::Error {
+    if err.raw_os_error() != Some(EMFILE) {
+        return err;
+    }
+    let need = "a tiered namespace holds one on each cell, and three while it is created or the \
+                node starts";
+    std::io::Error::new(err.kind(), format!("{err}: raise the open-file limit (ulimit -n): {need}"))
 }
 
 /// The directories of a namespace to be attached, made and open.
@@ -1239,11 +1252,8 @@ impl<F: SegmentFs + Clone> TierCell<F> {
         let ns_dir = self.ns_dir(permit.ns);
         let cold = ns_dir.join("cold");
         self.fs.create_dir_all(&cold)?;
-        Ok(NsDirs {
-            shard: self.fs.open_dir(&self.shard_dir)?,
-            ns: self.fs.open_dir(&ns_dir)?,
-            cold: self.fs.open_dir(&cold)?,
-        })
+        let open = |dir: &Path| self.fs.open_dir(dir).map_err(no_descriptor_told);
+        Ok(NsDirs { shard: open(&self.shard_dir)?, ns: open(&ns_dir)?, cold: open(&cold)? })
     }
 
     fn ns_dir(&self, ns: NsId) -> PathBuf {

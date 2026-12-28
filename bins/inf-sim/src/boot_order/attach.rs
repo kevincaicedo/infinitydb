@@ -188,6 +188,7 @@ fn a_create_with_no_descriptor_left_is_refused_and_may_be_asked_again() {
         admin.close(&mut life.node);
         let told = String::from_utf8_lossy(&reply.expect("a reply")).into_owned();
         assert!(told.starts_with("-ERR the namespace's directory cannot be made"), "{told}");
+        assert!(told.contains("raise the open-file limit"), "the need untold: {told}");
         let select: [&[u8]; 3] = [b"INF.NS", b"USE", Class::AlwaysBlob.name()];
         assert!(one_call(&mut rig, &select).starts_with(b"-"), "a refused CREATE left it");
         rig.disk.refuse_dir_opens(None);
