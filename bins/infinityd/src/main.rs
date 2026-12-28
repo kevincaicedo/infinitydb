@@ -841,7 +841,8 @@ fn require_open_files(
         let refused = format!(
             "infinityd: boot refused: {cells} cells with {tiered} tiered namespaces hold {need} \
              files open at once, and the open-file limit is {} at most: raise the hard limit \
-             (ulimit -Hn, LimitNOFILE= of a systemd unit) to {need} and one for each client",
+             (ulimit -Hn, LimitNOFILE= of a systemd unit) to {need} and one for each client \
+             and each file of a tiered table",
             limit.now,
             cells = cells.get(),
         );
@@ -1266,8 +1267,8 @@ fn main() {
         if args.accept_handoff { "on" } else { "off" }
     ));
     say(format!(
-        "infinityd: open files: limit {}, started with {}; this start holds {} at most, and each \
-         client one more",
+        "infinityd: open files: limit {}, started with {}; this start holds {}, and each client \
+         and each file of a tiered table one more",
         open_files.now,
         open_files.found,
         inf_server::boot_descriptors(args.cells, tiered)

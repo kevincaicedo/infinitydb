@@ -24,7 +24,10 @@ const CELL: u64 =
 const TIERED: u64 = NsDirs::<StdSegmentFs>::HANDLES as u64 + 1;
 
 /// Descriptors that a start of `cells` cells over `tiered` tiered namespaces
-/// holds at once, at most. The clients' connections come on top, one each.
+/// holds at once, at most, where no table has a sealed file. Each sealed tier
+/// file keeps its handle for its life (ADR-0054) and each client its socket:
+/// one more each, and no catalog counts a table's files before its cell reads
+/// them.
 #[must_use]
 pub fn boot_descriptors(cells: CellCount, tiered: usize) -> u64 {
     NODE + u64::from(cells.get()) * (CELL + tiered as u64 * TIERED)

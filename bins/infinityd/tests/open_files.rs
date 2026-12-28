@@ -77,7 +77,10 @@ fn a_node_takes_the_hard_limit_and_starts_over_more_files_than_the_soft_one() {
     let told = node.text();
     let line = told.lines().find(|line| line.contains("open files: limit")).expect("the boot line");
     assert!(line.contains(&format!("started with {SOFT}")), "the limit found, untold: {line}");
-    assert!(line.contains(&format!("holds {} at most", need())), "the need, untold: {line}");
+    assert!(
+        line.contains(&format!("holds {}, and each client", need())),
+        "the need, untold: {line}"
+    );
     assert!(held as u64 <= u64::from(need()), "{held} descriptors held, {} counted", need());
     node.end(End::Stop);
 }
