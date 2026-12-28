@@ -470,12 +470,13 @@ impl World {
         // Bound: the candidates of one hash, each refuted once.
         loop {
             let found = self.table().lookup(key, hash, &refuted);
-            match found {
-                TieredLookup::Cold(addr) if self.holds_another_key(addr.to_raw(), key) => {
-                    refuted.push(addr);
-                }
-                found => return found,
+            if let TieredLookup::Cold(addr) = found
+                && self.holds_another_key(addr.to_raw(), key)
+            {
+                refuted.push(addr);
+                continue;
             }
+            return found;
         }
     }
 
