@@ -422,6 +422,31 @@ mod tests {
         }
     }
 
+    /// The value a start stores in a `cold/` it found: the life that made the
+    /// directory ended at the failed sync of the namespace's, the flush round's
+    /// (ADR-0084 D4). The start's own sync answers `Ok` and proves nothing of
+    /// that name (ADR-0255 D8), and a power cut takes the value. A file system
+    /// that keeps a journal has ended by then and refuses the start; one that
+    /// keeps none may answer as this disk does.
+    #[test]
+    #[ignore = "a start takes the directory a failed sync left for durable once its own sync \
+                answers, so a cut takes the extents under it"]
+    fn a_start_keeps_its_values_under_a_directory_a_failed_sync_left() {
+        let disk = disk();
+        disk.create_dir_all(&Path::new(NS).join("cold")).expect("the first round's");
+        let ns = disk.open_dir(Path::new(NS)).expect("the namespace's");
+        arm(fault::TIER_DIR_SYNC_FAIL, FaultSpec::Nth(1));
+        let failed = disk.driver_sync_directory(ns.dir_fd().expect("sim fd"));
+        disarm_all();
+        failed.expect_err("and that life ends");
+        let mut next = start(3);
+        let sealed = next.write(&disk, &[7; 5000]).expect("a stored value's extent");
+        next.settle(&disk).expect("a checkpoint may name it");
+        disk.power_cut(1);
+        let left = list_extent_ids(&disk, Path::new(NS)).expect("lists");
+        assert_eq!(left, [sealed.extent_id()], "A CUT TOOK A COMMITTED VALUE");
+    }
+
     #[test]
     fn a_refused_start_leaves_no_file() {
         let (disk, mut start) = (disk(), start(9));

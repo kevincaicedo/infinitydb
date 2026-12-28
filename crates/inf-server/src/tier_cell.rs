@@ -61,7 +61,10 @@ use inf_log::blob::ExtentId;
 use inf_log::flush::PendingSealView;
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::limits::{TIER_GROUP_BYTES_MAX, TIER_GROUP_OPS_MAX};
-use inf_log::{NsId, OpState, TierDrive, TierFileMeta, TierFlush, TierFlushConfig, TierFlushError};
+use inf_log::{
+    NsId, OpState, TierBarrier, TierDrive, TierFileMeta, TierFlush, TierFlushConfig,
+    TierFlushError, TierOp,
+};
 use inf_runtime::{
     ColdReadConfig, ColdReads, CompletionToken, IoOp, Issue, LifetimeId, PinKey, TierFileId,
     TokenClass, WaitList, WaitNodes, WriteBarrier,
@@ -2069,7 +2072,7 @@ fn next_group<F: SegmentFs>(
         }
         group.visits += 1;
         let view = flush.round_op(index);
-        let bytes = if view.is_barrier { 0 } else { view.bytes.len() as u64 };
+        let bytes = view.bytes().len() as u64;
         // A planted canary: the group is every unsent write — the one
         // burst the bounds exist to split (the attainable oracle must
         // read an offer above the class cap).
@@ -2121,20 +2124,23 @@ fn emit_group<F: SegmentFs>(
         }
         let view = flush.round_op(index);
         let slot = round_slot(lane, index);
-        if view.is_barrier {
-            let token = CompletionToken::new(TokenClass::TierFlushSync, slot, round.round_seq);
-            ops.push(IoOp::Fdatasync { fd: view.fd, token });
-        } else {
-            let token = CompletionToken::new(TokenClass::TierFlushWrite, slot, round.round_seq);
+        let token = |class| CompletionToken::new(class, slot, round.round_seq);
+        ops.push(match view.op {
             // The position is the round plan's, parsed once (ADR-0167 A1).
-            ops.push(IoOp::LogWrite {
-                fd: view.fd,
-                offset: view.offset,
+            TierOp::Write { fd, offset, .. } => IoOp::LogWrite {
+                fd,
+                offset,
                 data: crate::log_bytes::tier_round_bytes(&view),
-                token,
+                token: token(TokenClass::TierFlushWrite),
                 barrier: WriteBarrier::None,
-            });
-        }
+            },
+            TierOp::Barrier(TierBarrier::File(fd)) => {
+                IoOp::Fdatasync { fd, token: token(TokenClass::TierFlushSync) }
+            }
+            TierOp::Barrier(TierBarrier::Dir(fd)) => {
+                IoOp::DirSync { fd, token: token(TokenClass::TierFlushSync) }
+            }
+        });
         let sent = flush.mark_op_sent(index);
         debug_assert!(sent, "an unsent op is sent once");
         round.pending += 1;

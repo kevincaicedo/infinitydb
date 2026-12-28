@@ -20,7 +20,7 @@ use inf_foundation::fault::{self, FaultSpec};
 use inf_foundation::grants::{DirectoryWriter, GrantPos};
 use inf_log::fs::mem::{MemFile, MemFs};
 use inf_log::fs::sim::{SimDisk, SimFile};
-use inf_log::fs::{SegmentFile, SegmentFs, TierIoMode};
+use inf_log::fs::{SegmentDir, SegmentFile, SegmentFs, TierIoMode};
 #[cfg(target_os = "linux")]
 use inf_log::fs::{StdSegmentFile, StdSegmentFs};
 use inf_log::{NsId, SealReason, TierFileMeta};
@@ -401,8 +401,8 @@ impl SegmentFs for FailingCloseFs {
     fn create_meta_direct(&self, path: &Path) -> io::Result<FailingClose> {
         StdSegmentFs.create_meta_direct(path).map(FailingClose)
     }
-    fn open_dir(&self, dir: &Path) -> io::Result<FailingClose> {
-        StdSegmentFs.open_dir(dir).map(FailingClose)
+    fn open_dir(&self, dir: &Path) -> io::Result<SegmentDir<FailingClose>> {
+        Ok(StdSegmentFs.open_dir(dir)?.map(FailingClose))
     }
     fn open_write(&self, path: &Path) -> io::Result<FailingClose> {
         StdSegmentFs.open_write(path).map(FailingClose)
@@ -711,7 +711,7 @@ impl SegmentFs for LaneFaultFs {
     fn create_meta_direct(&self, path: &Path) -> io::Result<MemFile> {
         self.inner.create_meta_direct(path)
     }
-    fn open_dir(&self, dir: &Path) -> io::Result<MemFile> {
+    fn open_dir(&self, dir: &Path) -> io::Result<SegmentDir<MemFile>> {
         self.inner.open_dir(dir)
     }
     fn open_write(&self, path: &Path) -> io::Result<MemFile> {

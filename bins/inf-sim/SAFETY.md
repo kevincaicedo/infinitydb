@@ -1,6 +1,6 @@
 # inf-sim — unsafe inventory
 
-`inf-sim` is not an unsafe-leaf crate; it carries three audited `unsafe`
+`inf-sim` is not an unsafe-leaf crate; it carries four audited `unsafe`
 constructions, following the `inf-server::log_bytes` precedent
 (ADR-0015 D4).
 
@@ -60,3 +60,22 @@ constructions, following the `inf-server::log_bytes` precedent
   twin) and the S08 production path once cold reads wire into commands.
 - **Tests:** the `m4-steel` scenario itself — every run reconciles the
   aligned pool to zero leases and `--verify-determinism` replays it.
+
+## 4. `net.rs::stable_name` — reading a `StableName` op payload
+
+- **What:** `std::slice::from_raw_parts(name.as_ptr().cast(), name.len())`
+  over the `StableName` carried by an `IoOp::TierOpen` or an
+  `IoOp::TierCreate` (ADR-0255 D7). `c_char` and `u8` have one size and one
+  alignment, and `len` is the constructor's count of the bytes before the
+  NUL, so the slice is inside the caller's `CStr`.
+- **Why it is sound:** `StableName::new` is `unsafe` with the contract that
+  the bytes stay live, at that address and unmodified until the op's
+  terminal completion (`TierOpened` or `Error`). `stable_name` is called only
+  inside `SimDriver::submit_and_reap`, at the op's due time and strictly
+  *before* that completion is pushed, so the contract window is open. The
+  slice does not escape the call (the sim disk copies it into a path).
+- **Who else does this:** the uring tier passes the pointer to the kernel;
+  the kqueue tier passes it to one `openat`.
+- **Tests:** `tests/tier_ops.rs` drives the operations through the sim driver
+  under a device that takes its time, and
+  `tests/crash-matrix/tests/driver_tier_ops.rs` their faults.

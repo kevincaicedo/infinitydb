@@ -51,17 +51,26 @@ fn a_moved_starttime_is_another_process() {
 }
 
 #[test]
-fn status_needs_rss_and_pin_and_reads_a_zombie_as_exited() {
-    let live = "Name:\tinfinityd\nState:\tS (sleeping)\nVmPin:\t  130816 kB\nVmRSS:\t   83212 kB\n";
+fn status_needs_rss_file_and_pin_and_reads_a_zombie_as_exited() {
+    let live = "Name:\tinfinityd\nState:\tS (sleeping)\nVmPin:\t  130816 kB\nVmRSS:\t   83212 kB\n\
+                RssAnon:\t   77792 kB\nRssFile:\t    5420 kB\nRssShmem:\t       0 kB\n";
     assert_eq!(
         parse_status(live),
-        Ok(Status { rss_bytes: 83_212 * 1024, pinned_bytes: 130_816 * 1024 })
+        Ok(Status {
+            rss_bytes: 83_212 * 1024,
+            file_bytes: 5_420 * 1024,
+            pinned_bytes: 130_816 * 1024
+        })
     );
     let zombie = "Name:\ttrue\nState:\tZ (zombie)\nThreads:\t1\n";
     assert_eq!(parse_status(zombie), Err(ProcReadError::Exited));
     let no_rss = "State:\tS (sleeping)\nVmPin:\t0 kB\n";
     assert_eq!(parse_status(no_rss), Err(ProcReadError::Unparsable("VmRSS")));
-    let no_pin = "State:\tS (sleeping)\nVmRSS:\t1 kB\n";
+    let no_file = "State:\tS (sleeping)\nVmRSS:\t1 kB\nVmPin:\t0 kB\n";
+    assert_eq!(parse_status(no_file), Err(ProcReadError::Unparsable("RssFile")));
+    let part_over_whole = "State:\tS (sleeping)\nVmRSS:\t1 kB\nRssFile:\t2 kB\nVmPin:\t0 kB\n";
+    assert_eq!(parse_status(part_over_whole), Err(ProcReadError::Unparsable("RssFile")));
+    let no_pin = "State:\tS (sleeping)\nVmRSS:\t1 kB\nRssFile:\t1 kB\n";
     assert_eq!(parse_status(no_pin), Err(ProcReadError::Unparsable("VmPin")));
     let bad = "State:\tS (sleeping)\nVmRSS:\tlots kB\nVmPin:\t0 kB\n";
     assert_eq!(parse_status(bad), Err(ProcReadError::Unparsable("VmRSS")));
@@ -162,4 +171,12 @@ fn a_sampler_read_of_a_replaced_pid_fails_the_peak() {
     assert_eq!(reused.sample(), Err(replaced.clone()));
     let first = replaced;
     assert_eq!(reused.finish(), Err(PeakRssError::Failed { failures: 1, attempts: 2, first }));
+}
+
+/// What a process holds is its resident memory without the pages of files.
+#[test]
+fn own_bytes_leave_the_files_pages_out() {
+    let of = |file_bytes: u64| ProcSample { file_bytes, ..ProcSample::fixture(9_000, 0, 0, 0) };
+    assert_eq!(of(0).own_bytes(), 9_000);
+    assert_eq!((of(4_096).own_bytes(), of(4_096).rss_bytes()), (4_904, 9_000));
 }

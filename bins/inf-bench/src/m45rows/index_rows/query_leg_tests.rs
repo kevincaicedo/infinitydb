@@ -40,6 +40,7 @@ pub(in crate::m45rows::index_rows) fn leg(
             sent: per_s * SECONDS,
             skipped: 0,
             late: FineHistogram::new(),
+            turns: Some(TurnsRead { seed: Some(1), turns: 474, drawn: 474, apart_least: 49 }),
             split: Split::new(vec![8; 8]).expect("eight cells"),
             generator_cores: 0.1,
         },

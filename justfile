@@ -309,10 +309,11 @@ premise-sweep cases="400000":
 benchmark *ARGS:
     cargo run --release -p inf-compare -- run {{ARGS}}
 
-# Build the release Docker image (static musl -> scratch). Usage:
+# Build the release's image, files and tarball from this checkout (ADR-0254 D2),
+# the last two into a new directory under target/release-files. Usage:
 #   just docker-build [tag] [version]
 docker-build tag="infinitydb:dev" version="v0.1.0-alpha-dev":
-    docker build --build-arg INF_RELEASE_VERSION={{version}} --build-arg INF_GIT_SHA=$(git rev-parse --short HEAD) -t {{tag}} .
+    ./scripts/release-build.sh --version {{version}} --image {{tag}} target/release-files/$(date +%s)
 
 # Run the Redis client-library smoke suite locally in Docker (NOT used in CI —
 # a convenience to test redis-py / node-redis / go-redis / lettuce without

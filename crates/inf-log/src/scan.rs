@@ -12,7 +12,7 @@ use core::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::fs::SegmentFs;
+use crate::fs::{SegmentDir, SegmentFs};
 use crate::limits::BOOT_DIRS_MAX;
 use crate::lsn::SegmentId;
 use crate::segment::{parse_segment_file_name, segment_file_name};
@@ -51,16 +51,16 @@ pub fn create_cell_dirs<F: SegmentFs>(fs: &F, shard_dir: &Path) -> io::Result<Ce
 /// segments' two and the active segment's make the ledger's boot class at
 /// most its budget (`LEDGER_BOOT_ENTRIES`) by type.
 pub struct BootDirs<File> {
-    log: File,
-    ckpt: File,
-    shard: File,
-    parent: Option<File>,
+    log: SegmentDir<File>,
+    ckpt: SegmentDir<File>,
+    shard: SegmentDir<File>,
+    parent: Option<SegmentDir<File>>,
 }
 
 impl<File> BootDirs<File> {
     /// The handles in the order their barriers register: log, ckpt,
     /// shard, parent.
-    pub fn into_handles(self) -> impl Iterator<Item = File> {
+    pub fn into_handles(self) -> impl Iterator<Item = SegmentDir<File>> {
         [Some(self.log), Some(self.ckpt), Some(self.shard), self.parent].into_iter().flatten()
     }
 
@@ -80,7 +80,7 @@ impl<File> BootDirs<File> {
 /// Deferred-barrier variant of [`create_cell_dirs`] (M2.5-S01): create the
 /// per-cell directories with **no blocking dir-fsyncs** and return open
 /// directory handles instead. The caller registers each handle's
-/// driver-ridden fdatasync as a boot barrier at the head of the
+/// driver-ridden sync as a boot barrier at the head of the
 /// group-commit ledger, so every durable ack is fenced behind the entries
 /// becoming durable while boot-ready never waits on the device. A blocking
 /// fsync here can stall the reactor for minutes behind foreign journal

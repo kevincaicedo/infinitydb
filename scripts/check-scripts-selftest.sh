@@ -300,8 +300,25 @@ expect green "early-readers: the same match, read to the end" early_race -E
 group_copies() {
 # The copies of whole directories: one helper a kind, and nothing else in the gates' scripts
 # copies a directory (copy_forms). Every script and Python file of scripts/ is read, the
-# self-test and its lib among them, so a plant below spells its verb through a variable.
-copy_scope=("$SCRIPT_DIR"/*.sh "$SCRIPT_DIR"/*.py)
+# self-test and its lib among them, so a plant below spells its verb through a variable. The
+# release's three pack and unpack images and tarballs, made of a commit's archive, which holds
+# no ignored file (ADR-0254 D2): in those a copy is refused where it names a checkout.
+copy_scope=() release_scope=()
+for f in "$SCRIPT_DIR"/*.sh "$SCRIPT_DIR"/*.py; do
+    case ${f##*/} in
+        image-gates.sh | release-build.sh | release-publish.sh) release_scope+=("$f") ;;
+        *) copy_scope+=("$f") ;;
+    esac
+done
+checkout_copies() { # <file>…
+    copy_forms "$@" >"$work/copy-release" || true
+    ! grep -E '[$][{]?(root|source|PWD)\b' "$work/copy-release"
+}
+expect green "copies: the release's scripts copy no checkout" checkout_copies "${release_scope[@]}"
+cp "$SCRIPT_DIR/release-build.sh" "$work/copy-of-checkout.sh"
+printf '%s\n' 'c''p -R "$source" "$tmp/files"' >>"$work/copy-of-checkout.sh"
+expect_red_because "copies: a checkout copied by the release's build is refused (canary)" \
+    "copy-of-checkout.sh:[0-9]*: a recursive" checkout_copies "$work/copy-of-checkout.sh"
 expect green "copies: no script of the gates copies a directory but through its helper" \
     copy_forms "${copy_scope[@]}"
 expect_output "copies: the scan reads every script of the gates" \
@@ -3414,6 +3431,15 @@ done
 expect_output "run-sweep: a day past is said" "A-FINDING: its day 2030-01-02 is past" env INF_SIM_BIN="$stub" INF_SWEEP_SHARDS=1 INF_SWEEP_ALLOWANCES="$work/allowances.tsv" INF_CHECK_TODAY=2030-01-03 $SWEEP stub 8 0x1
 mkdir "$work/bare"
 expect_red_because "run-sweep: no table of allowances" "run-sweep: no .*/bare/allowances.tsv" env INF_SIM_BIN="$stub" INF_SWEEP_SHARDS=1 INF_SWEEP_ALLOWANCES="$work/bare/allowances.tsv" $SWEEP stub 8 0x1
+}
+
+# ------------------------------------------------------ the release's push
+group_release_publish() {
+# It runs on Linux alone (ADR-0254 D3), with GNU's tools and jq.
+case $(uname -s) in
+    Linux) expect_output "release-publish: each planted fault is refused by its own words" "RELEASE PUBLISH self-test OK" ./scripts/release-publish.sh --self-test ;;
+    *) expect green "release-publish: not run here, no Linux" true ;;
+esac
 }
 
 # ------------------------------------------------------ shipping features
@@ -7031,6 +7057,14 @@ EOF
 root=$(printf '%s' "$body" | fsync_fixture fs-discard)
 expect red "fsync: a discarded raw sync_data is red with no named type involved" env INF_CHECK_ROOT="$root" $FSYNC
 IFS= read -r -d '' body <<'EOF' || true
+pub fn name(fs: &Fs, dir: &Path) {
+    fs.sync_dir(dir).ok();
+}
+EOF
+root=$(printf '%s' "$body" | fsync_fixture fs-discard-dir)
+expect_red_because "fsync: a discarded sync_dir, a name's own barrier" "UNAUDITED discarded sync result" \
+    env INF_CHECK_ROOT="$root" $FSYNC
+IFS= read -r -d '' body <<'EOF' || true
 pub fn seal(fd: i32) {
     let _ = unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) };
 }
@@ -7457,9 +7491,7 @@ fi
 }
 
 # ------------------------------------------------------------ lint-ratchet
-group_lint_ratchet() {
-# ADR-0144 D3 (absorbs ADR-0125's fn-length ratchet). Fixtures are captured
-# clippy JSON; the approved copies are real commits in a fixture repository.
+# The lint ratchet's fixture, its two groups': a repository whose base tip is from before the gate.
 RATCHET="$SCRIPT_DIR/check-lint-ratchet.sh"
 ls_commit() { fx_git "$1" add -A && fx_git "$1" -c user.name=t -c user.email=t@t commit -q -m "$2"; }
 rt_msg() { # rt_msg <lint> <file> <line> <col>
@@ -7481,6 +7513,10 @@ rt_root() {
     echo "$root"
 }
 rt_run() { env INF_CHECK_ROOT="$1" INF_LINT_BASE_REF=base-tip INF_LINT_RATCHET_INPUT="$1/clippy.json" INF_LINT_RATCHET_HOST="${2:-Linux}" "$RATCHET"; }
+
+group_lint_ratchet() {
+# ADR-0144 D3 (absorbs ADR-0125's fn-length ratchet). Fixtures are captured
+# clippy JSON; the approved copies are real commits in a fixture repository.
 root=$(rt_root rt)
 F=crates/fake/src/lib.rs
 D=crates/fake/src/dec.rs
@@ -7683,6 +7719,119 @@ rt_mutant second 's|^            --target-dir "$TARGET_DIR" -- $LINTS$|         
 rt_mutant first 's|^            --target-dir "$TARGET_DIR" -- $LINTS &&$|            -- $LINTS \&\&|' \
     '' "drops the workspace pass's --target-dir"
 rt_mutant lint 's/^LINTS="-W clippy::too_many_lines /LINTS="/' '' "drops a lint the backlog counts"
+}
+
+group_lint_ratchet_limits() {
+# The limits that only come down (ADR-0270 D3.3). The base tip is a commit from before the row in every
+# case but its own, so a raise that is already committed is caught by the history alone.
+rl_row() { printf '[[gate]]\nid = "%s"\nthreshold = %s\ncomparator = "%s"\n' "$1" "$2" "${3:-<=}"; }
+rl_set() { rl_row idx_pair_ns_4 "$2" >"$1/docs/milestones/m4.5-gates.toml"; }
+rl_root() { # <name> <the row's limit, committed>
+    local root
+    root=$(rt_root "$1")
+    mkdir -p "$root/docs/milestones"
+    printf '# no rows\n' >"$root/docs/lint-baseline.tsv"
+    rt_done >"$root/clippy.json"
+    [ -z "$2" ] || rl_set "$root" "$2"
+    ls_commit "$root" "the row"
+    echo "$root"
+}
+root=$(rl_root rl-first '')
+expect_output "falling limit: no row and no commit held one is a note" "idx_pair_ns_4: no row, and no commit" rt_run "$root"
+rl_set "$root" 2000.0
+expect_output "falling limit: a first row is a note" "note: idx_pair_ns_4: a first row, 2000" rt_run "$root"
+expect green "falling limit: a first row passes" rt_run "$root"
+root=$(rl_root rl 2000.0)
+expect_output "falling limit: the OK line counts what it held" "1 of 2 falling limits held, over 1 copies in 3 commits" rt_run "$root"
+rl_set "$root" 1950.0
+expect green "falling limit: a lowered row passes" rt_run "$root"
+rl_set "$root" 2010.0
+expect_red_because "falling limit: +10 ns, not committed" "limit is 2010, and HEAD held 2000" rt_run "$root"
+ls_commit "$root" "a raise"
+expect_red_because "falling limit: +10 ns, committed before the base has the row" "limit is 2010, and .* held 2000" rt_run "$root"
+fx_git "$root" reset -q --hard HEAD~1
+for bad in '"1900"' nan -inf true; do
+    rl_set "$root" "$bad"
+    expect_red_because "falling limit: a limit that is no number ($bad)" "idx_pair_ns_4 is .*, not a number" rt_run "$root"
+done
+rl_row idx_pair_ns_4 2000.0 '>=' >"$root/docs/milestones/m4.5-gates.toml"
+expect_red_because "falling limit: a ceiling turned into a floor" "idx_pair_ns_4 is compared by '>='" rt_run "$root"
+{ rl_row idx_pair_ns_4 2000.0; printf 'measured_by = """\nthreshold = 2500.0\n"""\n'; } >"$root/docs/milestones/m4.5-gates.toml"
+expect_red_because "falling limit: a second limit inside a string, which the harness reads" "a string of several lines" rt_run "$root"
+{ rl_row idx_pair_ns_4 1900.0; rl_row idx_pair_ns_4 2100.0; } >"$root/docs/milestones/m4.5-gates.toml"
+expect_red_because "falling limit: a second row for the id" "has a second row" rt_run "$root"
+rl_row other 1.0 >"$root/docs/milestones/m4.5-gates.toml"
+expect_red_because "falling limit: a deleted row" "has no row in docs/milestones, and HEAD held one at 2000" rt_run "$root"
+rm -f "$root/docs/milestones/m4.5-gates.toml"
+expect_red_because "falling limit: a deleted gates file" "has no row in docs/milestones, and HEAD held one" rt_run "$root"
+fx_git "$root" reset -q --hard HEAD
+fx_git "$root" mv docs/milestones/m4.5-gates.toml docs/milestones/m9-gates.toml
+ls_commit "$root" "the file renamed"
+expect green "falling limit: a row moved to another gates file at its limit" rt_run "$root"
+rl_row idx_pair_ns_4 2010.0 >"$root/docs/milestones/m9-gates.toml"
+ls_commit "$root" "a raise after the rename"
+expect_red_because "falling limit: a raise after a rename" "limit is 2010, and .* held 2000" rt_run "$root"
+rl_row idx_pair_ns_4 1900.0 >"$root/docs/milestones/m9-gates.toml"
+ls_commit "$root" "a lowering in the renamed file"
+rl_row idx_pair_ns_4 1910.0 >"$root/docs/milestones/m9-gates.toml"
+expect_red_because "falling limit: a lowering counts in whichever gates file held it" "limit is 1910, and HEAD held 1900" rt_run "$root"
+mkdir "$root/docs/milestones/old"
+fx_git "$root" mv docs/milestones/m9-gates.toml docs/milestones/old/m9-gates.toml
+rl_row idx_pair_ns_4 1850.0 >"$root/docs/milestones/old/m9-gates.toml"
+ls_commit "$root" "a lowering in a directory below"
+fx_git "$root" mv docs/milestones/old/m9-gates.toml docs/milestones/m9-gates.toml
+rl_row idx_pair_ns_4 1900.0 >"$root/docs/milestones/m9-gates.toml"
+ls_commit "$root" "back, at the limit before it"
+expect_red_because "falling limit: a lowering held in a directory below" "limit is 1900, and .* held 1850" rt_run "$root"
+root=$(rl_root rl-side 2000.0)
+fx_git "$root" checkout -q -b side
+rl_set "$root" 1900.0
+ls_commit "$root" "a lowering"
+fx_git "$root" checkout -q -
+expect green "falling limit: a lowering that no approved ref holds binds nothing" rt_run "$root"
+fx_git "$root" -c user.name=t -c user.email=t@t merge -q --no-ff -s ours -m "the side merged, its file not taken" side
+expect_red_because "falling limit: a merge that drops its side's lowering" "limit is 2000, and .* held 1900" rt_run "$root"
+root=$(rl_root rl-base 2000.0)
+fx_git "$root" branch -q feature
+fx_git "$root" checkout -q -B base-tip
+rl_set "$root" 1900.0
+ls_commit "$root" "lowered on the base"
+fx_git "$root" checkout -q feature
+expect_red_because "falling limit: the base tip holds a lower one" "limit is 2000, and base-tip held 1900" rt_run "$root"
+# A clone of one commit calls it the history: its HEAD holds the raise and nothing lower.
+root=$(rl_root rl-deep 2000.0)
+mkdir "$work/rl-shallow" "$work/rl-whole"
+git clone -q --depth 1 "file://$root" "$work/rl-shallow"
+fx_git "$work/rl-shallow" branch -q base-tip
+git clone -q --depth 9 "file://$root" "$work/rl-whole"
+fx_git "$work/rl-whole" branch -q base-tip
+expect_red_because "falling limit: a shallow clone is a scope error" "SCOPE: a shallow clone" rt_run "$work/rl-shallow"
+expect green "falling limit: a clone deeper than the history is whole" rt_run "$work/rl-whole"
+root=$(rl_root rl-broken '')
+printf 'not toml\n' >"$root/docs/milestones/m4.5-gates.toml"
+ls_commit "$root" "a copy that does not parse and names no falling id"
+rl_set "$root" 2000.0
+ls_commit "$root" "the row"
+expect green "falling limit: an old copy that does not parse and names no such id" rt_run "$root"
+{ rl_row idx_pair_ns_4 1900.0; printf 'not toml\n'; } >"$root/docs/milestones/m4.5-gates.toml"
+ls_commit "$root" "a copy that does not parse and names one"
+rl_set "$root" 2000.0
+ls_commit "$root" "it parses again"
+expect_red_because "falling limit: an old copy that names the id and does not parse" "names a falling limit and does not parse" rt_run "$root"
+# The way up: a gate whose copy names an ADR beside the id, judged by the commits that name it too.
+root=$(rl_root rl-adr 2000.0)
+fx_scripts_copy rl-gate
+rl_gate="$work/rl-gate/check-lint-ratchet.sh"
+sed 's/^    "idx_pair_ns_4": None,$/    "idx_pair_ns_4": "ADR-0000",/' "$RATCHET" >"$rl_gate"
+cmp -s "$RATCHET" "$rl_gate" && { echo "selftest: the falling limit's ADR changed nothing" >&2; exit 2; }
+rl_run() { env INF_CHECK_ROOT="$1" INF_LINT_BASE_REF=base-tip INF_LINT_RATCHET_INPUT="$1/clippy.json" INF_LINT_RATCHET_HOST=Linux "$rl_gate"; }
+rl_set "$root" 2100.0
+expect green "falling limit: an ADR named beside the id lets one raise in" rl_run "$root"
+cp "$rl_gate" "$root/scripts/check-lint-ratchet.sh"
+ls_commit "$root" "raised by the ADR"
+expect green "falling limit: the raise, committed with its ADR" rl_run "$root"
+rl_set "$root" 2110.0
+expect_red_because "falling limit: the ADR's own limit only comes down" "limit is 2110, and HEAD held 2100" rl_run "$root"
 }
 
 # ---------------------------------------------------------- doc artifacts
@@ -7918,6 +8067,7 @@ FILES = {
     "infinity-dst-nightly.yml": "a schedule",
     "infinity-fuzz-nightly.yml": "a schedule",
     "infinity-release.yml": f"a push of tags; its test of the locked matrix, {SOLO}",
+    "infinity-scan-weekly.yml": "a schedule",
 }
 COMPAT = "compat-diff runs compat, with its pinned oracles"
 # (the recipe's line, the bound job, its `run:` or `name: <the step's>`, the
@@ -8074,6 +8224,55 @@ def host_words(file, jobs, readers):
     return met
 
 
+RELEASE_FILE = "infinity-release.yml"
+# The rights by which a token changes what a user gets, and the one job that holds each
+# (ADR-0254 D3).
+PUBLIC = {"packages", "contents"}
+PUBLISHERS = {(RELEASE_FILE, "publish"): {"packages"}, (RELEASE_FILE, "release"): {"contents"}}
+
+
+def may_write(file, holder, indent, otherwise):
+    """The rights a `permissions:` lets the token write; one that is absent leaves `otherwise`."""
+    if "permissions" not in holder:
+        return otherwise
+    value, under = holder["permissions"]
+    if "write" in value:
+        return PUBLIC
+    return {name for name, (right, _) in entries(file, under, indent).items() if "write" in right}
+
+
+def pins(file, top, jobs):
+    """The two rights to publish are with their two jobs. Beside a token that may write, and in
+    the release, each action is named by its commit. The release pastes no `${{ }}` into a shell
+    and restores no cache, which another workflow's run may have written.
+
+    A workflow with no `permissions:` has the repository's default, which may write.
+    """
+    writes = may_write(file, top, 2, PUBLIC)
+    for job, (_, lines) in jobs.items():
+        keys = entries(file, lines, 4)
+        held = may_write(file, keys, 6, writes)
+        if held & PUBLIC != PUBLISHERS.get((file, job), set()):
+            red(f"{file}:{lines[0][0]}: {job}: its token may write {sorted(held & PUBLIC)}, not "
+                f"{sorted(PUBLISHERS.get((file, job), set()))}")
+        if not held and file != RELEASE_FILE:
+            continue
+        pinned_jobs.add((file, job))
+        for n, step in steps_of(file, keys.get("steps", ("", []))[1]):
+            value, under = step.get("run", ("", []))
+            if file == RELEASE_FILE and any("${{" in text for text in [value, *(line for _, line in under)]):
+                red(f"{file}:{n}: {job}: a `${{{{ }}}}` is pasted into this shell; `env:` hands it")
+        used = [(n, step["uses"][0]) for n, step in
+                steps_of(file, keys.get("steps", ("", []))[1]) if "uses" in step]
+        used += [(lines[0][0], keys["uses"][0])] if "uses" in keys else []
+        for n, action in used:
+            if not re.search(r"@[0-9a-f]{40}$", action):
+                red(f"{file}:{n}: {job}: `{action}` is not pinned by its commit, and the token may "
+                    "write, or a release is made here")
+            if file == RELEASE_FILE and "cache" in action:
+                red(f"{file}:{n}: {job}: `{action}`: a release restores no cache")
+
+
 recipe = []
 for text in check_recipe(root) or []:
     line = uncommented(text)
@@ -8100,7 +8299,7 @@ if not readers:
     red("SCOPE ERROR: no test target reads a HOST_WORD")
 
 jobs_seen, files_seen, steps_seen, on_every_pr = set(), set(), set(), set()
-hosted = set()
+hosted, pinned_jobs = set(), set()
 rows = {(job, step): keys for _, job, step, keys, _ in ROWS if step}
 for path in paths:
     file = path.name
@@ -8108,7 +8307,9 @@ for path in paths:
     triggers = entries(file, top.get("on", ("", []))[1], 2)
     if not triggers or top["on"][0]:
         red(f"{file}: an `on:` this reader does not parse")
-    hosted |= host_words(file, entries(file, top.get("jobs", ("", []))[1], 2), readers)
+    every_job = entries(file, top.get("jobs", ("", []))[1], 2)
+    hosted |= host_words(file, every_job, readers)
+    pins(file, top, every_job)
     judges = judging(file, triggers)
     if not judges:
         files_seen.add(file)
@@ -8176,7 +8377,8 @@ if errors:
 bound = sum(state == BOUND for state in JOBS.values())
 print(f"{TOKEN} OK: {len(paths)} workflows, {len(files_seen)} judging no change; {bound} of "
       f"{len(jobs_seen)} jobs bound, {len(steps_seen)} steps; {len(recipe)} lines of `check`; "
-      f"{len(ROWS)} rows; {len(hosted)} tests a host answers for")
+      f"{len(ROWS)} rows; {len(hosted)} tests a host answers for; the actions of "
+      f"{len(pinned_jobs)} jobs pinned by commit")
 PY
 }
 expect green "workflow-twins: PR CI and the check recipe run the same lines, or a row says why" \
@@ -8318,6 +8520,26 @@ tw "an action the table does not hold" "a bound job uses .actions/planted., no a
     "$TW_CI" "$TW_STEP" $'      - uses: actions/planted@v1\n'"$TW_STEP"
 tw "a bound job's checkout of another commit" "its checkout carries .ref:." \
     "$TW_CI" $'          fetch-depth: 0\n' $'          fetch-depth: 0\n          ref: main\n'
+# An action that its owner can change under a token that may write.
+TW_RELEASE=.github/workflows/infinity-release.yml
+tw "an unpinned action beside the right to push" \
+    "infinity-release.yml:[0-9]*: publish: .actions/checkout@v4. is not pinned by its commit" \
+    "$TW_RELEASE" $'      packages: write\n    runs-on: ubuntu-24.04\n    steps:\n' \
+    $'      packages: write\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@v4\n'
+tw "a job that gains a right to write" "infinity-ci.yml:[0-9]*: loom: .actions/checkout@v5. is not pinned" \
+    "$TW_CI" $'\n  loom:\n' $'\n  loom:\n    permissions:\n      issues: write\n'
+tw "a workflow that states no right" "infinity-bench-weekly.yml:[0-9]*: pressure-rows: .actions/checkout@v4. is not" \
+    .github/workflows/infinity-bench-weekly.yml $'permissions:\n  contents: read\n' ''
+# The right to publish, outside the job that holds it.
+tw "the right to push at the release's head" "infinity-release.yml:[0-9]*: build: its token may write ..packages" \
+    "$TW_RELEASE" $'permissions:\n  contents: read\n\nenv:' $'permissions:\n  contents: read\n  packages: write\n\nenv:'
+tw "the right to push in CI" "infinity-ci.yml:[0-9]*: loom: its token may write ..packages.., not ..$" \
+    "$TW_CI" $'\n  loom:\n' $'\n  loom:\n    permissions:\n      packages: write\n'
+tw "a tag's name pasted into the release's shell" "infinity-release.yml:[0-9]*: meta: a .* is pasted into this shell" \
+    "$TW_RELEASE" 'version=$GITHUB_REF_NAME' 'version=${{ github.ref_name }}'
+tw "a cache under the release's build" "infinity-release.yml:[0-9]*: build: .*: a release restores no cache" \
+    "$TW_RELEASE" $'      - name: build the files, the tarball' \
+    $'      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6\n      - name: build the files, the tarball'
 # A form the reader does not parse, and an empty scope.
 tw "an on: list" "infinity-ci.yml: an .on:. this reader does not parse" \
     "$TW_CI" $'on:\n  push:\n    branches: [main]\n  pull_request:\n' $'on: [push, pull_request]\n'
@@ -8758,6 +8980,22 @@ ls_case red "a hold allow of a type" 'pub fn f() {
     #[allow(clippy::disallowed_types, reason = "hold: whose")]
     let _ = Fixed(0);
 }'
+# ADR-0261 D1: a directory's number is read only under `driver:`, which admits
+# no other API.
+ls_case green "driver statement fixture" 'pub fn f() {
+    #[allow(clippy::disallowed_methods, reason = "driver: whose call")]
+    let _ = dir.raw();
+}'
+ls_api_diag inf_foundation::DirFd::raw 2
+expect green "lint-scopes: a directory's number under driver" ls_api_run
+ls_api_diag inf_log::fs::SegmentFs::remove_file 2
+expect red "lint-scopes: a driver allow cannot hide an unlink" ls_api_run
+ls_case green "fs-seam statement over a directory's number fixture" 'pub fn f() {
+    #[allow(clippy::disallowed_methods, reason = "fs-seam: a sync")]
+    let _ = dir.raw();
+}'
+ls_api_diag inf_foundation::DirFd::raw 2
+expect red "lint-scopes: a fs-seam allow cannot hide a directory's number" ls_api_run
 # ADR-0217 D8: a raw-tier read is allowed only under `raw:`, on a statement, a
 # function or a declared module, and `raw:` admits no other API.
 ls_case green "raw function fixture" '#[allow(clippy::disallowed_methods, reason = "raw: one pass a command")]
@@ -13338,6 +13576,10 @@ expect_red_because "target-dirs: an export row outside the justfile is red" "the
 td_tree scripts/a.sh 'x --config y'
 td_row scripts/a.sh maybe 1 'x --config y'
 expect_red_because "target-dirs: a row of an unknown kind is red" "the kind 'maybe' is not one of" td "$TD_DIR"
+td_tree scripts/a.sh 'cargo build --target-dir y'
+td_row scripts/a.sh other 1 'cargo build --target-dir y'
+expect_red_because "target-dirs: a build's own directory is no other row" \
+    "an other row's text names --target or CARGO_HOME alone" td "$TD_DIR"
 td_tree scripts/a.sh 'x --config y' 'x --config y'
 td_row scripts/a.sh triple 1 'x --config y'
 expect_red_because "target-dirs: a row whose count is below its lines is red" \

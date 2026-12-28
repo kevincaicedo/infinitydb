@@ -113,12 +113,7 @@ impl Rig {
     /// Executes the staged round as the cell's writer does, then its effects.
     pub fn run_round(&mut self) {
         for index in 0..self.flush.round_op_count() {
-            let op = self.flush.round_op(index);
-            if op.is_barrier {
-                self.disk.driver_fdatasync(op.fd).expect("a barrier");
-            } else {
-                self.disk.driver_write_at(op.fd, op.offset, op.bytes).expect("a write");
-            }
+            self.disk.driver_round_op(self.flush.round_op(index).op).expect("the driver's op");
         }
         let _ = self.table.complete_flush_round(&mut self.flush);
     }

@@ -179,11 +179,38 @@ mod tests {
         assert!(zero.passes(0.0) && !zero.passes(1.0));
     }
 
+    /// Memory beside the baseline is four rows, each with its own source: what a load adds, the
+    /// same with an expiry on every key, the same at milestone 0's ten million keys, and at rest
+    /// what no decision names (ADR-0271 D2). The exit's sweep finds them by their id's stem. A
+    /// report joins a row to its value by the source, so one that no leg sets is never measured.
+    #[test]
+    fn m4s_memory_rows_bind_beside_the_baseline() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/milestones/m4-gates.toml");
+        let gates = load(path).expect("m4 gates file parses");
+        for (id, threshold, source) in [
+            ("degenerate_rss", 1.0, "ab:degenerate_rss_load_delta_pct"),
+            ("degenerate_rss_expiry", 5.0, "ab:degenerate_rss_expiry_delta_pct"),
+            ("degenerate_rss_10m", 1.0, "ab:degenerate_rss_10m_delta_pct"),
+            ("degenerate_rss_rest", 5.0, "ab:degenerate_rss_rest_delta_pct"),
+        ] {
+            let row = gates.iter().find(|g| g.id == id).unwrap_or_else(|| panic!("{id} row"));
+            assert!(!row.informational, "{id} binds");
+            assert_eq!(row.tier, "linux-reference-box", "{id}");
+            assert_eq!(row.source, source, "{id}");
+            assert!(row.passes(threshold), "{id} passes at its bar");
+            assert!(!row.passes(threshold + 0.01), "{id} fails over its bar");
+        }
+        assert_eq!(gates.iter().filter(|g| g.id.starts_with("degenerate_rss")).count(), 4);
+    }
+
     #[test]
     fn parses_the_m1_gates_file() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/milestones/m1-gates.toml");
         let gates = load(path).expect("m1 gates file parses");
-        assert_eq!(gates.len(), 20, "the M1 rows plus the four empty-node rows");
+        assert_eq!(gates.len(), 21, "the M1 rows plus the four empty-node rows");
+        let shipped = gates.iter().find(|g| g.id == "shipped_speed").expect("shipped speed gate");
+        assert!(shipped.passes(0.90) && !shipped.passes(0.899), "a lower bound, at least 0.90");
+        assert!(!shipped.informational, "a release stops on it");
         let storm = gates.iter().find(|g| g.id == "expiry_storm_p999").expect("storm gate");
         assert!(storm.passes(1999.0) && !storm.passes(2000.0));
         let mem = gates.iter().find(|g| g.id == "memory_1x").expect("memory gate");
@@ -194,22 +221,40 @@ mod tests {
             gates.iter().filter(|g| g.source.starts_with("loadgen:")).count() >= 7,
             "gate-run m1 measures the pressure rows natively"
         );
-        // The empty-node rows: each threshold is the design's own bill, the
-        // row a measured baseline (`informational`), never an achieved target.
-        for (id, threshold, step, source) in [
-            ("empty_idle_rss", 159.172, 1.0 / 256.0, "loadgen:empty_idle_rss_mib"),
-            ("empty_data_dir_bytes", 128.0, 4.0, "loadgen:empty_data_dir_kib"),
-            ("empty_warm_boot", 200.0, 1.0, "loadgen:empty_warm_boot_ms"),
-            ("empty_idle_cpu", 5.0, 0.1, "loadgen:empty_idle_cpu_pct"),
+        // The empty-node rows: each threshold is the design's own bill. The idle
+        // RSS row binds (ADR-0271 D1); the other three are a measured baseline
+        // (`informational`), never an achieved target.
+        for (id, threshold, step, source, binds) in [
+            ("empty_idle_rss", 159.172, 1.0 / 256.0, "loadgen:empty_idle_rss_mib", true),
+            ("empty_data_dir_bytes", 128.0, 4.0, "loadgen:empty_data_dir_kib", false),
+            ("empty_warm_boot", 200.0, 1.0, "loadgen:empty_warm_boot_ms", false),
+            ("empty_idle_cpu", 5.0, 0.1, "loadgen:empty_idle_cpu_pct", false),
         ] {
             let row = gates.iter().find(|g| g.id == id).unwrap_or_else(|| panic!("{id} row"));
-            assert!(row.informational, "{id} starts as a measured baseline");
+            assert_eq!(!row.informational, binds, "{id} binds, or is a measured baseline");
             assert_eq!(row.comparator, "<=", "{id}");
             assert_eq!(row.tier, "linux-reference-box", "{id}");
             assert_eq!(row.source, source, "{id}");
             assert!(row.passes(threshold), "{id} passes at its bill");
             assert!(!row.passes(threshold + step), "{id} fails one resolution step over");
         }
+    }
+
+    /// The idle bill is computed from the constants, so a new reserve raises its own limit. It
+    /// may not pass 5 % over the 159.172 MiB it was when the row began to bind, without an ADR
+    /// that tells a user again what an empty node takes (ADR-0271 D4). The figure stands from
+    /// one milestone to the next, whatever each one is measured beside: it does not compound.
+    #[test]
+    fn the_idle_bill_grows_past_five_percent_by_an_adr_alone() {
+        const IDLE_BILL_MIB_MAX: f64 = 167.131;
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/milestones/m1-gates.toml");
+        let gates = load(path).expect("m1 gates file parses");
+        let row = gates.iter().find(|g| g.id == "empty_idle_rss").expect("the idle RSS row");
+        assert!(
+            row.threshold <= IDLE_BILL_MIB_MAX,
+            "an empty node's bill of {} MiB is over {IDLE_BILL_MIB_MAX}: say so in an ADR first",
+            row.threshold
+        );
     }
 
     /// The 50 ms bar binds once, at the offered rate; the closed loop's

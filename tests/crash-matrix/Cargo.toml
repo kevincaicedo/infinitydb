@@ -24,6 +24,8 @@ inf-server = { workspace = true, features = ["test-support"] }
 # M3-S18 document fixtures encode the production idoc/path/delta forms;
 # the dependency is test-only and does not alter the shipping crate DAG.
 inf-doc.workspace = true
+# A refused operation's number, as its asker reads it.
+libc.workspace = true
 # M4.5-S37 (ADR-0093 A8): the open-ticket rows run the whole-node
 # `m4-tiered` scenario in-process (the `shadow_twin_read_fail` point is
 # thread-local — a real node cannot be armed from a test); test-only.
@@ -34,12 +36,14 @@ inf-doc.workspace = true
 # unified the feature in, and red under `cargo test -p crash-matrix`
 # (a gate that could not go red on its own).
 inf-sim = { path = "../../bins/inf-sim", features = ["dst"] }
+# The driver rows run on the simulated driver, on every target.
+inf-runtime.workspace = true
+inf-alloc.workspace = true
 
 # The fsyncgate row boots a real single-cell uring node in a child
 # process (ADR-0020 D3) — assembly parts, test-harness edges.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 inf-runtime = { workspace = true, features = ["uring"] }
-inf-alloc.workspace = true
 inf-fabric.workspace = true
 
 [lints]

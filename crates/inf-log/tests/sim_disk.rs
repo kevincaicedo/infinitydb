@@ -322,9 +322,9 @@ fn driver_ops_execute_against_the_same_layers() {
         let seg = disk.create_segment(&path("seg-000000.ilog"), 4096).expect("create");
         let dir = disk.open_dir(Path::new(DIR)).expect("dir handle");
         let seg_fd = seg.raw_fd().expect("sim fds exist");
-        let dir_fd = dir.raw_fd().expect("dir fd");
+        let dir_fd = dir.dir_fd().expect("dir fd");
         // Commit the create through the DRIVER dir barrier.
-        disk.driver_fdatasync(dir_fd).expect("dir barrier via driver");
+        disk.driver_sync_directory(dir_fd).expect("dir barrier via driver");
         disk.driver_write_at(seg_fd, FileOffset::from_u32_bytes(0), b"frame-one")
             .expect("LogWrite");
         disk.driver_fdatasync(seg_fd).expect("linked fsync");
@@ -599,7 +599,8 @@ fn a_directorys_barrier_covers_no_name_made_since_it_was_sent() {
     let _before = disk.create_meta(&path("before")).expect("create");
     let sent = disk.sync_mark();
     let _after = disk.create_meta(&path("after")).expect("create");
-    disk.driver_fdatasync_sent(dir.raw_fd().expect("a sim fd"), sent).expect("the barrier's end");
+    let fd = dir.dir_fd().expect("a sim fd");
+    disk.driver_sync_directory_sent(fd, sent).expect("the barrier's end");
     assert!(disk.name_durable(&path("before")) && !disk.name_durable(&path("after")));
     let kept = |name: &str| {
         let name = path(name);
@@ -607,7 +608,7 @@ fn a_directorys_barrier_covers_no_name_made_since_it_was_sent() {
     };
     assert_eq!(kept("before"), 64);
     assert!((1..64).contains(&kept("after")), "the cut draws the later name");
-    disk.driver_fdatasync(dir.raw_fd().expect("a sim fd")).expect("another barrier");
+    disk.driver_sync_directory(fd).expect("another barrier");
     assert!(disk.name_durable(&path("after")));
 }
 

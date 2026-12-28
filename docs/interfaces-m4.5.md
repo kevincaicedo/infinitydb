@@ -91,7 +91,8 @@ Status column tracks arrival.
   veto's discharge empty an index's tree in place (`IndexTree::truncate`,
   O(1), no allocator call); its chunks stay in `idx_tree_bytes` as spares.
   `Keyspace::idx_trim_tick` (MAINTAIN, one Maintenance unit an allocation)
-  frees them, all but one a pool, and an eviction pass over its target
+  frees them, all but one a pool, with the room of a pool's table that
+  they leave under a quarter full, and an eviction pass over its target
   frees the spares that target counts before any key. `INFO`, this cell:
   `idx_trim_allocations` and `idx_tree_unsliced_drops` (chunks a drop
   freed at once) and `idx_reserve_short` are counters of the boot,

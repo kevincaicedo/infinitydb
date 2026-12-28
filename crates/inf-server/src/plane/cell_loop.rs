@@ -724,11 +724,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         conn_cx: &ConnCx,
         (staging, receiver): (&mut Staging<'_>, Spent),
     ) {
+        let expiry = asks_for_expiry(argv.len());
         let (hash, has_key) = match argv.len() >= 2 {
             true => {
                 let hash = self.shared.hasher.hash(argv.arg(1));
                 if let Some(store) = self.shared.store.borrow().db(usize::from(conn_cx.db)) {
-                    store.prefetch(hash);
+                    ask_probe(store, hash, expiry);
                 }
                 (hash, true)
             }
@@ -737,7 +738,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let cleared = !staging.stage.is_empty() || staging.bytes.is_empty();
         debug_assert!(cleared, "stage-bytes-kept: a flush left its commands' bytes");
         let off = stage_argv_block_argv(staging.bytes, argv);
-        staging.stage.push(StagedParse { off, hash, has_key, meta, receiver });
+        staging.stage.push(StagedParse { off, hash, has_key, expiry, meta, receiver });
     }
 
     /// An inline command executed into `out`: `Flow::Quit` when it was
@@ -1014,6 +1015,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                     let _ = cx.executor.wake(pump);
                 }
             }
+            // Its slot is no connection's, and would name whichever has it.
+            CompletionResult::Closed if c.token.class() == TokenClass::TierClose => {
+                unreachable!("no op of the plane closes a tier file")
+            }
             CompletionResult::Closed => self.on_closed(cx, Self::key_of(c.token)),
             CompletionResult::Error { buf, errno } => {
                 if let Some(buf) = buf {
@@ -1167,7 +1172,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                     | TokenClass::ManifestSync
                     | TokenClass::TierRead
                     | TokenClass::TierFlushWrite
-                    | TokenClass::TierFlushSync => cell.on_log_written(cx, c.token),
+                    | TokenClass::TierFlushSync
+                    | TokenClass::TierOpen
+                    | TokenClass::TierClose
+                    | TokenClass::TierCreate
+                    | TokenClass::DirSync => cell.on_log_written(cx, c.token),
                 }
             }
             CompletionResult::Synced => {
@@ -1186,6 +1195,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                     cell.on_ckpt_synced();
                 } else if let Some(landed) = crate::ckpt::Landed::of(&c) {
                     cell.on_manifest_synced(landed);
+                } else if c.token.class() == TokenClass::DirSync {
+                    // Its slot is no ticket of the WAL's commit ledger.
+                    unreachable!("no op of the plane is a directory's own sync")
                 } else {
                     cell.on_synced(cx, c.token);
                 }
@@ -1200,6 +1212,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                     .and_then(|t| t.cold.as_ref())
                     .expect("TierRead completion implies a live cold-read engine");
                 record_cold_receipt(cold, c.token, Ok(()), cx.now.as_micros());
+            }
+            // The descriptor would have no owner to close it.
+            CompletionResult::TierOpened { .. } => {
+                unreachable!("no op of the plane opens a tier file")
             }
         }
     }

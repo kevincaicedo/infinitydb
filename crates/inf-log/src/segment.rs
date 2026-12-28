@@ -35,7 +35,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::frame::{FRAME_ALIGN, FRAME_HEADER_LEN, FrameBuilder, FrameLayout, FrameStamp};
-use crate::fs::{SegmentFile, SegmentFs, SegmentIoMode};
+use crate::fs::{SegmentDir, SegmentFile, SegmentFs, SegmentIoMode};
 use crate::geometry::LogGeometry;
 use crate::lsn::{Lsn, SegmentId};
 use crate::scan::SegmentScan;
@@ -1859,14 +1859,14 @@ impl<F: SegmentFs> SegmentRotor<F> {
 pub type DeferredMaintain<F> = (MaintainReport, Option<PreallocBarrier<<F as SegmentFs>::File>>);
 
 /// One deferred prealloc's metadata barrier (M2.5-S01): the log-dir handle
-/// whose driver-ridden fdatasync makes the new segment's directory entry
+/// whose driver-ridden sync makes the new segment's directory entry
 /// durable. Registered coverage-neutral in the commit ledger — a dir sync
 /// promises no log-data coverage.
 pub struct PreallocBarrier<File> {
     /// The preallocated segment (log line / debugging).
     pub segment: SegmentId,
     /// Log-dir handle: the ledger holds it until its `Synced` arrives.
-    pub dir: File,
+    pub dir: SegmentDir<File>,
 }
 
 /// The barrier a next segment's name owes, and where its file starts.

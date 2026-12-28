@@ -40,10 +40,11 @@
 //!   `Reserve`, reserving nothing: the program's release fan, every cell and the catalog as
 //!   before, and no cell holding a reservation once the ticket is dropped (ADR-0216 D3 step 2);
 //!   a cell's own rebuild program so refused asks again after its cell's retry delay (D6)
-//! - `idx_backing_refuse` — `ordered::directory::reserve` (every chunk and directory page of an
-//!   ordered map's node pools and suffix heap, and the heap's list heads) — the allocator's
-//!   refusal: a growing insert or append is the typed `NoMemory` with the tree unchanged, and a
-//!   refused reservation returns every chunk and page it took, and the heads when it took them
+//! - `idx_backing_refuse` — `ordered::table::reserve` (every chunk of an ordered map's node pools
+//!   and suffix heap, every table of a pool's chunks, and the heap's list heads) — the
+//!   allocator's refusal: a growing insert or append is the typed `NoMemory` with the tree
+//!   unchanged, and a refused reservation returns every chunk it took, and the heads when it took
+//!   them; a table it made larger stays, counted. A trim refused a smaller table keeps the larger
 //! - `idx_heap_full` — `ordered::reserve` (an admit's take on a tree whose need draws a heap
 //!   block, before anything is taken; an admit whose need the tree owns takes nothing and does
 //!   not reach it) — the heap's ceiling: it names no chunk past those it holds, so the write

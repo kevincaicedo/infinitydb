@@ -1853,6 +1853,9 @@ ordered_rows=(
   # A barrier that lands says the device has room again (ADR-0063 D4). Planted, a seal's is no
   # answer: the retry whose refused write was the end of a file leaves the table refused.
   "inf_canary_device_latch_outlives_seal crate-test inf-store test:tiered_diskfull a_slice_refused_for_space_clears_the_latch_as_it_lands the latch outlives the slice that landed"
+  # `fsync(2)` promises a directory's entry for a full sync alone (ADR-0261 D1). Planted, a
+  # directory's sync asks for its data, as a file's does.
+  "inf_canary_dir_sync_data_only crate-test inf-runtime/uring lib a_directorys_sync_is_a_full_one a directory's sync asks for its names"
   # A write the disk budget refused asks compaction for its bytes until they fit (ADR-0063 D2).
   # Planted, the refusal is forgotten at the next refresh, which leaves a few bytes to admit: the
   # table is refused for good beside its dead bytes.
@@ -2890,6 +2893,10 @@ ordered_rows=(
   # allocates; a chunk no id entered is left out of the bytes. Each test
   # replays the operation of the model's property, at the shipped sizes.
   "inf_canary_pool_double_release crate-test inf-store lib a_second_release_of_an_id_is_caught a free id was released again"
+  # The flat table of a pool's chunks: a refused growth keeps a chunk it took.
+  "inf_canary_pool_refusal_keeps_chunk crate-test inf-store lib a_growth_refused_at_any_call_changes_nothing the chunks the table holds"
+  "inf_canary_pool_refusal_keeps_chunk crate-test inf-store lib a_refused_acquire_returns_every_chunk_and_its_table chunks after Acquire"
+  "inf_canary_pool_refusal_keeps_chunk crate-test inf-store lib a_refused_try_returns_what_the_call_took chunks after Acquire"
   "inf_canary_pool_release_allocs crate-test inf-store lib a_release_makes_no_allocator_call a release called the allocator"
   "inf_canary_pool_spare_uncounted crate-test inf-store lib a_spare_chunk_is_counted memory after Acquire"
   # A start keeps the port it picks, so the next one picks another (`support/node.rs`). Planted, the
@@ -4077,6 +4084,10 @@ ordered_rows=(
   "inf_canary_seal_no_need crate-test inf-store test:tiered_room_need a_need_leaves_the_records_above_it_mutable the seal lands past the need"
   "inf_canary_seal_no_need crate-test infinityd test:long_records a_namespace_whose_values_fill_its_budget_takes_every_write STALLED"
   "inf_canary_second_stop_counts crate-test inf-store test:index_maint_meter the_gate_s_hook_reaches_a_noted_build idx_degraded_trips 2 for one index"
+  # The name of a new segment is made durable by a `DirSync` of its directory (ADR-0261 D1).
+  # Planted, it is asked as a file's data sync, for which the page promises no name and the
+  # simulated disk keeps none: a checkpoint lists a segment whose entry is still owed.
+  "inf_canary_segment_name_data_sync m2-recycle ckpt-staged-owed --seed 0xd5f3b000"
   "inf_canary_sep_copies_whole_key crate-test inf-store lib one_length_holds_its_blocks_alone B an entry past its suffix"
   "inf_canary_sep_keeps_length_past_key crate-test inf-store lib every_cut_and_repoint_parts_its_keys re-pointed at"
   "inf_canary_sep_keeps_shared_only crate-test inf-store lib the_directed_rows_hold_after_every_step left: Err(Fence"
@@ -4321,6 +4332,8 @@ ordered_rows=(
   # device; the cut at each seed takes them and keeps the frame.
   "inf_canary_sync_covers_late_writes m2-durable LOSS-CLAIMED --seed 0xd5ee009e"
   "inf_canary_sync_covers_late_writes m2-combined LOSS-CLAIMED --seed 0xd5ee09de"
+  # The flat table of a pool's chunks: planted, a trim leaves its room whole.
+  "inf_canary_table_never_cut crate-test inf-store lib a_trim_cuts_a_table_under_a_quarter_full a trim's pop on a budget of"
   # ADR-0038 D5: an interned document's reads walk its key table, each entry charged:
   # a lookup's needle once, a yielded key's, a reply's one pass. Planted, the table is
   # walked free, and each charge row of an interned form reads the plain form's count.
@@ -4519,12 +4532,14 @@ ordered_rows=(
   # A bracket's write set holds at most WRITE_SET_KEYS_MAX keys, so an admit's word names each
   # slot (ADR-0139 D10). Planted, the begin notes the key past the cap and admits the write.
   "inf_canary_write_set_uncapped crate-test inf-store test:index_prospect a_write_set_at_its_cap_admits_and_one_key_past_it_is_refused a key past the cap is refused"
-  # A database with no index pays the bracket's guard alone (ADR-0139 A1.1 row 3). Planted, its
-  # no-bracket arm runs a fenced chain and counts it: the tally reads the writes at each entry.
+  # A database or a namespace with no index pays its guard alone (ADR-0139 A1.1 row 3). Planted, a
+  # guard that opens no bracket runs a fenced chain and counts it: the tally reads the writes at each entry.
   # These rows, one an entry, are the plant's reachability; its timing red is the zero-index
   # bench's planted leg.
   "inf_canary_zero_index_tax crate-test inf-server lib a_zero_index_write_pays_the_guard_alone_at_the_parse_stage a zero-index write taxed at the parse stage"
   "inf_canary_zero_index_tax crate-test inf-server lib a_zero_index_write_pays_the_guard_alone_inline a zero-index write taxed inline"
+  "inf_canary_zero_index_tax crate-test inf-server lib a_zero_index_write_of_a_namespace_pays_its_check_alone_at_home a namespace's zero-index write taxed at home"
+  "inf_canary_zero_index_tax crate-test inf-server lib a_zero_index_write_of_a_namespace_pays_its_check_alone_at_its_owner a namespace's zero-index write taxed at its owner"
 )
 if [ -n "${INF_CANARY_ROWS_FILE:-}" ]; then
   # A fixture's table is ordered whole.

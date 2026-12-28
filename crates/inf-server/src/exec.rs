@@ -882,6 +882,11 @@ pub struct NodeState {
     /// the same seam).
     #[cfg(feature = "doc")]
     pub json_ingest_buf: RefCell<Vec<u8>>,
+    /// Commands the planted zero-index tax ran (`inf_canary_zero_index_tax`,
+    /// its build alone), cumulative per boot, population this cell: the
+    /// plant's engagement, read by a bench's handle and by `INFO`.
+    #[cfg(inf_canary_zero_index_tax)]
+    pub(crate) zero_index_tax: Cell<u64>,
     /// Present only around an admitted durable JSON write. Presence is the
     /// capture flag and carries the exact aggregate/single-record limits,
     /// so stale limits without capture are unrepresentable (ADR-0043 D8).

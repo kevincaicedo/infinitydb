@@ -260,7 +260,9 @@ fn a_served_node_holds_the_lock_on_fd_0() {
         "the node's fd 0 holds no shared flock: {fdinfo}"
     );
     drop(node);
-    assert_eq!(lock.live(), Live { process: 0, thread: 0, leased: false });
+    // Another test of this process may hold a node under the box-wide lock.
+    let live = lock.live();
+    assert_eq!((live.thread, live.leased), (0, false), "this thread's nodes");
     assert_eq!(children().trim(), "", "this thread's children");
 }
 

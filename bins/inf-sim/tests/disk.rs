@@ -10,10 +10,10 @@ use std::path::Path;
 use std::rc::Rc;
 
 use inf_alloc::BufferPool;
-use inf_foundation::FileOffset;
 use inf_foundation::time::{Clock, Nanos, VirtualClock};
+use inf_foundation::{DirFd, FileOffset};
 use inf_log::fs::sim::{SimDiskConfig, SimFile, StallConfig};
-use inf_log::fs::{SegmentFile, SegmentFs};
+use inf_log::fs::{SegmentDir, SegmentFile, SegmentFs};
 use inf_runtime::{
     BackendDriver, Completion, CompletionResult, CompletionToken, IoOp, StableBytes, TokenClass,
     Wait, WriteBarrier,
@@ -43,22 +43,25 @@ fn stable(bytes: &'static [u8]) -> StableBytes {
 
 /// The handles ride along: a dropped handle is a closed fd to the sim
 /// (F-L01-02), exactly as the plane's custody rules require.
-fn disk_with_segment() -> (SimDisk, [SimFile; 2], i32, i32) {
+fn disk_with_segment() -> (SimDisk, Handles, i32, DirFd) {
     let disk = SimDisk::new();
     let (handles, fd, dir_fd) = segment_on(&disk);
     (disk, handles, fd, dir_fd)
 }
 
+/// The segment's and its directory's.
+type Handles = (SimFile, SegmentDir<SimFile>);
+
 /// One segment on `disk`, its name committed, and its directory open: the
 /// segment's handle first, then the directory's, and their fds.
-fn segment_on(disk: &SimDisk) -> ([SimFile; 2], i32, i32) {
+fn segment_on(disk: &SimDisk) -> (Handles, i32, DirFd) {
     disk.create_dir_all(Path::new(DIR)).expect("dirs");
     let seg = disk.create_segment(&Path::new(DIR).join("seg-000000.ilog"), 4096).expect("create");
     disk.sync_dir(Path::new(DIR)).expect("commit the name");
     let fd = seg.raw_fd().expect("sim fd");
     let dir = disk.open_dir(Path::new(DIR)).expect("dir handle");
-    let dir_fd = dir.raw_fd().expect("dir fd");
-    ([seg, dir], fd, dir_fd)
+    let dir_fd = dir.dir_fd().expect("dir fd");
+    ((seg, dir), fd, dir_fd)
 }
 
 #[test]
@@ -138,7 +141,7 @@ fn failed_write_cancels_the_linked_sync() {
         token: token(TokenClass::LogWrite, 1),
         barrier: WriteBarrier::LinkedFsync { fsync_token: token(TokenClass::Fsync, 2) },
     });
-    driver.push(IoOp::Fdatasync { fd: dir_fd, token: token(TokenClass::ManifestSync, 3) });
+    driver.push(IoOp::DirSync { fd: dir_fd, token: token(TokenClass::ManifestSync, 3) });
     let done = reap(&mut driver, &mut pool);
     assert_eq!(done.len(), 3);
     assert!(
@@ -367,7 +370,7 @@ fn every_barrier_is_held(disk: &SimDisk, fd: i32) {
     let posted = entry(&mut driver, &mut pool, four(fd));
     let plain = vec![(PLAIN, Posted::Written)];
     assert_eq!(posted, plain, "barrier-completed-while-held: the hold kept a barrier short");
-    let kinds = HeldBarriers { standalone: 1, linked: 1, write_through: 1 };
+    let kinds = HeldBarriers { standalone: 1, linked: 1, write_through: 1, directories: 0 };
     assert_eq!(driver.held_barriers(), kinds, "held-by-kind: the hold keeps each barrier");
     assert_eq!(driver.held_syncs(), 3, "held-by-kind: the total is the kinds' sum");
     assert_eq!(observed_ops(&driver), 1, "held-observed: a held op reached the device");
@@ -449,14 +452,14 @@ fn a_narrowed_rearm_releases_the_held_writes(disk: &SimDisk, fd: i32) {
 /// A hold keeps the barriers on the files its predicate names alone: every
 /// barrier on a file it does not name, or on a directory, posts at once,
 /// while a sync on the named segment in the same entry is held.
-fn a_barrier_on_an_unnamed_fd_passes(disk: &SimDisk, fd: i32, dir_fd: i32) {
+fn a_barrier_on_an_unnamed_fd_passes(disk: &SimDisk, fd: i32, dir_fd: DirFd) {
     let manifest = disk.create_segment(&Path::new(DIR).join("MANIFEST-000001"), 4096);
     let manifest = manifest.expect("create");
     let manifest_fd = manifest.raw_fd().expect("sim fd");
     let (mut driver, mut pool) = driver_on(disk);
     disk.hold_barriers(Some(is_segment));
     let mut ops = Vec::from(barriers(manifest_fd));
-    ops.push(IoOp::Fdatasync { fd: dir_fd, token: token(TokenClass::Fsync, DIR_SYNC) });
+    ops.push(IoOp::DirSync { fd: dir_fd, token: token(TokenClass::Fsync, DIR_SYNC) });
     ops.push(IoOp::Fdatasync { fd, token: token(TokenClass::Fsync, SEGMENT_SYNC) });
     let posted = entry(&mut driver, &mut pool, ops);
     let passed = vec![
@@ -546,7 +549,7 @@ fn a_held_op_draws_at_its_lift() {
 /// entry submits it at once and the closed descriptor answers: the
 /// write `EBADF`, its linked sync `ECANCELED`.
 fn a_closed_hold_answers_at_once() {
-    let (disk, [segment, _dir], fd, _dir_fd) = disk_with_segment();
+    let (disk, (segment, _dir), fd, _dir_fd) = disk_with_segment();
     let (mut driver, mut pool) = driver_on(&disk);
     disk.hold_barriers(Some(is_segment));
     let [linked, _, _] = barriers(fd);

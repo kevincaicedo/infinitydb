@@ -10,7 +10,7 @@
 - [Requirements](#requirements)
 - [Running with Docker](#running-with-docker)
 - [The io_uring / seccomp requirement](#the-io_uring--seccomp-requirement)
-- [Running a prebuilt binary (after the first release)](#running-a-prebuilt-binary-after-the-first-release)
+- [Running the tarball](#running-the-tarball)
 - [Server options](#server-options)
 - [Configuration](#configuration)
 - [Connecting](#connecting)
@@ -41,11 +41,12 @@
 
 ## Running with Docker
 
-The release image is a `scratch`-based image containing only the static
-`infinityd` binary (no shell, no libc, minimal CVE surface). Replace
-`<version>` with a published release tag; until the first release is tagged,
-build the image from this repository's `Dockerfile` (`docker build -t
-infinitydb:dev .`) or build the binary from source.
+The release image holds the native glibc build and the C library it runs on,
+in `scratch`: no shell and no package manager
+([what it holds](#what-the-image-holds)). Replace `<version>` with a published
+release tag; until the first release is tagged, build the image from this
+repository's `Dockerfile` (`docker build -t infinitydb:dev .`) or build the
+binary from source.
 
 ```bash
 docker run --rm -p 127.0.0.1:6379:6379 \
@@ -73,6 +74,58 @@ The `deploy/seccomp/infinitydb-seccomp.json` profile ships in this repository.
 If you are running the image elsewhere, download that file alongside it, or
 use one of the alternatives in the next section.
 
+- **Locked down.** The node needs no root user and writes nothing outside its
+  data directory: add `--user 65534 --read-only` before the image. A durable
+  node then needs a data directory that user can write, and Docker creates a
+  new named volume as root's: give it a host directory of that user
+  (`-v /srv/infinitydb:/data`).
+- **Where the rate matters,** use the host's network: `--network host` in place
+  of `-p`. A published port sends each packet through Docker's address
+  translation. The node then listens on every interface of the host, with no
+  authentication: keep the port behind a firewall.
+
+- **Memory.** Give the container 64 MiB, 32 MiB more for each cell, and what the
+  data takes on top: `--memory 192m` for the default four cells before any data,
+  `--memory 96m` for one (`--cells 1`). Of a cell's 32 MiB, 16 are its network
+  buffers (`--buffers` times `--buf-size`); more of those need more memory. With
+  too little, the kernel ends the node as it starts: the container's status is
+  137, `docker inspect` says `"OOMKilled": true`, and the node's log says nothing
+  of it.
+
+### What the image holds
+
+| Path | What it is |
+|---|---|
+| `/infinityd`, `/inf` | the server, which is the entry point, and the command-line client |
+| `/lib/<triple>/libc.so.6`, `/lib/<triple>/libgcc_s.so.1` and the loader, `/lib64/ld-linux-x86-64.so.2` or `/lib/ld-linux-aarch64.so.1` | the C library the programs run on: Ubuntu 26.04's files, unchanged |
+| `/etc/lsb-release`, `/etc/os-release`, `/var/lib/dpkg/status.d/` | what a vulnerability scanner reads to judge that library by its version |
+| `/licenses/` | `NOTICE` says whose files these are and under which licences; beside it is each licence's text, and `crates/` holds those of the Rust crates in the programs |
+
+The C library is yours to replace, with a patched build of it say. Its two
+files belong together, so mount both over the image's (`<triple>` is
+`x86_64-linux-gnu` here):
+
+```bash
+docker run ... \
+  -v "$PWD/libc.so.6:/lib/x86_64-linux-gnu/libc.so.6:ro" \
+  -v "$PWD/ld-linux-x86-64.so.2:/lib64/ld-linux-x86-64.so.2:ro" \
+  infinitydb:dev
+```
+
+A scanner still reads the version the image was built with.
+
+**The sources** of a released image are the image `<version>-sources` beside it:
+Ubuntu's source packages of the C library and of GCC, whose library the image
+holds too, this repository at the version's commit, and the Rust crates. That
+image has no program. Copy its files out, on any machine:
+
+```bash
+id=$(docker create --platform linux/amd64 \
+  ghcr.io/kevincaicedo/infinitydb:<version>-sources none)
+docker cp "$id:/" infinitydb-sources
+docker rm "$id"
+```
+
 ## The io_uring / seccomp requirement
 
 InfinityDB's networking is built on Linux `io_uring`. **Docker's default
@@ -81,7 +134,7 @@ seccomp profile blocks the `io_uring` syscalls** (`io_uring_setup`,
 InfinityDB cannot create its reactor and exits immediately with:
 
 ```
-infinityd: cell failed: Operation not permitted (os error 1)
+infinityd: cell <n> failed: driver setup (ring create): Operation not permitted (os error 1) (512 entries: two kernel blocks of 32 KiB)
 ```
 
 You have three options, from most to least hardened:
@@ -117,22 +170,56 @@ Hosts/orchestrators differ: some Kubernetes and CI environments already permit
 `io_uring`, others apply the Docker default. If the container exits with the
 error above, seccomp is the cause.
 
-## Running a prebuilt binary (after the first release)
+## Running the tarball
 
-No release has been published yet; until one is, build `infinityd` from
-source (the [project README](../README.md) shows how). Once releases exist,
-static musl binaries for `linux/x86_64` and `linux/aarch64` are attached to
-each [release](https://github.com/kevincaicedo/infinitydb/releases).
-`--version` prints the version, the git SHA and the build target:
+The tarball holds the same two programs as the image, their licences, a
+`MANIFEST` and the generated `compat-matrix.md`. It holds no library: the
+programs run on the host's own C library, whose updates your distribution
+ships.
+
+No release has been published yet. Until one is, make the tarball from a
+checkout, on a machine with git, Docker and `readelf`; it is of that machine's
+architecture, `x86_64` or `aarch64`:
 
 ```bash
+./scripts/release-build.sh target/release-files
+```
+
+Once releases exist, each
+[release](https://github.com/kevincaicedo/infinitydb/releases) has a tarball for
+each architecture and a `SHA256SUMS`. Check what you downloaded, unpack it, check
+the files, and start the node:
+
+```bash
+sha256sum --ignore-missing -c SHA256SUMS
 tar xzf infinitydb-<version>-linux-x86_64.tar.gz
+cd infinitydb-<version>-linux-x86_64
+sha256sum -c MANIFEST
 ./infinityd --version
 ./infinityd --port 6379
 ```
 
-Each tarball also includes the generated `compat-matrix.md`. Verify downloads
-against the published `SHA256SUMS`.
+The first lines of `MANIFEST` name the commit and what the build was pinned to.
+`--version` prints the version, the same commit and the build target.
+
+Both lists show a file that broke on its way. They come from the same place as
+the files, so they do not show one that somebody replaced with its list. For
+that, build the version again from a checkout of its commit, with the script
+above and `--version <version>`, and compare the two `MANIFEST`s: yours has the
+lines of the tarball's, and those of the image's other files.
+
+**The host needs glibc 2.34 or newer** and Linux 5.15. Amazon Linux 2023, Rocky
+Linux 9, Ubuntu 22.04, Debian 12 and anything later have that glibc. An older
+distribution, such as Debian 11 or Ubuntu 20.04, refuses the program:
+
+```
+./infinityd: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.34' not found (required by ./infinityd)
+```
+
+Alpine has no glibc, and its shell says `./infinityd: not found` of a file that is
+there. On both, run the [image](#running-with-docker), which holds the C library
+it needs. The host's C library has a part in the node's rate, so a rate read in
+the image, on glibc 2.43, need not be the tarball's on another host.
 
 ## Server options
 

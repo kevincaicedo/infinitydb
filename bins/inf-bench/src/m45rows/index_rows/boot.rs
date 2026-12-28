@@ -8,6 +8,10 @@
 //! cell; the row reads the median of its boots, and their own spread is its
 //! control: one binary on one image.
 //!
+//! The drive is settled first, by boots the row never reads: it still writes
+//! back what the fill and the checkpoint gave it, and the first boot stands
+//! behind that. [`SETTLED`] says when it is; one that never is gives no row.
+//!
 //! Engagement is the recovery's own count: every document recovered, every
 //! index loaded from its sidecar and none rebuilt, the image read from the
 //! device, and equalities that answer from both sides of the checkpoint.
@@ -29,14 +33,20 @@ use crate::m45rows::{S35_LEG_IDLE_S, s35_idle};
 use super::query_leg::{Judge, Leg, expect, note_rows, until_decided, vacuous_for};
 use super::*;
 
+use std::os::unix::fs::MetadataExt;
+
 /// How far apart the boots may stand, and how far from its bar a reading must.
 const BOOT_BUDGET_PERCENT: f64 = 10.0;
+/// When the drive is settled, fixed before any boot is read: two boots in a
+/// row no further apart than half of the row's budget. Which boots the row
+/// counts never depends on what a counted one reads.
+const SETTLED: Settled = Settled { apart_percent: 5.0, boots_max: 8 };
 /// Equalities a booted node answers: enough to meet the tail's documents,
 /// one in fifty.
 const EQUALITIES_A_SECOND: u64 = 10_000;
-/// The bytes a cold boot reads from the device, of those its phases read: the
-/// rest is what one phase left in the page cache for another.
-const COLD_PERCENT: u64 = 90;
+/// What a cold boot reads from the device of the log it holds. The checkpoint
+/// is owed whole: ten times the log, it would hide one read from the cache.
+const COLD_LOG_PERCENT: u64 = 90;
 
 /// One image and what is owed of a boot of it.
 struct Image<'r> {
@@ -54,6 +64,8 @@ struct Boot {
     cells: Vec<S39dPhases>,
     /// What the process read from the device before it served.
     read_bytes: u64,
+    /// The log the device held before the boot, over the cells.
+    log_held: u64,
     /// Indexes loaded from their sidecars, those rebuilt, damaged sections,
     /// and the entries loaded, over the cells.
     sidecars: [u64; 4],
@@ -73,13 +85,14 @@ impl fmt::Display for Boot {
         write!(
             f,
             "{:.2} s to serve, its slowest cell: {} · {} records · {} KiB of checkpoint and {} \
-             of log read, {} from the device · sidecars \
+             of log read, {} of log written, {} from the device · sidecars \
              loaded {loaded}, rebuilt {rebuilt}, damaged sections {damaged}, entries {entries}",
             self.wall_s,
             phases.join(", "),
             self.records(),
             self.phase_bytes()[0] >> 10,
             self.phase_bytes()[1] >> 10,
+            self.log_held >> 10,
             self.read_bytes >> 10,
         )
     }
@@ -96,12 +109,15 @@ impl Boot {
         bytes.fold([0; 2], |sum, at| [sum[0] + at[0], sum[1] + at[1]])
     }
 
-    /// The bytes a cold boot of `image` asks the device for: the checkpoint,
-    /// which holds each document written before it, and the log, which holds
-    /// each document once and is no longer than what the boot read of it.
+    /// The least a cold boot of `image` reads from the device: the checkpoint,
+    /// which holds each document written before it, and the log's share. The
+    /// phases read a segment's holes too, for which no device is asked, and
+    /// some of the log twice, so what it held before the boot is counted; it
+    /// holds each document of the tail.
     fn cold_bytes(&self, image: &Image<'_>) -> u64 {
         let ([checkpoint, log], document) = (self.phase_bytes(), DOCUMENT_BYTES as u64);
-        checkpoint.max(image.warm * document) + log.min((image.warm + image.tail) * document)
+        let log = log.min(self.log_held).max(image.tail * document);
+        checkpoint.max(image.warm * document) + log / 100 * COLD_LOG_PERCENT
     }
 
     /// What the boot lacks to be a cold one of `image` under `indexes`.
@@ -120,7 +136,7 @@ impl Boot {
             return Some(format!("{entries} of {} entries loaded", indexes * image.warm));
         }
         let cold = self.cold_bytes(image);
-        (self.read_bytes < cold / 100 * COLD_PERCENT)
+        (self.read_bytes < cold)
             .then(|| format!("{} of {cold} bytes from the device: no cold boot", self.read_bytes))
     }
 }
@@ -169,6 +185,7 @@ impl<'r> Image<'r> {
     /// [`Image::boot`] with the files left in the page cache.
     fn boot_as_it_is(&self, held: Duration) -> Result<Boot, String> {
         let (run, cells) = (self.run, CELLS.get() as u16);
+        let log_held = log_held(&self.dir)?;
         let mut args = vec!["--data-dir", self.dir.as_str()];
         args.extend(NODE_PINS);
         let (mut guard, spawned) = launch_infinityd(run.infinityd, cells, &args)?;
@@ -191,6 +208,7 @@ impl<'r> Image<'r> {
             wall_s,
             cells: infos.iter().map(S39dPhases::from_info).collect(),
             read_bytes,
+            log_held,
             sidecars: sums.map(|name| sum_field(&infos, name)),
             wrong: self.equalities(guard)?,
         })
@@ -205,12 +223,28 @@ impl<'r> Image<'r> {
             connections: 16,
             placement: Placement::Balance,
             timed: false,
+            turns: crate::m45rows::ql_load::Turns::Alike,
             writes: None,
             duration: Duration::from_secs(1),
         };
         let read = node.query(leg)?;
         Ok(read.fault(self.run.size).or_else(|| read.short_of_points(0)))
     }
+}
+
+/// The bytes the segments under `dir` hold on the device, their holes left out.
+fn log_held(dir: &str) -> Result<u64, String> {
+    let mut held = 0;
+    for cell in 0..CELLS.get() {
+        let log = format!("{dir}/shard-{cell}/log");
+        let at = |e: std::io::Error| format!("{log}: {e}");
+        for entry in std::fs::read_dir(&log).map_err(at)? {
+            let meta = entry.and_then(|entry| entry.metadata()).map_err(at)?;
+            // `st_blocks` counts 512 bytes whatever the filesystem's block.
+            held += meta.len().min(meta.blocks() * 512);
+        }
+    }
+    Ok(held)
 }
 
 /// `kill <signal> <pid>`.
@@ -245,6 +279,39 @@ fn reading(boots: &[Boot], image: &Image<'_>) -> Reading {
     }
 }
 
+/// The rule by which the drive is settled before the boots that count.
+struct Settled {
+    apart_percent: f64,
+    boots_max: usize,
+}
+
+impl Settled {
+    /// Whether the last two of `walls` say so.
+    fn by(&self, walls: &[f64]) -> bool {
+        let [.., before, last] = walls else { return false };
+        let (least, most) = (before.min(*last), before.max(*last));
+        (most / least - 1.0) * 100.0 <= self.apart_percent
+    }
+
+    /// Boots until the drive is settled, each one's seconds in the log. None
+    /// of them is the row's.
+    fn wait(
+        &self,
+        log: &mut Log,
+        mut boot: impl FnMut() -> Result<f64, String>,
+    ) -> Result<(), String> {
+        let mut walls = Vec::with_capacity(self.boots_max);
+        while walls.len() < self.boots_max {
+            walls.push(boot()?);
+            if self.by(&walls) {
+                log.note(format!("the drive settled by boots not counted: {walls:.2?} s"));
+                return Ok(());
+            }
+        }
+        Err(format!("the drive did not settle in {} boots: {walls:.2?} s", self.boots_max))
+    }
+}
+
 pub(super) fn session(run: &Run<'_>, dir: &str, log: &mut Log) -> Result<Session, String> {
     let size = run.size;
     let judge = Judge::exact(run, "idx_recovery_boot_s", BOOT_BUDGET_PERCENT)?;
@@ -252,6 +319,11 @@ pub(super) fn session(run: &Run<'_>, dir: &str, log: &mut Log) -> Result<Session
     let image = Image::written(run, format!("{dir}/image"), shape, INDEXED, log)?;
     let idle_s = if size.noise_percent.is_some() { 0 } else { S35_LEG_IDLE_S };
     s35_idle(idle_s, "the image's boots");
+    let settled = SETTLED.wait(log, || Ok(image.boot(Duration::ZERO)?.wall_s));
+    // A smoke's boots are milliseconds on a busy box: no two need agree.
+    if size.noise_percent.is_none() {
+        settled?;
+    }
     let boots = until_decided(
         size.pure_replicates,
         log,
@@ -287,9 +359,10 @@ mod tests {
     use super::*;
 
     const DOCUMENTS: u64 = 1_000;
-    /// The four cells' checkpoints, and the documents once: the rest of the
-    /// 2,800,000 bytes of log is preallocated.
-    const COLD_BYTES: u64 = 1_200_000 + 1_100 * 1_024;
+    /// The four cells' checkpoints, and the log they hold: the rest of the
+    /// 2,800,000 bytes of it the phases read is holes.
+    const LOG_HELD: u64 = 500_000;
+    const COLD_BYTES: u64 = 1_200_000 + LOG_HELD / 100 * 90;
 
     fn boot(wall_s: f64) -> Boot {
         let cell = |records| {
@@ -303,6 +376,7 @@ mod tests {
             wall_s,
             cells: vec![cell(275); 4],
             read_bytes: COLD_BYTES,
+            log_held: LOG_HELD,
             sidecars: [16, 0, 0, 4 * DOCUMENTS],
             wrong: None,
         }
@@ -331,19 +405,53 @@ mod tests {
         assert!(matches!(read(&[boot(8.0), boot(9.0), boot(8.2)]), Verdict::Void(_)));
     }
 
+    #[test]
+    fn the_drive_is_settled_by_two_boots_in_a_row_and_never_by_two_apart() {
+        for (walls, settled) in [
+            (&[11.3][..], false),
+            (&[20.0, 11.3], false),
+            (&[20.0, 11.3, 11.0], true),
+            (&[11.0, 11.5], true),
+            (&[11.0, 11.6], false),
+            (&[11.6, 11.0], false),
+            (&[11.3, 20.0, 11.3], false),
+        ] {
+            assert_eq!(SETTLED.by(walls), settled, "{walls:?}");
+        }
+    }
+
+    #[test]
+    fn a_drive_that_never_settles_ends_at_its_bound_with_no_row() {
+        let mut boots = 0;
+        let mut log = Log::default();
+        let settled = SETTLED.wait(&mut log, || {
+            boots += 1;
+            Ok(if boots % 2 == 0 { 20.0 } else { 11.0 })
+        });
+        assert!(settled.is_err_and(|why| why.contains("did not settle in 8 boots")));
+        assert_eq!(boots, SETTLED.boots_max);
+        boots = 0;
+        let settled = SETTLED.wait(&mut log, || {
+            boots += 1;
+            Ok(if boots == 1 { 20.0 } else { 11.0 })
+        });
+        assert_eq!((settled, boots), (Ok(()), 3));
+    }
+
     /// What is not the sidecar path from a cold device decides nothing.
     #[test]
     fn a_boot_that_did_not_load_its_image_is_vacuous() {
         let with = |sidecars, read_bytes| Boot { sidecars, read_bytes, ..boot(8.0) };
         let (loaded, bytes) = ([16, 0, 0, 4 * DOCUMENTS], COLD_BYTES);
-        assert_eq!(read(&[with(loaded, bytes / 100 * 90)]), Verdict::Pass);
+        assert_eq!(read(&[with(loaded, bytes)]), Verdict::Pass);
         for (short, said) in [
             (with([0, 0, 0, 0], bytes), "0 of 16 indexes loaded"),
             (with([15, 1, 1, 4 * DOCUMENTS], bytes), "1 rebuilt"),
             (with([16, 0, 0, 4 * DOCUMENTS - 1], bytes), "3999 of 4000 entries"),
-            (with(loaded, bytes / 100 * 90 - 1), "2093759 of 2326400 bytes from the device"),
+            (with(loaded, bytes - 1), "1649999 of 1650000 bytes from the device"),
             // One of the two from the page cache.
             (with(loaded, 1_200_000), "no cold boot"),
+            (with(loaded, LOG_HELD), "no cold boot"),
         ] {
             let read = read(&[short]);
             let Verdict::Vacuous(why) = &read else { panic!("{read}") };
@@ -355,7 +463,7 @@ mod tests {
         let uncounted = S39dPhases::from_info(&crate::resp::parse_info(uncounted.as_bytes()));
         let uncounted = Boot { cells: vec![uncounted; 4], ..boot(8.0) };
         let half = Boot { read_bytes: 1_000 * 1_024, ..uncounted };
-        assert!(matches!(read(&[half]), Verdict::Vacuous(why) if why.contains("of 2150400")));
+        assert!(matches!(read(&[half]), Verdict::Vacuous(why) if why.contains("of 1474000")));
         let lost = Boot { cells: vec![boot(8.0).cells[0]; 3], ..boot(8.0) };
         assert!(matches!(read(&[lost]), Verdict::Vacuous(why) if why.contains("825 of 1100")));
         let wrong = Boot { wrong: Some("a point without d:7".into()), ..boot(8.0) };

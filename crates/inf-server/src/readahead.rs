@@ -38,7 +38,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use inf_log::fs::{OpenedDir, SegmentFile, SegmentFs, SegmentIoMode, TierIoMode};
+use inf_log::fs::{OpenedDir, SegmentDir, SegmentFile, SegmentFs, SegmentIoMode, TierIoMode};
 
 /// Prefetch granularity: matches the reader's default window so one
 /// advise = one pread.
@@ -262,8 +262,8 @@ impl<F: SegmentFs> SegmentFs for ReadAheadFs<F> {
         self.inner.create_meta_direct(path).map(ReadAheadFile::plain)
     }
 
-    fn open_dir(&self, dir: &Path) -> io::Result<Self::File> {
-        self.inner.open_dir(dir).map(ReadAheadFile::plain)
+    fn open_dir(&self, dir: &Path) -> io::Result<SegmentDir<Self::File>> {
+        Ok(self.inner.open_dir(dir)?.map(ReadAheadFile::plain))
     }
 
     fn open_write(&self, path: &Path) -> io::Result<Self::File> {

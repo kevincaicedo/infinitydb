@@ -522,16 +522,20 @@ fn complete_ops_refusing(
                 let index = (token.slot() & 0xFF) as usize;
                 let t = cell.live().find(|t| t.lane() == lane).expect("lane");
                 let view = t.flush.round_op(index);
-                bytes += view.bytes.len() as u64;
+                bytes += view.bytes().len() as u64;
                 if let Some(errno) = refused(at) {
                     cell.on_flush_completion(token, Some(errno));
                     continue;
                 }
-                disk.driver_write_at(fd, offset, view.bytes).expect("sim write");
+                disk.driver_write_at(fd, offset, view.bytes()).expect("sim write");
                 cell.on_flush_completion(token, None);
             }
             IoOp::Fdatasync { fd, token } => {
                 disk.driver_fdatasync(fd).expect("sim barrier");
+                cell.on_flush_completion(token, None);
+            }
+            IoOp::DirSync { fd, token } => {
+                disk.driver_sync_directory(fd).expect("sim barrier");
                 cell.on_flush_completion(token, None);
             }
             IoOp::AcceptArm { .. }
@@ -539,7 +543,9 @@ fn complete_ops_refusing(
             | IoOp::RecvDisarm { .. }
             | IoOp::Send { .. }
             | IoOp::Close { .. }
-            | IoOp::TierRead { .. } => {
+            | IoOp::TierRead { .. }
+            | IoOp::TierOpen { .. }
+            | IoOp::TierCreate { .. } => {
                 panic!("a flush round pushes writes and barriers only")
             }
         }
@@ -566,34 +572,36 @@ impl TierCell<SimDisk> {
     }
 }
 
-/// The round op index an op's token carries.
-fn op_index(op: &IoOp) -> usize {
+/// The token of an op a flush round pushed.
+fn round_token(op: &IoOp) -> CompletionToken {
     match op {
-        IoOp::LogWrite { token, .. } | IoOp::Fdatasync { token, .. } => {
-            (token.slot() & 0xFF) as usize
-        }
+        IoOp::LogWrite { token, .. }
+        | IoOp::Fdatasync { token, .. }
+        | IoOp::DirSync { token, .. } => *token,
         IoOp::AcceptArm { .. }
         | IoOp::RecvArm { .. }
         | IoOp::RecvDisarm { .. }
         | IoOp::Send { .. }
         | IoOp::Close { .. }
-        | IoOp::TierRead { .. } => panic!("a flush round pushes writes and barriers only"),
+        | IoOp::TierRead { .. }
+        | IoOp::TierOpen { .. }
+        | IoOp::TierCreate { .. } => panic!("a flush round pushes writes and barriers only"),
     }
+}
+
+/// Whether an op a flush round pushed is one of its barriers.
+fn is_barrier(op: &IoOp) -> bool {
+    round_token(op).class() == TokenClass::TierFlushSync
+}
+
+/// The round op index an op's token carries.
+fn op_index(op: &IoOp) -> usize {
+    (round_token(op).slot() & 0xFF) as usize
 }
 
 /// The lane of each op pushed, in order.
 fn lanes_of(ops: &[IoOp]) -> Vec<u32> {
-    ops.iter()
-        .map(|op| match op {
-            IoOp::LogWrite { token, .. } | IoOp::Fdatasync { token, .. } => token.slot() >> 8,
-            IoOp::AcceptArm { .. }
-            | IoOp::RecvArm { .. }
-            | IoOp::RecvDisarm { .. }
-            | IoOp::Send { .. }
-            | IoOp::Close { .. }
-            | IoOp::TierRead { .. } => panic!("a flush round pushes writes and barriers only"),
-        })
-        .collect()
+    ops.iter().map(|op| round_token(op).slot() >> 8).collect()
 }
 
 /// Drives passes with the budget refilled every `pass_ns` until the
@@ -859,10 +867,7 @@ fn a_rounds_barriers_wait_for_its_last_write() {
     complete_ops(&mut cell, held);
     let barriers = pass(&mut cell, &mut ks, 4, &mut NoBudget);
     assert!(!barriers.is_empty(), "the barriers follow the last write");
-    assert!(
-        barriers.iter().all(|op| matches!(op, IoOp::Fdatasync { .. })),
-        "and nothing else does"
-    );
+    assert!(barriers.iter().all(is_barrier), "and nothing else does");
 }
 
 /// A plan refused at its file's creation stages nothing (ADR-0155 D2,
@@ -1629,7 +1634,7 @@ fn a_write_error_on_the_first_a_middle_and_the_last_group_is_a_charged_retry() {
             Pick::Middle => writes / 2,
             Pick::Last => writes - 1,
         };
-        let target_bytes = cell.nth(0).flush.round_op(target).bytes.len() as u64;
+        let target_bytes = cell.nth(0).flush.round_op(target).bytes().len() as u64;
         let (mut device_bytes, mut pushed_ops, mut failed) = (0u64, 0u64, false);
         for pass_index in 1..1_000u64 {
             pushed_ops += ops.len() as u64;
@@ -1732,10 +1737,7 @@ fn a_dropped_namespace_drains_from_every_round_state() {
         let parked = usize::from(!in_flight.is_empty());
         assert_eq!(cell.draining().1, parked, "{state:?}: parked while an op is in flight");
         for op in in_flight {
-            let (IoOp::LogWrite { token, .. } | IoOp::Fdatasync { token, .. }) = op else {
-                panic!("a flush round pushes writes and barriers only")
-            };
-            cell.on_flush_completion(token, None);
+            cell.on_flush_completion(round_token(&op), None);
         }
         assert_eq!(cell.flush_stats.stale_completions, 0, "{state:?}: applied to the parked round");
         // The files leave through the worker: offered, closed and unlinked
@@ -2007,12 +2009,7 @@ fn a_round_over_a_coarse_cut_history_stays_within_the_op_bound() {
         let ops = t.flush.round_op_count();
         assert!(ops <= 74, "round {round}: a round carries at most 74 ops: {ops}");
         for index in 0..ops {
-            let op = t.flush.round_op(index);
-            if op.is_barrier {
-                disk.driver_fdatasync(op.fd).expect("sim barrier");
-            } else {
-                disk.driver_write_at(op.fd, op.offset, op.bytes).expect("sim write");
-            }
+            disk.driver_round_op(t.flush.round_op(index).op).expect("sim op");
         }
         let (_, sealed) = table.complete_flush_round(&mut t.flush);
         t.files.extend(sealed);
@@ -2068,10 +2065,7 @@ fn sixty_five_drops_with_held_rounds_stay_within_sixty_four_lifetimes() {
     // The release: the completions return, each owner drains and its
     // receipt lets the writer grant the position again.
     for op in held {
-        let (IoOp::LogWrite { token, .. } | IoOp::Fdatasync { token, .. }) = op else {
-            panic!("a flush round pushes writes and barriers only")
-        };
-        cell.on_flush_completion(token, None);
+        cell.on_flush_completion(round_token(&op), None);
     }
     // Every owner's files leave through the worker, eight jobs a turn.
     cell.drain_until_quiet(Nanos(0), 256);
@@ -2750,7 +2744,7 @@ fn seal_pass(
     let now = AFTER_FILL_NS + index * 10_000_000;
     admission.inner.0.refill(Nanos(now));
     let ops = pass(cell, ks, now / 1_000, admission);
-    let barriers = ops.iter().filter(|op| matches!(op, IoOp::Fdatasync { .. })).count() as u64;
+    let barriers = ops.iter().filter(|op| is_barrier(op)).count() as u64;
     let writes = ops.len() as u64 - barriers;
     (writes, complete_ops_failing(cell, ops, fail), barriers)
 }

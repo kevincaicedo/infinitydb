@@ -268,6 +268,38 @@ tier = "node"
 test = "crash-matrix::tier::tier_close_fail_releases_the_handle_and_the_boot_sweep_removes_the_file"
 expect = "handle-released-file-swept-at-boot"
 
+# ---- A tier file's driver operations (ADR-0255 D7, D8) ----
+#
+# Each fault fires at the end of its operation on the simulated driver, and a
+# power cut then shows what the directory holds. A create refused before its
+# file leaves none; one refused after it leaves a name its asker unlinks or a
+# boot sweeps; an open refused changes nothing; a directory sync that failed
+# ends every name not yet durable, a tier file's beside an extent's, and no
+# later sync proves one.
+[[row]]
+point = "tier_create_fail"
+tier = "node"
+test = "crash-matrix::driver_tier_ops::a_create_refused_by_the_device_leaves_no_file"
+expect = "op-refused-no-file"
+
+[[row]]
+point = "tier_create_post_fail"
+tier = "node"
+test = "crash-matrix::driver_tier_ops::a_create_refused_after_its_file_leaves_the_name_to_its_asker"
+expect = "op-refused-name-left-to-its-asker"
+
+[[row]]
+point = "tier_open_fail"
+tier = "node"
+test = "crash-matrix::driver_tier_ops::an_open_refused_leaves_its_file_whole_and_the_next_serves"
+expect = "op-refused-file-whole"
+
+[[row]]
+point = "tier_dir_sync_fail"
+tier = "node"
+test = "crash-matrix::driver_tier_ops::a_failed_directory_sync_ends_the_tier_file_beside_the_extent"
+expect = "dirty-names-proved-by-no-later-sync"
+
 # ADR-0174 D3: the boot settle read's one fault point — a cold twin's
 # key window unreadable at a replayed DEL.
 [[row]]

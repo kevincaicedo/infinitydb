@@ -163,7 +163,17 @@ comparator = "<"
 unit = "MB"
 tier = "any"
 source = "external:image_size"
-measured_by = "release pipeline image-size gate (infinity-release.yml)"
+measured_by = "release pipeline size gate, the bytes of the image's files (scripts/image-gates.sh)"
+
+[[gate]]
+id = "shipped_speed"
+name = "Shipped image's rate over the native build's"
+threshold = 0.90
+comparator = ">="
+unit = "x native"
+tier = "linux-reference-box"
+source = "external:shipped_speed"
+measured_by = "harness substitution, labelled: a hosted runner reads no rate, so a tool outside this repository reads each release's own x86-64 image on the reference box before the version is created (ADR-0254 D4). The value is the 6th least of 36 ratios, image over native build, of six 20 s legs each: GET on four cells and SET on two, 1 KiB, depth 32, 32 connections, the lesser of the two. No value counts unless the native build given twice reads 0.95 to 1.05, three quarters of the client's threads move its rate by under 3 %, and a musl build reads under the bar in the same run"
 
 [[gate]]
 id = "client_smoke"
@@ -179,12 +189,12 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 # The idle node's own cost at the default topology (4 cells, no named
 # namespace, one idle connection), measured first in gate-run m1, before
 # any fill. Each threshold is the design's bill, derived from the code's
-# constants before any run. The rows are a measured baseline
-# (informational): never a published target. gate-run m1 runs a
-# same-binary control set (A′, interleaved with A; row value = median(A))
-# and a planted red per row in every run. A row whose plant reads green or
-# never engaged, or whose A/A′ spread exceeds its budget, stays unset and
-# fails the run. A value over its bill is the finding the row exists to
+# constants before any run. The idle RSS row binds (ADR-0271 D1); the other
+# three are a measured baseline (informational), never a published target.
+# gate-run m1 runs a same-binary control set (A′, interleaved with A; row
+# value = median(A)) and a planted red per row in every run. A row whose
+# plant reads green or never engaged, or whose A/A′ spread exceeds its
+# budget, stays unset and fails the run. A value over its bill is the finding the row exists to
 # make: the threshold is never raised to fit.
 
 # Idle RSS bill, N = 4 cells: receive pools pinned by fixed-buffer
@@ -192,7 +202,7 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 # 64 B = 3 MiB; each cell's ring as mapped, 512 submissions and 1,024
 # completions (ADR-0179 A1.2), N × 53,248 B = 0.20 MiB; per-cell
 # remainder 4 MiB × N = 16 MiB, which holds the wait pool and its entries and
-# the index reclaim queue's slot array, 23,584 B a cell, inline in each cell's
+# the index reclaim queue's slot array, 21,536 B a cell, inline in each cell's
 # keyspace from boot; per-node remainder 16 MiB; task slots
 # N × Σ_j (W_j × stride_j + D_j × 2 KiB), each class j in chunks of
 # c_j = c(stride_j) slots, W_j its cap T_j rounded up to whole chunks and
@@ -232,8 +242,10 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 # The task headers stay in the per-cell remainder. Each stride is the class slot's size as the build reads it;
 # a term is recomputed when a stride moves, never raised to a reading.
 # Scope: memory-only node; every cell's registration proven by VmPin over
-# 2(N−1) × 4096 × 4 KiB (else the row is withheld). Plant: --buffers 8192
-# must rise ≥ 0.9 × 64 MiB and read over the bill.
+# 2(N−1) × 4096 × 4 KiB (else the row is withheld), on a host whose huge pages
+# are not [always] (else the same). Plant: --buffers 8192 must rise ≥ 0.9 ×
+# 64 MiB and read over the bill. The threshold may not pass 167.131 without an
+# ADR (ADR-0271 D4).
 [[gate]]
 id = "empty_idle_rss"
 name = "Empty node: idle RSS"
@@ -242,7 +254,6 @@ comparator = "<="
 unit = "MiB (VmRSS, node)"
 tier = "linux-reference-box"
 source = "loadgen:empty_idle_rss_mib"
-informational = true
 measured_by = "gate-run m1: 4-cell memory node, 5 s settle, VmRSS at the end of a 10 s idle window"
 
 # Empty data directory bill, in allocated 4 KiB blocks, N = 4: the root

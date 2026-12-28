@@ -272,6 +272,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_del_refused_for_building)',
     'cfg(inf_canary_deque_lends_no_slot)',
     'cfg(inf_canary_device_latch_outlives_seal)',
+    'cfg(inf_canary_dir_sync_data_only)',
     'cfg(inf_canary_disk_refusal_forgotten)',
     'cfg(inf_canary_divert_queue_only)',
     'cfg(inf_canary_doc_write_rehashes)',
@@ -622,6 +623,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_plan_contained_edits)',
     'cfg(inf_canary_plan_contained_skipped)',
     'cfg(inf_canary_pool_double_release)',
+    'cfg(inf_canary_pool_refusal_keeps_chunk)',
     'cfg(inf_canary_pool_release_allocs)',
     'cfg(inf_canary_pool_spare_uncounted)',
     'cfg(inf_canary_port_pick_not_kept)',
@@ -1021,6 +1023,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_seal_marks_only)',
     'cfg(inf_canary_seal_no_need)',
     'cfg(inf_canary_second_stop_counts)',
+    'cfg(inf_canary_segment_name_data_sync)',
     'cfg(inf_canary_sep_copies_whole_key)',
     'cfg(inf_canary_sep_keeps_length_past_key)',
     'cfg(inf_canary_sep_keeps_shared_only)',
@@ -1118,6 +1121,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_sweep_owed_by_own_refusals)',
     'cfg(inf_canary_sweep_strikes_kept)',
     'cfg(inf_canary_sync_covers_late_writes)',
+    'cfg(inf_canary_table_never_cut)',
     'cfg(inf_canary_table_walk_free)',
     'cfg(inf_canary_tail_counts_live)',
     'cfg(inf_canary_tail_forgets_kept)',
@@ -1216,6 +1220,8 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_write_set_uncapped)',
     'cfg(inf_canary_zero_index_tax)',
     'cfg(inf_measure_full_legs)',
+    'cfg(inf_measure_no_index_guard)',
+    'cfg(inf_measure_tax_in_cycles)',
 ] }
 
 [workspace.lints.clippy]

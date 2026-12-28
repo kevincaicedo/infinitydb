@@ -167,13 +167,15 @@ impl Pinned {
 
 /// What the kernel still has of a cell's own memory for a request of its
 /// ring: the bytes a [`StableBytes`](crate::StableBytes) or a
-/// [`StableBytesMut`](crate::StableBytesMut) names until the request ends.
+/// [`StableBytesMut`](crate::StableBytesMut) names, or those of a
+/// [`StableName`](crate::StableName), until the request ends.
 #[must_use]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CellMemory {
     /// No request is over it.
     Free,
-    /// A file write or read has not been reaped.
+    /// A file write or read, or a tier file's open or create, has not been
+    /// reaped.
     InFlight,
 }
 

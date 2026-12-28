@@ -66,7 +66,7 @@ pub(crate) fn tier_round_bytes(view: &TierOpView<'_>) -> StableBytes {
     // SAFETY: per the round argument above — the pointee is pool-owned,
     // heap-stable, and unmodified until `finish_round`, which is gated
     // on the terminal completion of every op in the round.
-    unsafe { StableBytes::new(view.bytes) }
+    unsafe { StableBytes::new(view.bytes()) }
 }
 
 /// Captures `len` bytes of the cell's zero window for a zero-fill

@@ -21,7 +21,7 @@ use inf_foundation::KeyHashId;
 use inf_foundation::time::Nanos;
 use inf_log::ckpt::{ICK_BLOCK_ALIGN, ick_file_name, ick_staging_file_name, parse_ick_file_name};
 use inf_log::fs::DueUnlink;
-use inf_log::fs::{SegmentFile, SegmentFs};
+use inf_log::fs::{SegmentDir, SegmentFile, SegmentFs};
 use inf_log::{CkptConfig, IckStream, Lsn, RecoveredUnit, SectionLease, SegmentId, StagedAt};
 use inf_runtime::lines::say;
 use inf_runtime::{CompletionToken, TokenClass};
@@ -959,7 +959,7 @@ pub(crate) enum SwapPhase<File: SegmentFile> {
         slices: u32,
     },
     /// That barrier in flight.
-    IckDirQueued(Queued<PendingImage, File>),
+    IckDirQueued(Queued<PendingImage, SegmentDir<File>>),
     /// The name durable: the gate (ADR-0221 D1), and since when it waits.
     /// After `slices` it is asked: a seal the device refused sets them.
     Named {
@@ -972,7 +972,7 @@ pub(crate) enum SwapPhase<File: SegmentFile> {
     /// Staging durable; rename + dir-fsync queue next MAINTAIN slice.
     StageSynced(Synced<StagedImage>),
     /// Renamed onto `MANIFEST`; the commit dir-fsync in flight.
-    DirQueued(Queued<RenamedImage, File>),
+    DirQueued(Queued<RenamedImage, SegmentDir<File>>),
     /// Dir-fsync landed — commit (floor advance + GC) next slice.
     DirSynced(Synced<RenamedImage>),
     /// A step after the gate failed: it is staged, renamed and synced anew
@@ -1351,7 +1351,7 @@ impl<F: SegmentFs> ManifestCell<F> {
     fn sync_ick_dir(&mut self, cx: &mut inf_runtime::LoopCx<'_>, image: PendingImage) -> u32 {
         match self.fs.open_dir(&self.ckpt_dir) {
             Ok(dir) => {
-                self.phase = SwapPhase::IckDirQueued(self.ask_barrier(cx, image, dir));
+                self.phase = SwapPhase::IckDirQueued(self.ask_name(cx, image, dir));
                 1
             }
             // Canary: a refused open abandons the image.
@@ -1369,16 +1369,20 @@ impl<F: SegmentFs> ManifestCell<F> {
         }
     }
 
-    /// Asks `file`'s barrier, which `image` waits behind.
-    fn ask_barrier<Image>(
+    /// The token of the barrier asked next, counted.
+    fn next_barrier(&mut self) -> CompletionToken {
+        self.stats.syncs_issued += 1;
+        self.next_token()
+    }
+
+    /// Asks the sync of `dir`, whose name `image` waits behind.
+    fn ask_name<Image>(
         &mut self,
         cx: &mut inf_runtime::LoopCx<'_>,
         image: Image,
-        file: F::File,
-    ) -> Queued<Image, F::File> {
-        let token = self.next_token();
-        self.stats.syncs_issued += 1;
-        Queued::ask(image, file, token, |op| cx.push(op))
+        dir: SegmentDir<F::File>,
+    ) -> Queued<Image, SegmentDir<F::File>> {
+        Queued::ask_dir(image, dir, self.next_barrier(), |op| cx.push(op))
     }
 
     /// `MANIFEST.new` staged for a covered image: debris unlinked, created
@@ -1429,7 +1433,9 @@ impl<F: SegmentFs> ManifestCell<F> {
         match staged_write {
             Ok((file, bytes)) => {
                 self.stats.bytes_written += bytes;
-                self.phase = SwapPhase::StageQueued(self.ask_barrier(cx, image.staged(), file));
+                let token = self.next_barrier();
+                let queued = Queued::ask(image.staged(), file, token, |op| cx.push(op));
+                self.phase = SwapPhase::StageQueued(queued);
                 3
             }
             Err(err) => {
@@ -1462,7 +1468,7 @@ impl<F: SegmentFs> ManifestCell<F> {
         };
         match renamed {
             Ok(dir) => {
-                self.phase = SwapPhase::DirQueued(self.ask_barrier(cx, image.renamed(), dir));
+                self.phase = SwapPhase::DirQueued(self.ask_name(cx, image.renamed(), dir));
                 2
             }
             Err(err) => {
@@ -1864,7 +1870,7 @@ mod tests {
                 let image = ckpt.publish(0).expect("renamed");
                 let dir = fs.open_dir(&ckpt.dir).expect("the ckpt directory");
                 let token = manifest.next_token();
-                let queued = Queued::ask(image, dir, token, |_| {});
+                let queued = Queued::ask_dir(image, dir, token, |_| {});
                 manifest.phase = SwapPhase::IckDirQueued(queued);
                 if ended == Ended::Named {
                     let reaped = Completion { token, result: CompletionResult::Synced };
