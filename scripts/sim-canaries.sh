@@ -316,9 +316,6 @@ rows=(
   # residue for this life's frames — an honest power-cut image of a
   # recycling log then refuses boot (RECYCLED RESIDUE REFUSED).
   "inf_canary_foreign_segment m2-recycle RESIDUE --sweep 64 --out target/canary-out"
-  # The flush crosses a sealed-dead hole and the filed end with it. Planted, the filed end stays at
-  # the last span, so a region that begins behind the hole is never cut for a refused write.
-  "inf_canary_gap_left_unfiled crate-test inf-store test:tiered_disk_rooms a_region_that_begins_at_the_rings_top_is_cut_for_a_refused_write FULL FOR GOOD"
   # F-L19-04: GET answers the stored value with one byte appended. The
   # shared-store replay cannot see it (both sides run the same code); the
   # shadow model (bins/inf-sim/src/harness/shadow.rs) must.
@@ -374,9 +371,6 @@ rows=(
   "inf_canary_walk_unbounded crate-test inf-store test:index_alias alias_group_of_eight_serves_and_of_nine_degrades"
   # D9: the group budget is kept by the callback, not the traversal.
   "inf_canary_walk_callback_cap crate-test inf-store lib the_long_chain_state_loads_exactly_the_group_budget"
-  # ADR-0266 D2: a file that a landing gives up is on the disk until its unlink. Planted, the sums
-  # have it gone at the landing, and a rewrite of the turns between is refused.
-  "inf_canary_landing_ends_the_file crate-test inf-store lib no_room_of_the_rewrites_is_lost_between_a_landing_and_the_unlink READ TWICE"
   # D12: the participating set is filled lazily, per evaluated index.
   "inf_canary_lazy_participation crate-test inf-store test:index_alias a_flooding_create_is_refused_and_a_trip_degrades_every_participating_index"
   # ADR-0250 D2: the loader skips the maintenance-rules compare.
@@ -2025,6 +2019,9 @@ ordered_rows=(
   # (ADR-0063 D1). Planted, every write is asked ahead of its placement, and the newest keys are
   # refused for good.
   "inf_canary_full_refuses_in_place crate-test inf-sim lib a_full_budget_lets_a_write_in_place_in REFUSED IN PLACE"
+  # The flush crosses a sealed-dead hole and the filed end with it. Planted, the filed end stays at
+  # the last span, so a region that begins behind the hole is never cut for a refused write.
+  "inf_canary_gap_left_unfiled crate-test inf-store test:tiered_disk_rooms a_region_that_begins_at_the_rings_top_is_cut_for_a_refused_write FULL FOR GOOD"
   # A segment's first frame that does not continue the prefix is a gap (ADR-0243 D6). Planted,
   # continuity ends with its segment, so a cut that takes a sealed segment's last frame and keeps
   # the next one's first serves the later write without the earlier.
@@ -2229,6 +2226,9 @@ ordered_rows=(
   # each mark. Planted, a kill is marked and not counted: no sweep looks, and the client that
   # `CLIENT KILL` answered 1 for lives on.
   "inf_canary_kill_mark_uncounted crate-test inf-server lib a_killed_client_is_closed_and_no_other kill-undone:"
+  # ADR-0266 D2: a file that a landing gives up is on the disk until its unlink. Planted, the sums
+  # have it gone at the landing, and a rewrite of the turns between is refused.
+  "inf_canary_landing_ends_the_file crate-test inf-store lib no_room_of_the_rewrites_is_lost_between_a_landing_and_the_unlink READ TWICE"
   # The leg's reads are one more than the cell's lane tasks. Planted, a read
   # keeps its extent's file open past its command, so the sim disk reads more
   # files open for reading than commands in service.
