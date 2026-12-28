@@ -352,6 +352,32 @@ enum Wrap<'a, 'r> {
     Obj { items: &'r [(&'a [u8], Reply<'a>)], at: usize },
 }
 
+/// The open containers of a reply tree, the innermost kept beside the
+/// others: a reply of one container, as most are, allocates nothing.
+struct Wraps<'a, 'r> {
+    outer: Vec<Wrap<'a, 'r>>,
+    top: Option<Wrap<'a, 'r>>,
+}
+
+impl<'a, 'r> Wraps<'a, 'r> {
+    #[inline]
+    fn open(&mut self, wrap: Wrap<'a, 'r>) {
+        if let Some(outer) = self.top.replace(wrap) {
+            self.outer.push(outer);
+        }
+    }
+
+    #[inline]
+    fn close(&mut self) {
+        self.top = self.outer.pop();
+    }
+
+    #[inline]
+    fn depth(&self) -> usize {
+        self.outer.len().saturating_add(usize::from(self.top.is_some()))
+    }
+}
+
 /// What the walk writes next: a reply of the tree, or a value of a lent
 /// match set.
 enum Next<'a, 'r> {
@@ -377,7 +403,7 @@ fn reply_walk(
     limit: usize,
 ) -> Result<u64, ReplyTooLarge> {
     let compact_mode = opts.is_compact();
-    let mut stack: Vec<Wrap<'_, '_>> = Vec::new();
+    let mut open = Wraps { outer: Vec::new(), top: None };
     let mut emitter = Emitter::new();
     let mut next: Option<Next<'_, '_>> = Some(Next::Reply(reply));
     loop {
@@ -385,27 +411,27 @@ fn reply_walk(
         if let Some(r) = next.take() {
             match r {
                 Next::Reply(Reply::Value(v)) | Next::Match(v) => {
-                    let depth = stack.len();
+                    let depth = open.depth();
                     let value = v.raw();
                     value_text::<true>(&mut emitter, value, opts, compact_mode, depth, out, limit)?;
                 }
                 Next::Reply(Reply::Array(items)) => {
                     out.push(b'[');
-                    stack.push(Wrap::Arr { items, at: 0 });
+                    open.open(Wrap::Arr { items, at: 0 });
                 }
                 Next::Reply(Reply::Matches(items)) => {
                     out.push(b'[');
-                    stack.push(Wrap::Matches { items, at: 0 });
+                    open.open(Wrap::Matches { items, at: 0 });
                 }
                 Next::Reply(Reply::Object(items)) => {
                     out.push(b'{');
-                    stack.push(Wrap::Obj { items, at: 0 });
+                    open.open(Wrap::Obj { items, at: 0 });
                 }
             }
             continue;
         }
-        let depth = stack.len();
-        let Some(frame) = stack.last_mut() else {
+        let depth = open.depth();
+        let Some(frame) = &mut open.top else {
             return Ok(emitter.take_table_passed());
         };
         let (count, at, closer) = match frame {
@@ -418,7 +444,7 @@ fn reply_walk(
                 break_whole::<true>(opts, depth - 1, out, limit)?;
             }
             out.push(closer);
-            stack.pop();
+            open.close();
             continue;
         }
         if *at > 0 {
