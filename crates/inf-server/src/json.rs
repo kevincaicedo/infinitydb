@@ -726,11 +726,11 @@ fn get_one<'a>(
     // A path of one value is read where it stands; any other is evaluated.
     let tree = match program.single(&limits) {
         Some(single) => {
-            let value = single.read(read.root, reply.meter())?.map(Reply::Value);
-            match program.is_legacy() {
-                true => value,
-                false => Some(Reply::Array(value.into_iter().collect())),
+            let value = single.read(read.root, reply.meter())?;
+            if !program.is_legacy() {
+                return reply.match_array(value, &args.opts);
             }
+            value.map(Reply::Value)
         }
         None => {
             let evaluation = program.eval(read.root, &limits, reply.meter())?;

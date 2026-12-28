@@ -27,7 +27,7 @@ use inf_doc::json::{JsonErrorKind, JsonParseError};
 use inf_doc::path::{EntryMeter, EvalError, FilteredError, PathError};
 use inf_doc::ser::{
     Reply, ReplyTooLarge, SerializeOpts, SerializeStop, serialize_into_bounded,
-    serialize_reply_into_bounded,
+    serialize_match_into_bounded, serialize_reply_into_bounded,
 };
 use inf_doc::{MatchStr, MatchValue};
 use inf_store::{OpError, ReplyLimit};
@@ -405,6 +405,18 @@ impl<'w, 'b> JsonReply<'w, 'b> {
     ) -> Result<(), ReplyStop<'static>> {
         self.patched(|out, limit, meter| {
             serialize_reply_into_bounded(reply, opts, out, limit, meter)
+        })
+    }
+
+    /// A `$` path's match array of at most one value, as [`Self::reply_tree`]
+    /// writes an array of it.
+    pub(super) fn match_array(
+        &mut self,
+        value: Option<MatchValue<'_>>,
+        opts: &SerializeOpts<'_>,
+    ) -> Result<(), ReplyStop<'static>> {
+        self.patched(|out, limit, meter| {
+            serialize_match_into_bounded(value, opts, out, limit, meter)
         })
     }
 

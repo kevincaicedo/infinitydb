@@ -295,6 +295,50 @@ pub fn serialize_reply_into_bounded(
     charged(out, limit, meter, |out, stop| reply_text(reply, opts, out, stop))
 }
 
+/// A `$` path's match array of at most one value, `[v]` or `[]`: the text,
+/// the refusals and the charge [`serialize_reply_into_bounded`] gives an
+/// array of it, with no tree built for it and no wrapper stacked.
+pub fn serialize_match_into_bounded(
+    value: Option<MatchValue<'_>>,
+    opts: &SerializeOpts<'_>,
+    out: &mut Vec<u8>,
+    limit: usize,
+    meter: &mut EntryMeter,
+) -> Result<(), SerializeStop> {
+    let value = value.map(MatchValue::raw);
+    charged(out, limit, meter, |out, stop| match_array(value, opts, out, stop))
+}
+
+/// [`reply_walk`]'s passes over an array of one value or none, unrolled: the
+/// budget is checked where that walk checks it, so both stop at one byte.
+#[inline(never)]
+fn match_array(
+    value: Option<DocValue<'_>>,
+    opts: &SerializeOpts<'_>,
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> Result<u64, ReplyTooLarge> {
+    let compact_mode = opts.is_compact();
+    let mut emitter = Emitter::new();
+    check::<true>(out, limit)?;
+    out.push(b'[');
+    check::<true>(out, limit)?;
+    if let Some(value) = value {
+        if !compact_mode {
+            break_whole::<true>(opts, 1, out, limit)?;
+            check::<true>(out, limit)?;
+        }
+        value_text::<true>(&mut emitter, value, opts, compact_mode, 1, out, limit)?;
+        check::<true>(out, limit)?;
+        if !compact_mode {
+            break_whole::<true>(opts, 0, out, limit)?;
+        }
+    }
+    out.push(b']');
+    check::<true>(out, limit)?;
+    Ok(emitter.take_table_passed())
+}
+
 /// A reply's text, and the key-table entries it passed. A reply of one
 /// value has no wrapper, so it never enters the wrapper's walk: nothing is
 /// stacked for it. Each arm is one call, the entry's last, so either kind of
