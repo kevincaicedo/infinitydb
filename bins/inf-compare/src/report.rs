@@ -59,6 +59,8 @@ pub struct MemCell {
 
 /// Run-level parameters echoed into the header.
 pub struct Params {
+    /// What the InfinityDB node is, when one is compared (ADR-0254 D5).
+    pub node: Option<String>,
     pub placement: Option<crate::affinity::Placement>,
     pub replicates: u16,
     pub stamp_secs: u64,
@@ -115,7 +117,7 @@ pub fn render(
     if let Some(detail) = &env.envcheck {
         let _ = writeln!(md, "| inf-bench env-check | {detail} |");
     }
-    if let Some(node) = &env.node {
+    if let Some(node) = &p.node {
         let _ = writeln!(md, "| InfinityDB node | {node} |");
     }
     let _ = writeln!(md, "| Replicates | {} |", p.replicates);

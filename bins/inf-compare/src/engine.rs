@@ -155,8 +155,8 @@ pub struct Spec {
     /// `io-properties.toml` copied into infinitydb's data dir (the
     /// probed barrier class and device model); absent = FLUSH class.
     pub probe_file: Option<PathBuf>,
-    /// The file of [`crate::node::Node`] that an infinitydb host launch starts.
-    pub infinityd: PathBuf,
+    /// What an infinitydb host launch starts.
+    pub infinityd: Option<crate::node::Node>,
     /// Diagnostic-only Redis arm: disable automatic AOF rewrites. Never a
     /// production comparison and always disclosed in the report.
     pub redis_no_auto_rewrite: bool,
@@ -200,6 +200,10 @@ impl Target {
 
 /// Spawn `spec` as a host child process, wait until it answers `PING`.
 pub fn launch_host(spec: &Spec, log_dir: &Path) -> Result<Target, String> {
+    if spec.kind == EngineKind::InfinityDb {
+        judged(spec)?.unchanged()?;
+    }
+    unserved(&spec.host, spec.port)?;
     let (program, argv) = host_argv(spec)?;
     prepare_data_dir(spec)?;
     let launch_cmd = render_cmd(&program, &argv);
@@ -222,6 +226,11 @@ pub fn launch_host(spec: &Spec, log_dir: &Path) -> Result<Target, String> {
     durable_setup(spec)?;
     target.version = host_version(&program, &argv);
     Ok(target)
+}
+
+/// The node that this run judged, without which no host launch has a file.
+fn judged(spec: &Spec) -> Result<&crate::node::Node, String> {
+    spec.infinityd.as_ref().ok_or_else(|| "no InfinityDB node was judged for this run".to_owned())
 }
 
 /// A fresh durable state directory for the engine (M4.5-S40): wiped and
@@ -440,6 +449,15 @@ impl Drop for Target {
 
 // ---- readiness ----------------------------------------------------------
 
+/// Nothing serves the port yet. A server that an ended run left there would
+/// answer the readiness probe for this one, which fails to bind and ends
+/// unseen, and the old one's numbers would stand under this one's name.
+fn unserved(host: &str, port: u16) -> Result<(), String> {
+    std::net::TcpListener::bind((host, port)).map(drop).map_err(|e| {
+        format!("{host}:{port} is not free ({e}): stop what serves it, or name --port-base")
+    })
+}
+
 fn wait_ready(host: &str, port: u16, timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     while !resp::ping(host, port) {
@@ -550,7 +568,7 @@ fn infinity_host_argv(spec: &Spec) -> Result<(String, Vec<String>), String> {
     if spec.durability == Durability::Everysec {
         argv.extend(["--conn-default-ns".to_string(), DURABLE_NS.to_string()]);
     }
-    Ok((spec.infinityd.to_string_lossy().into_owned(), argv))
+    Ok((judged(spec)?.path.to_string_lossy().into_owned(), argv))
 }
 
 /// CPU time (user + system, clock ticks of 1/100 s) a host-launched
@@ -936,9 +954,35 @@ mod tests {
             durability,
             data_dir: (durability == Durability::Everysec).then(|| PathBuf::from("data")),
             probe_file: None,
-            infinityd: PathBuf::from("infinityd"),
+            infinityd: Some(crate::node::Node::elsewhere()),
             redis_no_auto_rewrite: false,
         }
+    }
+
+    /// Asked at each launch and before any effect: a file that is not the
+    /// judged one, and a run that judged none.
+    #[test]
+    fn a_launch_takes_the_judged_file_alone() {
+        let own = std::env::current_exe().expect("this test's file");
+        let changed = crate::node::Node::for_test(own, &"4".repeat(64));
+        for (infinityd, said) in [(Some(changed), "changed since"), (None, "was judged")] {
+            let spec = Spec { infinityd, ..spec(EngineKind::InfinityDb, Durability::None) };
+            let why = launch_host(&spec, Path::new("/nonexistent")).expect_err("refused");
+            assert!(why.contains(said), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_port_that_another_server_holds_is_refused() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let port = held.local_addr().expect("its address").port();
+        let launched = launch_host(
+            &Spec { port, ..spec(EngineKind::InfinityDb, Durability::None) },
+            Path::new("/nonexistent"),
+        );
+        let why = launched.expect_err("refused");
+        assert!(why.contains(&format!("127.0.0.1:{port} is not free")), "{why}");
+        drop(held);
     }
 
     #[test]

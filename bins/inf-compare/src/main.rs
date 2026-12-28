@@ -188,7 +188,8 @@ struct LoadParams {
     durability: engine::Durability,
     data_root: PathBuf,
     probe_file: Option<PathBuf>,
-    infinityd: PathBuf,
+    /// The InfinityDB node, once it is judged, when one is compared.
+    node: Option<node::Node>,
     device_stat: Option<String>,
     redis_no_auto_rewrite: bool,
 }
@@ -234,7 +235,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         durability: engine::Durability::parse(&flags.str_or("durability", "none"))?,
         data_root: PathBuf::from(flags.str_or("data-root", ".artifacts/compare-data")),
         probe_file: flags.get("probe-file").map(PathBuf::from),
-        infinityd: flags.get("infinityd-bin").map_or_else(engine::resolve_infinityd, PathBuf::from),
+        node: None,
         device_stat: flags.get("device-stat").map(str::to_string),
         redis_no_auto_rewrite: flags.bool("redis-no-auto-rewrite"),
     };
@@ -275,7 +276,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     }
 
     // --- environment + tier; refuse a non-clean binding run ---
-    let mut environment = env::gather(reference_box, unsafe_env);
+    let environment = env::gather(reference_box, unsafe_env);
     if reference_box && !environment.binding && !unsafe_env {
         return Err(format!(
             "refusing a binding run on a non-clean box:\n  - {}\nfix the box, or pass --unsafe-env \
@@ -310,10 +311,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             node::Node::elsewhere()
         } else {
             let judges = env::built_binaries("inf-bench");
-            node::Node::started(lp.infinityd.clone(), &judges, reference_box)?
+            let path =
+                flags.get("infinityd-bin").map_or_else(engine::resolve_infinityd, PathBuf::from);
+            node::Node::started(path, &judges, reference_box)?
         };
-        lp.infinityd = node.path;
-        environment.node = Some(node.label);
+        lp.node = Some(node);
     }
     let pin_start = placement.map(|placement| placement.server.start());
     let lp = LoadParams { load_cpus: placement.map(|placement| placement.load), ..lp };
@@ -382,6 +384,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             .then(|| lp.data_root.display().to_string()),
         device_stat: lp.device_stat.clone(),
         redis_no_auto_rewrite: lp.redis_no_auto_rewrite,
+        node: lp.node.map(|node| node.label),
     };
     let md = report::render(&environment, &params, &configs, &cells, &mems);
     let report_path = run_dir.join("report.md");
@@ -431,7 +434,7 @@ fn bring_up(
         data_dir: (lp.durability != engine::Durability::None || surface == Surface::Query)
             .then(|| lp.data_root.join(kind.label())),
         probe_file: lp.probe_file.clone(),
-        infinityd: lp.infinityd.clone(),
+        infinityd: lp.node.clone(),
         redis_no_auto_rewrite: lp.redis_no_auto_rewrite,
     };
     if docker {

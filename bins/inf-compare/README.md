@@ -261,6 +261,8 @@ covers thermal state and the git tree: run from the workspace root, whose
 tree both checks read.
 The same `inf-bench` judges the InfinityDB node, by `env-check --node`; the report's
 `InfinityDB node` line says what it is, and `--unsafe-env` does not excuse it.
+The release's file is read again before each launch, and a launch wants a free port:
+a server that an earlier run left there would answer in the new one's place.
 A `--reference-box` run on
 a non-clean box is **refused** unless `--unsafe-env` is passed, which stamps the
 result non-citable. macOS is dev-tier only and cannot run dragonfly (Linux-only).
