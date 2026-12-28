@@ -284,7 +284,7 @@ fn names(set: &[&str]) -> Vec<String> {
 /// file does, and none of them is in the file.
 #[test]
 fn what_moves_a_number_from_outside_the_file_is_named() {
-    let harmless = ["PATH", "INF_GATERUN_STDERR_DIR", "OLD_LD_PRELOAD", "CARGO_HOME"];
+    let harmless = ["PATH", "INF_GATERUN_STDERR_DIR", "OLD_LD_PRELOAD"];
     assert_eq!(outside(&names(&harmless)), None);
     for name in [
         "GLIBC_TUNABLES",

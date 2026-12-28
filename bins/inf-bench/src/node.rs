@@ -223,7 +223,7 @@ impl ReleaseBinary {
             (interpreter(&bytes).unwrap_or("none"), loader_of(std::env::consts::ARCH));
         if loader != wanted {
             return Err(format!(
-                "{path} asks for the loader `{loader}`; a release's for this box asks for `{wanted}`"
+                "{path} asks for the loader `{loader}`, and a release's here asks for `{wanted}`"
             ));
         }
         Ok(ReleaseBinary {
