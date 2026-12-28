@@ -254,7 +254,7 @@ faults() {
         files) echo files-place files-byte files-licences ;;
         stamp) echo stamp-commit stamp-recipe ;;
         tarball) echo tarball-host tarball-byte tarball-link tarball-licences ;;
-        sources) echo sources-package sources-commit sources-byte ;;
+        sources) echo sources-package sources-commit sources-byte sources-extra ;;
         scan) echo date scan ;;
         *) echo "$1" ;;
     esac
@@ -300,17 +300,19 @@ plant() {
             case $1 in
                 sources-package) sed -i 's/^\(# package libc6 .*\)$/\1.1/' "$tree/MANIFEST"; says='no source package of glibc' ;;
                 sources-commit) sed -i 's/^\(# commit \).*/\1of another/' "$tree/MANIFEST"; says="is not of the MANIFEST's commit" ;;
-                sources-byte)
-                    # Over the layout as it is: one byte more in a package's file.
+                sources-byte | sources-extra)
+                    # One byte more in a package's file, or a file that nobody asked for.
                     printf 'FROM scratch\nCOPY %s /\n' '*' >"$tree.dockerfile"
                     mkdir "$tree.held"
                     "$root/scripts/release-publish.sh" files "$out/sources.tar" "$tree.held"
-                    printf x >>"$(echo "$tree.held"/glibc_*.debian.tar.xz)"
+                    case $1 in
+                        *-byte) printf x >>"$(echo "$tree.held"/glibc_*.debian.tar.xz)"; says='.debian.tar.xz is not the' ;;
+                        *) echo x >"$tree.held/other"; says='> other' ;;
+                    esac
                     planted=$built
                     docker build -q --provenance=false -t "$planted" -f "$tree.dockerfile" "$tree.held" >/dev/null
                     rm "$tree/sources.tar"
                     docker save -o "$tree/sources.tar" "$planted"
-                    says='.debian.tar.xz is not the'
                     ;;
             esac
             return
