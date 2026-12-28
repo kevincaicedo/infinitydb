@@ -123,7 +123,7 @@ approved() {
     verdict=$(grep -E "^shipped_speed .*$image" <<<"$comments") || red "no approval holds a line of shipped_speed for $image"
     [[ $verdict =~ ^shipped_speed\ PASS\ $image\ ${SHAPES[0]}\ $number\ \(middle\ $number\)\ ${SHAPES[1]}\ $number\ \(middle\ $number\)$ ]] ||
         red "that line is no PASS: $verdict"
-    bar=$(awk '/^id = "shipped_speed"/ { row = 1 } row && /^threshold/ { print $3; exit }' "$root/docs/milestones/m1-gates.toml")
+    bar=$(cd "$root" && awk '/^id = "shipped_speed"/ { row = 1 } row && /^threshold/ { print $3; exit }' docs/milestones/m1-gates.toml)
     awk -v bar="${bar:-9}" "BEGIN { exit !(${BASH_REMATCH[1]} >= bar && ${BASH_REMATCH[3]} >= bar) }" ||
         red "that line is under the bar of $bar: $verdict"
     awk "BEGIN { exit !(${BASH_REMATCH[2]} >= 0.97 && ${BASH_REMATCH[4]} >= 0.97) }" || grep -qE '^why: .' <<<"$comments" ||
