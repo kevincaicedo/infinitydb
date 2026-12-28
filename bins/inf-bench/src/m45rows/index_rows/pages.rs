@@ -57,9 +57,10 @@ const P99_BUDGET_PERCENT: f64 = 5.0;
 /// that the spread of a leg under a kept order, 17 %, leaves their median.
 const SECOND_WAY_PAIRS_FACTOR: usize = 3;
 const SECOND_WAY_BUDGET_PERCENT: f64 = 20.0;
-/// Pages a second past what the cells answer, 13,400 to 14,400: a busy
-/// connection's slot is skipped, so the leg is the closed loop at its 64.
-const PAGES_PAST_CAPACITY: u64 = 15_000;
+/// Pages a second at four times what the cells answer, 13,400 to 14,400, so a
+/// faster engine still queues: a busy connection's slot is skipped, and the leg
+/// is the closed loop at its 64.
+const PAGES_PAST_CAPACITY: u64 = 60_000;
 
 /// The documents of the four-cell node the participants' plant reads.
 const PLANT_DOCUMENTS_MAX: u64 = 100_000;
@@ -248,7 +249,7 @@ fn past_capacity(
     let [over] = node.queries(0, [leg], log)?;
     let row = p99.unpaired(P99_BUDGET_PERCENT).row(shape.alone(over, size, page_p99_ms));
     let red = |verdict: &Verdict| *verdict == Verdict::Red;
-    Ok(expect("15,000 pages a second, their p99", &row, red, "RED", log))
+    Ok(expect("60,000 pages a second, their p99", &row, red, "RED", log))
 }
 
 /// Node C: pages on one cell, and the leg with no write beside it.

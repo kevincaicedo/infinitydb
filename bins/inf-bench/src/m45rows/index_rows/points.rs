@@ -14,7 +14,7 @@
 //!
 //! Planted in every session: equalities on the hottest value, which answer a
 //! page where a point answers one document, against the latency bar and the
-//! equality's rate; and the equality's own capacity against the `$key` bar.
+//! equality's rate; and the same page at the `$key` rate against that row's bar.
 
 use crate::m45rows::ql_talk::{Ask, QueryClass};
 
@@ -262,7 +262,7 @@ fn plants(
     let [crowd] = node.queries(0, [crowd], log)?;
     let unpaired = |judge: Judge| judge.unpaired(RATE_BUDGET_PERCENT);
     let crowd = unpaired(judges.equality_rate).row(alone(&crowd, size, QueryClass::Crowded));
-    cost_of_an_equality(node, size, log)?;
+    let cost = cost_of_an_equality(node, size, log)?;
     let past = Leg { timed: false, ..timed(size, Ask::Only(QueryClass::Crowded), KEY_RATE, WIDE) };
     let [past] = node.queries(0, [past], log)?;
     let past = unpaired(judges.key_rate).row(alone(&past, size, QueryClass::Crowded));
@@ -271,17 +271,23 @@ fn plants(
         ("equality on the hottest value, its rate", &crowd),
         ("a leg past its capacity as the $key rate", &past),
     ];
-    Ok(read.into_iter().filter_map(|(what, row)| expect(what, row, red, "RED", log)).collect())
+    let missed = read.into_iter().filter_map(|(what, row)| expect(what, row, red, "RED", log));
+    Ok(missed.chain(cost).collect())
 }
 
 /// Equalities offered at the `$key` rate, more than the cells answer: the median
 /// leg's rate is a cell's cost of one, `C_point` (ADR-0140 A1). It is no plant of
-/// the `$key` row: it reads near that row's bar.
-fn cost_of_an_equality(node: &mut Node, size: &Size, log: &mut Log) -> Result<(), String> {
+/// the `$key` row: it reads near that row's bar. Returns what was wrong with a leg.
+fn cost_of_an_equality(
+    node: &mut Node,
+    size: &Size,
+    log: &mut Log,
+) -> Result<Option<String>, String> {
     let leg = Leg { timed: false, ..timed(size, Ask::Only(QueryClass::Equality), KEY_RATE, WIDE) };
-    let mut rates = Vec::new();
+    let (mut rates, mut wrong) = (Vec::new(), None);
     for at in 0..size.pure_replicates {
         let [read] = node.queries(at, [leg], log)?;
+        wrong = wrong.or_else(|| read.report.tally.first_error.clone());
         rates.push(read.per_s(QueryClass::Equality));
     }
     let per_s = median(&mut rates);
@@ -289,7 +295,7 @@ fn cost_of_an_equality(node: &mut Node, size: &Size, log: &mut Log) -> Result<()
         "gated by nothing, equality past capacity: {per_s:.0}/s, {:.0} us of a cell each",
         node.cells.get() as f64 / per_s * 1e6
     ));
-    Ok(())
+    Ok(wrong.map(|why| format!("a printed leg: {why}")))
 }
 
 fn crowded(

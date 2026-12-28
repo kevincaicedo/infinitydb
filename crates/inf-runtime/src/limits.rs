@@ -39,10 +39,11 @@ pub const TASK_WORK_CUT: usize = 20;
 pub const HARVEST_COMPLETIONS_MAX: usize = 512;
 
 /// Received bytes a turn holds when its driver enters no more only to reap (ADR-0276 D3): 1 KiB,
-/// some 25 to 70 short commands. A longer turn saves a cell nothing, and each command it answers
-/// waits for all of it, as does what stands outside the kernel's list: another cell's requests, a
-/// due timer. Unit: bytes in provided buffers per turn, whichever turn asked for them. Owner and
-/// crossing: as [`HARVEST_COMPLETIONS_MAX`].
+/// which the 40 receives of a turn's own enter pass where a command is over 25 bytes, so requests
+/// are harvested only while they are shorter. Each command a turn answers waits for all of it, as
+/// does what stands outside the kernel's list: another cell's requests, a due timer. Unit: bytes in
+/// provided buffers per turn, whichever turn asked for them. Owner and crossing: as
+/// [`HARVEST_COMPLETIONS_MAX`].
 pub const HARVEST_BYTES_MAX: usize = 1_024;
 
 /// Lists of the sends in flight, by descriptor (ADR-0168 D3): 4,096, one for each buffer of
