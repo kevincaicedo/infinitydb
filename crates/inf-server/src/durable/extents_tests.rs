@@ -178,25 +178,28 @@ fn the_sync_of_a_directory_above_cold_names_no_extent() {
 }
 
 /// The names are owed from the attach to the second sync's end, at every
-/// position that has them so, whether an extent was made or none.
+/// position that has them so, whichever of two ends first, whether an extent
+/// was made or none.
 #[test]
 fn a_directorys_names_are_owed_until_each_attachs_second_sync_ended() {
-    let mut rig = Rig::new();
-    assert!(!rig.extents.names_owed());
-    rig.attach();
-    let (_, shard) = rig.issued()[0];
-    let (_, writer) = GrantDirectory::new(DirectoryPayload::try_new().expect("allocates"));
-    rig.pos = writer.positions().nth(9).expect("sixty-four positions");
-    rig.attach();
-    rig.extents.synced(shard);
-    let pushed = rig.issued();
-    rig.extents.synced(pushed[0].1);
-    assert!(rig.extents.names_owed(), "the first has its names and the second has none");
-    rig.extents.synced(pushed[1].1);
-    let second = rig.issued();
-    assert!(rig.extents.names_owed());
-    second.iter().for_each(|(_, token)| rig.extents.synced(*token));
-    assert!(!rig.extents.names_owed(), "cold/'s own sync is none of them");
+    for held in [0, 1] {
+        let mut rig = Rig::new();
+        assert!(!rig.extents.names_owed());
+        rig.attach();
+        let (_, writer) = GrantDirectory::new(DirectoryPayload::try_new().expect("allocates"));
+        rig.pos = writer.positions().nth(9).expect("sixty-four positions");
+        rig.attach();
+        let shards = rig.issued();
+        rig.extents.synced(shards[1 - held].1);
+        let own = rig.issued();
+        rig.extents.synced(own[0].1);
+        assert!(rig.extents.names_owed(), "the attach {held} has neither of its names");
+        rig.extents.synced(shards[held].1);
+        let last = rig.issued();
+        assert!(rig.extents.names_owed(), "the attach {held} has one of its two names");
+        last.iter().for_each(|(_, token)| rig.extents.synced(*token));
+        assert!(!rig.extents.names_owed(), "cold/'s own sync is none of them");
+    }
 }
 
 /// Sixteen are out at most, and a completion of another use ends nothing.
