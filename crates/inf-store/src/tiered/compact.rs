@@ -1510,6 +1510,33 @@ pub(super) mod tests {
         assert_eq!([turns.turn(), turns.turn()], [Some(0), None], "and its file is emptied");
     }
 
+    /// Such a file alone on the disk: what is dead in it comes with a landing, so the
+    /// owner is not told that nothing is left to give.
+    #[test]
+    fn beside_a_file_left_for_its_origins_alone_no_alarm_is_raised() {
+        let mut turns = Turns::over(&[2]);
+        let (hash, addr) = (turns.cold[2].hash, turns.cold[2].addr.to_raw());
+        turns.table.reloc_origins.insert((hash, addr), vec![(1, 1), (2, 1), (3, 1)]);
+        assert_eq!(turns.turn(), Some(0));
+        assert!(turns.waits(), "ALARM: a landing brings the dead bytes of the file");
+    }
+
+    /// Two files, each left for a ticket's record: neither has bytes coming, whichever
+    /// was read last (ADR-0266 D2).
+    #[test]
+    fn no_file_that_a_scan_left_has_bytes_coming() {
+        let mut turns = Turns::over(&[2, 2]);
+        turns.ticket(2);
+        turns.ticket(6);
+        turns.used.used = BUDGET / 2;
+        for file in 0..2 {
+            assert_eq!(turns.turn(), Some(file));
+            let left = &turns.cold[file as usize * 4 + 2];
+            assert!(turns.table.contains_pair(left.hash, left.addr), "VACUOUS: no record left");
+            assert_eq!(turns.table.live.coming_bytes(), 0, "PROMISED: what file {file} holds yet");
+        }
+    }
+
     /// A file that holds an open ticket's cold record would stay on the disk
     /// after its copy, so past the budget it is passed over; within it, it is
     /// taken in its order.

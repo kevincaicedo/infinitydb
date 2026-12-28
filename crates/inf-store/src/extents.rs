@@ -718,6 +718,19 @@ mod tests {
 
     use super::*;
 
+    /// What a displaced record gives back is asked of its own extent: none where
+    /// another record names that one too, whatever was asked before.
+    #[test]
+    fn a_displaced_record_gives_back_the_extent_that_it_alone_names() {
+        let mut refs = ExtentRefs::new();
+        for (addr, id, len) in [(100, 7, 5_000), (200, 7, 5_000), (300, 8, 60_000)] {
+            refs.register(addr, id, len);
+        }
+        let given = [100, 300, 200, 400].map(|addr| refs.sole_device_bytes_at(addr));
+        let own = inf_log::blob::extent_device_bytes(60_000);
+        assert_eq!(given, [0, own, 0, 0], "the shared one, its own, the shared one, inline");
+    }
+
     #[test]
     fn device_accounting_never_wraps_across_reclaim_states() {
         let max_frames = (u128::from(u64::MAX) - inf_log::blob::BLOB_HEADER_BYTES as u128)
