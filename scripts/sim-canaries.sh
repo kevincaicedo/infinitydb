@@ -2918,6 +2918,9 @@ ordered_rows=(
   # A ring holds the one open description that is locked (ADR-0222 D3). Planted, it registers
   # another open of the same directory, whose lock is free.
   "inf_canary_pin_other_descriptor crate-test inf-runtime/uring test:owner_hold the_lock_outlives_the_holds_descriptor_in_the_ring_and_ends_with_it the ring alone holds the directory"
+  # A plain `SET` is staged from its arguments. Planted, one with options is too, and its deadline
+  # is not in the record: the guard reads the key's image and stops at the first.
+  "inf_canary_plain_set_drops_options crate-test inf-sim lib every_write_of_the_registry_recovers_what_it_left a plain write's record is not its key's image"
   # ADR-0217 D9: a site inside an earlier planned edit's range is planned no
   # edit. Planted, no range holds a site, so the order of the edits finds one
   # inside another, and a contained merge builds its bytes into the sum.

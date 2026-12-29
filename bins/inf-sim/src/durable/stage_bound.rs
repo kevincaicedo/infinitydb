@@ -606,3 +606,33 @@ fn every_write_of_the_registry_recovers_what_it_left() {
         }
     }
 }
+
+/// A plain `SET` is staged from its arguments, and the key it wrote had a
+/// deadline. The record says nothing of it: at replay the `StringSet` clears
+/// it, so the deadline does not come back with the older records.
+#[test]
+fn a_plain_set_clears_a_deadline_that_a_restart_does_not_bring_back() {
+    let scenario = scenario();
+    let mut quiet = Quiet::boot_scenario(&scenario, 0);
+    let mut client = client_of(&mut quiet, 0, b"always");
+    let own = [&b"{h}set"[..], b"{h}pexpire"];
+    let far = key_of("far", "h");
+    let keys = [own[0], own[1], &far];
+    for key in keys {
+        assert_eq!(quiet.call(&mut client, &[b"SET", key, b"old", b"EX", b"100"], "SET"), OK);
+        assert_eq!(quiet.call(&mut client, &[b"PEXPIRE", key, b"50000"], "PEXPIRE"), b":1\r\n");
+        assert_eq!(quiet.call(&mut client, &[b"SET", key, b"new"], "SET"), OK);
+    }
+    let dated: &[&[u8]] = &[b"SET", b"{h}dated", b"old", b"EX", b"100"];
+    assert_eq!(quiet.call(&mut client, dated, "SET"), OK);
+
+    let mut quiet = quiet.cut_and_reboot(&scenario);
+    let mut client = MiniClient::connect(&mut quiet.node, 0);
+    assert_eq!(quiet.call(&mut client, &[b"INF.NS", b"USE", b"always"], "USE"), OK);
+    for key in keys {
+        assert_eq!(quiet.call(&mut client, &[b"GET", key], "GET"), b"$3\r\nnew\r\n");
+        assert_eq!(quiet.call(&mut client, &[b"PEXPIRETIME", key], "PEXPIRETIME"), b":-1\r\n");
+    }
+    let kept = quiet.call(&mut client, &[b"PTTL", b"{h}dated"], "PTTL");
+    assert!(!kept.starts_with(b":-"), "VACUOUS: no deadline outlives a restart: {kept:?}");
+}

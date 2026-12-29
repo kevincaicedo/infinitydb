@@ -911,9 +911,18 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         argv: &[&[u8]],
         class: FsyncClass,
     ) -> Option<u64> {
-        let mut ks = self.store.borrow_mut();
         let mut durable = self.durable.borrow_mut();
         let cell = durable.as_mut().expect("emission requires the durable plane");
+        // The reply was no error: what a plain `SET` left is what it carried,
+        // so the store is not asked for it. Its `StringSet` clears at replay
+        // the deadline the key may have had.
+        if let Some((key, value)) = meta.plain_set(argv) {
+            let set = MutationEffect::StringSet { ns, key, value };
+            #[cfg(any(debug_assertions, feature = "test-support"))]
+            self.judge_plain_set((ns, key), &set);
+            return Some(cell.stage(&set, class));
+        }
+        let mut ks = self.store.borrow_mut();
         let mut store = ks.ns_store_mut(ns)?;
         let now = self.now.get();
         let anchor = self.wall_anchor();
@@ -1052,6 +1061,29 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             }
         }
         last
+    }
+
+    /// The guard of a plain `SET`'s record, in debug and `test-support` builds:
+    /// it is, byte for byte, what its key's image in the store encodes to. So
+    /// every such write of every test and every simulated seed judges it.
+    #[cfg(any(debug_assertions, feature = "test-support"))]
+    fn judge_plain_set(&self, (ns, key): (NsId, &[u8]), made: &MutationEffect<'_>) {
+        let (mut carried, mut read) = (Vec::new(), Vec::new());
+        made.record().encode_into(&mut carried);
+        let mut ks = self.store.borrow_mut();
+        let mut store = ks.ns_store_mut(ns);
+        let image =
+            store.as_mut().and_then(|store| store.log_full_image(key, None, self.now.get()));
+        if let Some(LogFullImage::String(image)) = image {
+            MutationEffect::StringSet { ns, key, value: image.value }
+                .record()
+                .encode_into(&mut read);
+            if let Some(at_unix_ms) = image.expire_at_ms {
+                let deadline = MutationEffect::ExpireAt { ns, at_unix_ms, key };
+                deadline.record().encode_into(&mut read);
+            }
+        }
+        assert!(carried == read, "a plain write's record is not its key's image");
     }
 
     /// Owner-side named-namespace apply (the `ApplyNs` handler): admission,

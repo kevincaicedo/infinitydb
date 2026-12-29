@@ -637,6 +637,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_pick_takes_ticket_file)',
     'cfg(inf_canary_picker_scans_the_catalog)',
     'cfg(inf_canary_pin_other_descriptor)',
+    'cfg(inf_canary_plain_set_drops_options)',
     'cfg(inf_canary_plan_contained_edits)',
     'cfg(inf_canary_plan_contained_skipped)',
     'cfg(inf_canary_pool_double_release)',
