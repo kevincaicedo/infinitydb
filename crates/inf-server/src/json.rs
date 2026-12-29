@@ -2659,6 +2659,26 @@ mod tests {
         assert_eq!(get([".none", "$..*"]), missing, "the first path's refusal stands");
     }
 
+    /// A path is compiled before the store is read, one path or several: a
+    /// refused path answers its own error on a key that is not there, never
+    /// the key's null.
+    #[test]
+    fn a_refused_path_answers_before_the_key_is_read() {
+        let (mut keyspace, cx) = limited_stores(&[None], r#"{"a":1}"#);
+        let mut store = keyspace.ns_store_mut(inf_store::NsId(16)).expect("store");
+        let forms: [&[&[u8]]; 3] = [&[b"$["], &[b"$.a", b"$["], &[b"$[", b"$.a"]];
+        for paths in forms {
+            let mut get = |key: &[u8]| {
+                let argv: Vec<&[u8]> =
+                    [b"JSON.GET", key].into_iter().chain(paths.iter().copied()).collect();
+                String::from_utf8(run(&argv, &mut store, &cx, Nanos::from_millis(3))).expect("text")
+            };
+            let refused = get(b"d");
+            assert!(refused.starts_with("-ERR "), "{paths:?}: {refused}");
+            assert_eq!(get(b"nokey"), refused, "{paths:?} on no key");
+        }
+    }
+
     /// A read of one value keeps nothing on the heap: once its path is
     /// cached, `JSON.GET` and `JSON.MGET` allocate for no list, frame or reply
     /// tree. All they allocate is the reply's own buffer, as the same bytes
