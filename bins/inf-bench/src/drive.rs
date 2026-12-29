@@ -5,11 +5,13 @@
 //! (ADR-0091 D1), and its node paces its checkpoints and its tier flush by it
 //! (ADR-0088): one that boots while the drive digests the bytes before it
 //! runs slow ever after. The wait stands before each boot, the same for every
-//! arm and before any figure exists. Both are told here and judged nowhere.
+//! arm and before any figure exists. A probe writes some 6.4 GB itself, so a
+//! campaign probes once and lays its file into each node's directory: the
+//! state of any node after its first start. All is told here, judged nowhere.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::cli::Flags;
@@ -26,13 +28,14 @@ const AWAKE_MIB_S: f64 = 1028.0;
 /// (`--drive-rests`): past them a node boots on the drive as it is.
 const RESTS: u32 = 5;
 
-/// The drive under a run's durable nodes: the rests it may still take, and
-/// how long one is.
+/// The drive under a run's durable nodes: the rests it may still take, how
+/// long one is, and the campaign's own probe of it.
 #[derive(Debug)]
 pub(crate) struct Drive {
     rest: Duration,
     rests: u32,
     left: u32,
+    model: Option<PathBuf>,
 }
 
 impl Drive {
@@ -43,7 +46,13 @@ impl Drive {
             .map_or(Ok(RESTS), str::parse)
             .map_err(|e| format!("--drive-rests: {e}"))?;
         let rest = Duration::from_secs(crate::m45rows::reference_idle_s(flags)?);
-        Ok(Drive { rest, rests, left: rests })
+        Ok(Drive { rest, rests, left: rests, model: crate::m2rows::probe_file(flags) })
+    }
+
+    /// Lays the campaign's `io-properties.toml`, where it has one, into the
+    /// fresh data directory of a node about to boot, which then probes nothing.
+    pub(crate) fn give_model(&self, dir: &Path) -> Result<bool, String> {
+        crate::m2rows::lay_probe_file(self.model.as_deref(), dir)
     }
 
     /// Waits for an awake drive under `root`, where `node` is about to boot:
@@ -105,15 +114,27 @@ fn ask(root: &Path) -> Result<f64, String> {
     Ok(ASK_MIB as f64 / took)
 }
 
-/// A node's line: the write rate its boot probe read, all cells together (0
-/// where it booted without a model), and the slowest thousandth of its syncs
-/// since boot, on the worst cell. Read where the row's `fill` ended, it is
-/// what the fill left; a later leg's figure tells no sync that was quicker.
+/// A node's line: the write rate of its device model, all cells together (0
+/// where it booted without one), by its own word where the model is from and
+/// whether it is this drive's (`file:verified`, `probed-at-boot:verified`), and
+/// the slowest thousandth of its syncs since boot, on the worst cell. Read
+/// where the row's `fill` ended, it is what the fill left; a later leg's figure
+/// tells no sync that was quicker.
 pub(crate) fn node_line(node: &str, fill: bool, infos: &[BTreeMap<String, String>]) -> String {
     let probed = sum_field(infos, "io_budget_write_bytes_per_s") / MIB as u64;
     let sync = max_field(infos, "fsync_latency_p999_us");
+    let said = |info: &BTreeMap<String, String>, key| {
+        info.get(key).map_or("untold", String::as_str).to_owned()
+    };
+    let models: BTreeSet<String> = infos
+        .iter()
+        .map(|info| {
+            said(info, "io_properties_source") + ":" + &said(info, "io_properties_identity")
+        })
+        .collect();
+    let model = models.into_iter().collect::<Vec<_>>().join(",");
     let after = if fill { "fill" } else { "boot" };
-    format!("node {node}: probed_write_mib_s={probed} {after}_sync_us={sync}")
+    format!("node {node}: probed_write_mib_s={probed} model={model} {after}_sync_us={sync}")
 }
 
 #[cfg(test)]
@@ -122,8 +143,9 @@ mod tests {
 
     fn drive(args: &[&str]) -> Result<Drive, String> {
         let args: Vec<String> = args.iter().map(|&arg| arg.to_owned()).collect();
-        let known = ["reference-box", "leg-idle-s", "drive-rests"];
-        Drive::of(&Flags::parse(&args, &["reference-box"], &known).expect("flags"))
+        let known = ["reference-box", "leg-idle-s", "drive-rests", "data-root", "model-absent"];
+        let alone = ["reference-box", "model-absent"];
+        Drive::of(&Flags::parse(&args, &alone, &known).expect("flags"))
     }
 
     /// `drive`'s tries before one node, over these rates: its lines, and the
@@ -182,6 +204,25 @@ mod tests {
     fn a_run_that_named_no_drive_boots_no_node_on_it() {
         let mut run = crate::gaterun::Measurements::owing(&[]);
         assert_eq!(run.await_drive("/", "n"), Err("this run named no drive to ask".into()));
+        assert_eq!(run.give_model("/"), Err("this run named no drive to ask".into()));
+    }
+
+    #[test]
+    fn a_node_gets_the_campaigns_model_where_there_is_one() {
+        let root = std::env::temp_dir().join(format!("inf-bench-model-{}", std::process::id()));
+        let node = root.join("node");
+        std::fs::create_dir_all(&node).expect("directories of its own");
+        let named = ["--data-root", root.to_str().expect("UTF-8")];
+        let laid = node.join("io-properties.toml");
+        let given = |args: &[&str]| drive(args).expect("a drive").give_model(&node);
+        assert_eq!((given(&named), laid.exists()), (Ok(false), false));
+        std::fs::write(root.join("io-properties.toml"), "a model").expect("it writes");
+        assert_eq!(given(&[&named[..], &["--model-absent"]].concat()), Ok(false));
+        assert!(!laid.exists(), "withheld");
+        assert_eq!(given(&named), Ok(true));
+        assert_eq!(std::fs::read_to_string(&laid).expect("it is laid"), "a model");
+        std::fs::remove_dir_all(&root).expect("its own");
+        assert!(given(&named).is_ok_and(|laid| !laid), "a root that is gone has no model");
     }
 
     #[test]
@@ -196,17 +237,24 @@ mod tests {
 
     #[test]
     fn a_nodes_line_adds_its_cells_rates_and_takes_the_worst_sync() {
-        let cell = |rate: &str, sync: &str| {
+        let cell = |rate: &str, sync: &str, source: &str| {
             BTreeMap::from([
                 ("io_budget_write_bytes_per_s".to_owned(), rate.to_owned()),
                 ("fsync_latency_p999_us".to_owned(), sync.to_owned()),
+                ("io_properties_source".to_owned(), source.to_owned()),
+                ("io_properties_identity".to_owned(), "verified".to_owned()),
             ])
         };
-        let infos = [cell("119734272", "5000"), cell("119734272", "121126")];
+        let infos = [cell("119734272", "5000", "file"), cell("119734272", "121126", "file")];
         assert_eq!(
             node_line("s29 rep0", true, &infos),
-            "node s29 rep0: probed_write_mib_s=228 fill_sync_us=121126"
+            "node s29 rep0: probed_write_mib_s=228 model=file:verified fill_sync_us=121126"
         );
-        assert_eq!(node_line("s36", false, &[]), "node s36: probed_write_mib_s=0 boot_sync_us=0");
+        let mixed = [cell("0", "7", "file"), cell("0", "5", "absent"), BTreeMap::new()];
+        assert_eq!(
+            node_line("s36", false, &mixed),
+            "node s36: probed_write_mib_s=0 model=absent:verified,file:verified,untold:untold \
+             boot_sync_us=7"
+        );
     }
 }

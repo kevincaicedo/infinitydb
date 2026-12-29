@@ -622,6 +622,13 @@ impl Measurements {
         Ok(())
     }
 
+    /// [`Drive::give_model`](crate::drive::Drive::give_model), into a node's
+    /// own data directory.
+    pub(crate) fn give_model(&self, dir: &str) -> Result<bool, String> {
+        let drive = self.drive.as_ref().ok_or("this run named no drive to ask")?;
+        drive.give_model(std::path::Path::new(dir))
+    }
+
     /// [`node_line`](crate::drive::node_line), in both places as well.
     pub(crate) fn tell_node(&mut self, node: &str, fill: bool, infos: &[BTreeMap<String, String>]) {
         let line = crate::drive::node_line(node, fill, infos);

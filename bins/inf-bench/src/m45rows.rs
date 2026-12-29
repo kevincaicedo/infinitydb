@@ -472,6 +472,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
         extra.extend(crate::m2rows::pipeline_args(flags));
         let extra_refs: Vec<&str> = extra.iter().map(String::as_str).collect();
         m.await_drive(&dir, &format!("s29 rep{rep}"))?;
+        crate::m2rows::copy_probe_file(flags, std::path::Path::new(&dir))?;
         let server = spawn_infinityd(infinityd, cells, &extra_refs)?;
         let port = server.port;
 
@@ -1661,6 +1662,7 @@ fn s27_spawn(
     let dir = s27_dir(data_root);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{dir}: {e}"))?;
+    crate::m2rows::copy_probe_file(flags, std::path::Path::new(&dir))?;
     let mut extra: Vec<String> = vec!["--data-dir".into(), dir];
     if let Some(mib) = staging_mib {
         extra.push("--log-staging-mib".into());
