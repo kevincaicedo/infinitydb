@@ -576,8 +576,9 @@ checkpoint that began after the move is complete.
   entries stay until you send `INF.CKPT WAIT`, so send it at regular times.
 - **Send it often, and not once late.** Each cell clears its entries in one go and
   serves nobody meanwhile. On 2026-12-29 that took 14 ms for 95,000 entries in one
-  cell, and 69 to 91 ms for 350,000 to 430,000. An automatic checkpoint does the
-  same at its end.
+  cell, and 69 to 91 ms for 350,000 to 430,000. We read it on our development
+  machine beside other work, on a node with one cell, so one core at a time. An
+  automatic checkpoint does the same at its end.
 - On a full device no checkpoint completes, and the command does not return until
   there is room.
 

@@ -110,7 +110,7 @@
 
 <h2 id="checkpoints" class="doc-h2">Checkpoints and the MANIFEST</h2>
 <p>A checkpoint is fuzzy and taken by the owning cell in bounded MAINTAIN slices under the checkpoint budget. There is no <code>fork()</code>.</p>
-<p>One step is not bounded yet. When a checkpoint ends on a cell with a tiered namespace, the cell drops its list of moved records at once, and answers nobody meanwhile. With 350,000 to 430,000 entries in that list we read 69 to 91 ms. <a href="https://github.com/kevincaicedo/infinitydb/blob/main/docs/deployment.md#memory-that-compaction-of-a-tiered-namespace-takes">The operators' guide</a> says what fills the list and how to keep it short.</p>
+<p>One step is not bounded yet. When a checkpoint ends on a cell with a tiered namespace, the cell drops its list of moved records at once. That can hold up this one cell, longer the more records have moved, and it answers nobody meanwhile. <a href="https://github.com/kevincaicedo/infinitydb/blob/main/docs/deployment.md#memory-that-compaction-of-a-tiered-namespace-takes">The operators' guide</a> says what fills the list and how to keep it short.</p>
 <ul class="dots">
 <li>The cell stages a checkpoint-begin marker. Its LSN is where replay will start.</li>
 <li>The cell walks its stores into CRC-protected sections of <code>ckpt-NNNNNN.ick.new</code>, in ordinary log record encodings. A record that changes during the walk is also in the log after the marker.</li>
