@@ -2559,6 +2559,11 @@ ordered_rows=(
   # follows every flush, and a table far under its budget reads the disk for what it had in memory.
   "inf_canary_release_at_flush crate-test inf-store test:tiered_residency a_flushed_record_stays_in_memory_while_the_budget_holds_it the head left records the budget holds"
   "inf_canary_release_at_flush crate-test inf-server test:node_e2e a_record_the_budget_holds_is_read_from_memory a write read a record the budget holds from the disk"
+  # The same rule's two other reasons. Planted, the budget alone moves the head: a disk past its line keeps
+  # the dead bytes of every file the budget holds (ADR-0059 D1), and a long write waits for good (ADR-0257 D4).
+  "inf_canary_held_head_deaf_to_disk crate-test inf-store test:tiered_residency a_pressed_disk_takes_the_files_the_budget_would_hold the head stands on a pressed disk"
+  "inf_canary_held_head_deaf_to_disk crate-test inf-sim lib a_head_far_behind_the_flush_meets_a_checkpoint_a_cut_and_a_pressed_disk a file taken under pressure"
+  "inf_canary_held_head_deaf_to_need crate-test inf-store test:tiered_residency a_long_write_finds_room_under_a_budget_that_is_not_full rests below"
   # ADR-0266 D2: what died in the region stands on the disk until it is given back. Planted, new keys
   # are asked by the net sum alone, and pass the line where rewrites stop.
   "inf_canary_net_alone crate-test inf-store test:tiered_disk_rooms new_keys_beside_the_regions_dead_bytes_stop_at_the_rewrites_line THE DISK'S OWN LINE"

@@ -379,6 +379,8 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_heap_merge_keeps_tag)',
     'cfg(inf_canary_heap_merge_skipped)',
     'cfg(inf_canary_heap_never_splits)',
+    'cfg(inf_canary_held_head_deaf_to_disk)',
+    'cfg(inf_canary_held_head_deaf_to_need)',
     'cfg(inf_canary_held_on_one)',
     'cfg(inf_canary_held_remark)',
     'cfg(inf_canary_hold_arms_nothing)',

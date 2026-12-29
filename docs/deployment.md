@@ -485,6 +485,13 @@ redis-cli INF.NS SET sessions MAXMEMORY 0
   oldest go past that. Neither `maxmemory` nor `used_memory` counts them, so
   plan cells × (`MEM-BUDGET` + `MAINTAIN-SLICE`) for each tiered namespace
   beside `maxmemory`; `INFO tiering` reports `tiering_committed_bytes`.
+  `INFO memory` adds those budgets up (`tiering_budget_bytes`) beside the
+  memory this process may take (`tiering_budget_memory_bytes`: the machine's,
+  or its cgroup's limit where that is less, read at boot; 0 is not known, as
+  on macOS). `tiering_budget_over_memory:1`, and one `WARNING` line in the
+  log, say that the first is past the second; nothing is refused. The sum
+  holds neither `maxmemory`, nor the tables' indexes, nor the buffers of the
+  log and the connections: 0 is no promise that the node fits.
 - Like `maxmemory`, a per-namespace budget divides across cells.
 
 ## Connecting

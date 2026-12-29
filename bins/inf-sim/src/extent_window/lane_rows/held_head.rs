@@ -33,6 +33,10 @@ fn held(rig: &Rig) -> u64 {
     table(rig, |table| table.space().flushed().to_raw() - table.space().head().to_raw())
 }
 
+fn resolved_cold(rig: &Rig) -> u64 {
+    table(rig, |table| table.space().counters().cold_resolves)
+}
+
 /// One batch of writes, deletes and reads, each answered as the model says.
 fn round(rig: &mut Rig, user: usize, model: &mut Model) {
     let mut wanted = Vec::with_capacity(COMMANDS);
@@ -91,7 +95,7 @@ fn checkpoint(rig: &mut Rig, user: usize) {
 /// own in each, or in none; then a disk pressed by what the head held back.
 #[test]
 fn a_head_far_behind_the_flush_meets_a_checkpoint_a_cut_and_a_pressed_disk() {
-    let (mut lives_held, mut named, mut promoted) = (0, 0, 0);
+    let (mut lives_held, mut named, mut promoted, mut cold) = (0, 0, 0, 0);
     for seed in 0..8 {
         let leg = ExtentWindowLeg::Burst;
         let shape = BootShape { mesh: leg.mesh(), ..BootShape::default() };
@@ -116,8 +120,10 @@ fn a_head_far_behind_the_flush_meets_a_checkpoint_a_cut_and_a_pressed_disk() {
         assert_eq!(rig.call(admin, &create), OK);
         let (mut model, mut user) = (Model::new(), select(&mut rig));
         for life in 0..3 {
-            // Past the last round: no checkpoint in this life.
-            let checkpoint_at = rig.rng.next_below(ROUNDS + 4);
+            // Behind the last round in every second life, so the next one finds each
+            // record on the disk alone; past it, no checkpoint in this life.
+            let any = rig.rng.next_below(ROUNDS + 4);
+            let checkpoint_at = if rig.rng.next_below(2) == 0 { ROUNDS - 1 } else { any };
             for n in 0..ROUNDS {
                 round(&mut rig, user, &mut model);
                 if n == checkpoint_at {
@@ -127,8 +133,11 @@ fn a_head_far_behind_the_flush_meets_a_checkpoint_a_cut_and_a_pressed_disk() {
             }
             if life == 0 {
                 audit(&mut rig, user, &model, "before a cut");
-                let cold = table(&rig, |table| table.space().counters().cold_resolves);
-                assert_eq!(cold, 0, "a record the budget holds was read from the disk");
+                assert_eq!(
+                    resolved_cold(&rig),
+                    0,
+                    "a record the budget holds was read from the disk"
+                );
             }
             lives_held += u64::from(held(&rig) >= HELD);
             rig.cut_and_boot();
@@ -137,6 +146,7 @@ fn a_head_far_behind_the_flush_meets_a_checkpoint_a_cut_and_a_pressed_disk() {
             audit(&mut rig, user, &model, "after a cut");
             audit(&mut rig, user, &model, "read again after a cut");
             promoted += table(&rig, |table| table.promotion_counters().promotions);
+            cold += resolved_cold(&rig);
         }
         // The dead bytes the head held back are given back once the disk is pressed.
         (0..ROUNDS).for_each(|_| round(&mut rig, user, &mut model));
@@ -154,7 +164,8 @@ fn a_head_far_behind_the_flush_meets_a_checkpoint_a_cut_and_a_pressed_disk() {
         audit(&mut rig, user, &model, "after the last cut");
         rig.finish();
     }
-    println!("HELD {lives_held} lives of 24, {named} checkpoints, {promoted} promotions");
-    assert!(lives_held >= 8, "VACUOUS: {lives_held} lives held 2 MiB behind the flush");
-    assert!(named > 4 && promoted > 0, "VACUOUS: {named} checkpoints, {promoted} promotions");
+    let met = format!("{lives_held} lives held, {named} named, {cold} cold, {promoted} promoted");
+    println!("HELD {met}");
+    assert!(lives_held >= 8 && named >= 8, "VACUOUS: {met}");
+    assert!(cold >= 1_000 && promoted >= 500, "VACUOUS: {met}");
 }

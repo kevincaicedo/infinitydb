@@ -168,11 +168,14 @@ impl TieredTable {
     #[must_use]
     fn release_due(&self, tier_file_bytes: u64) -> bool {
         let low = self.demote.mem_budget_bytes.saturating_sub(self.demote.slice_bytes);
+        let needed = self.need_above(self.space.head().to_raw());
+        let pressed = self.disk_admit.device_full || self.compaction_pressure(tier_file_bytes);
+        // Canaries: the budget alone moves the head, so a write's need waits for good, or a
+        // pressed disk keeps the files it holds; and the head follows each flush, so a table far
+        // under its budget reads the disk.
         self.space.report().committed_bytes > low
-            || self.need_above(self.space.head().to_raw())
-            || self.disk_admit.device_full
-            || self.compaction_pressure(tier_file_bytes)
-            // Canary: the head follows each flush, so a table far under its budget reads the disk.
+            || needed && !cfg!(inf_canary_held_head_deaf_to_need)
+            || pressed && !cfg!(inf_canary_held_head_deaf_to_disk)
             || cfg!(inf_canary_release_at_flush)
     }
 
