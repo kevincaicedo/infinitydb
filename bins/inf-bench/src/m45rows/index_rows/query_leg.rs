@@ -219,9 +219,18 @@ impl QueryRead {
         Some(format!("{}: {why}", self.report.ask.name()))
     }
 
-    /// Why the leg is no reading at all. How a closed leg batches is read of a
-    /// box that runs nothing else.
+    /// Why the leg is no reading at all.
     pub(super) fn fault(&self, size: &Size) -> Option<String> {
+        self.fault_of_the_run(size).or_else(|| {
+            let pages = self.report.ask == Ask::Only(QueryClass::Page);
+            pages.then(|| self.unevenly_coordinated(size)).flatten()
+        })
+    }
+
+    /// [`Self::fault`], but for how evenly the cells coordinated: past capacity
+    /// each connection turns as fast as its cell, and no slot evens them out.
+    /// How a closed leg batches is read of a box that runs nothing else.
+    pub(super) fn fault_of_the_run(&self, size: &Size) -> Option<String> {
         let (tally, of) = (&self.report.tally, self.report.ask.name());
         if let Some(why) = &tally.first_error {
             return Some(format!("{of}: {} wrong answers, the first: {why}", tally.errors));
@@ -244,9 +253,6 @@ impl QueryRead {
         if closed && quiet && self.loops.sqes_per_submit < SQES_PER_SUBMIT_MIN {
             let read = self.loops.sqes_per_submit;
             return Some(format!("{of}: sqes/submit {read:.1}, under {SQES_PER_SUBMIT_MIN}"));
-        }
-        if self.report.ask == Ask::Only(QueryClass::Page) {
-            return self.unevenly_coordinated(size);
         }
         None
     }
@@ -486,6 +492,7 @@ pub(super) struct Judge {
     gate: &'static str,
     bar: Bar,
     budget_percent: f64,
+    a_tail: bool,
 }
 
 impl Judge {
@@ -508,7 +515,20 @@ impl Judge {
     }
 
     pub(super) fn at(gate: &'static str, bar: Bar, budget_percent: f64) -> Judge {
-        Judge { gate, bar, budget_percent }
+        Judge { gate, bar, budget_percent, a_tail: false }
+    }
+
+    /// The judge of a tail, which two legs of tens of microseconds read apart
+    /// by more than any budget: its pair voids a reading that twice its own
+    /// distance would carry past the bar, and no other (ADR-0272 A1.6).
+    pub(super) fn of_a_tail(self) -> Judge {
+        Judge { a_tail: true, ..self }
+    }
+
+    fn stands_clear(self, reading: &Reading) -> bool {
+        let Control::Pair([first, second]) = reading.control else { return false };
+        let worse = self.bar.worse(reading.value, 2.0 * (first - second).abs());
+        self.a_tail && self.bar.margin(worse) >= self.budget_percent / 100.0
     }
 
     /// The judge of a leg read alone: it has no pair for a smoke's noise to
@@ -524,7 +544,10 @@ impl Judge {
     }
 
     pub(super) fn row(self, reading: Reading) -> Row {
-        let verdict = verdict(&reading, self.bar, self.budget_percent);
+        let margin_percent = self.budget_percent;
+        let control_percent =
+            if self.stands_clear(&reading) { f64::INFINITY } else { margin_percent };
+        let verdict = verdict(&reading, self.bar, Budget { control_percent, margin_percent });
         Row { gate: self.gate, reading, verdict }
     }
 }

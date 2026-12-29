@@ -3520,8 +3520,10 @@ ordered_rows=(
   # occupant's word again and a spent step names the new stream.
   "inf_canary_reply_generation_reused_early crate-test inf-server lib a_spent_identity_never_names_its_slots_next_occupant a spent word answers Stale"
   # Only `JSON.GET`'s whole form opens a stream (ADR-0229 D2, I31). Planted, the open ignores the
-  # form, so a remote `JSON.GET k $` streams the whole document where its owner answers the array.
+  # form, so a remote `JSON.GET k $`, or one of several paths, streams the whole document where its
+  # owner answers the array or the object.
   "inf_canary_reply_get_form_unread crate-test inf-server lib a_remote_json_get_of_a_path_is_the_local_reply a path's reply is the local reply"
+  "inf_canary_reply_get_form_unread crate-test inf-server lib a_remote_json_get_of_several_paths_is_the_local_reply a path's reply is the local reply"
   # The head is the oldest dispatched command, so a held one behind it reads nothing (ADR-0229 D10).
   # Planted, a held command reads as the client's while the head waits on its owner.
   "inf_canary_reply_held_is_destination crate-test inf-server lib a_held_command_beside_a_full_window_stops_no_emit head-wait"

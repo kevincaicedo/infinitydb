@@ -86,6 +86,7 @@ fn reply_walk<const BOUNDED: bool>(
                     out.push(b'[');
                     stack.push(Wrap::Arr { items, at: 0 });
                 }
+                Reply::Matches(_) => unreachable!("the tests hand this walker the listed form"),
                 Reply::Object(items) => {
                     out.push(b'{');
                     stack.push(Wrap::Obj { items, at: 0 });

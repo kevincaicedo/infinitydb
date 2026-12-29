@@ -647,6 +647,8 @@ fn everysec_row(
     for rep in 0..replicates {
         let mem_first = rep % 2 == 0;
         for leg in 0..2 {
+            // Both arms: what a rest does to a node is then in neither's favour.
+            s35_idle(idle_s, &format!("everysec rep {rep}, its leg {leg}"));
             if (leg == 0) == mem_first {
                 let report = run_load(&spec_for(b"memns"))?;
                 println!(
@@ -660,7 +662,6 @@ fn everysec_row(
                     generator_samples.push(("m2 everysec memory arm", spec_for(b"memns"), report));
                 }
             } else {
-                s35_idle(idle_s, &format!("everysec rep {rep}"));
                 let report = run_load(&spec_for(b"esec"))?;
                 println!(
                     "  rep {rep} everysec:  {:.0} ops/s, p999 {} µs",

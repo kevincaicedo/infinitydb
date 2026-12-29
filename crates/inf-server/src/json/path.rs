@@ -123,8 +123,8 @@ impl JsonPath {
 ///
 /// A path with no filter pays nothing for this (ADR-0246 I2): until a filter
 /// path repeats, argument `at` is entry `at`, so a command whose filter paths
-/// do not repeat allocates only `distinct`, the one list a command's paths
-/// always took, and an empty map allocates nothing.
+/// do not repeat allocates only `distinct`, the one list of its paths, and an
+/// empty map allocates nothing. A command of one path makes none of this.
 pub(super) struct CommandPaths<'t> {
     /// One entry an argument, except an argument that repeats a filter path
     /// an earlier one built.

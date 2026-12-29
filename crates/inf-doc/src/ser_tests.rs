@@ -395,6 +395,58 @@ fn shapes(value: MatchValue<'_>) -> [Reply<'_>; 3] {
     ]
 }
 
+/// [`shapes`] and their like whose arrays are match sets, each beside the
+/// same reply with the set lent.
+fn lent_shapes<'a>(sets: &'a [&'a [MatchValue<'a>]; 3]) -> Vec<(Reply<'a>, Reply<'a>)> {
+    let listed =
+        |set: &&'a [MatchValue<'a>]| Reply::Array(set.iter().copied().map(Reply::Value).collect());
+    let keys = [b"$.a".as_slice(), b"$[\"quoted\"]", b"$..b"];
+    let mut shapes: Vec<_> = sets.iter().map(|set| (listed(set), Reply::Matches(set))).collect();
+    shapes.push((
+        Reply::Object(keys.into_iter().zip(sets.iter().map(listed)).collect()),
+        Reply::Object(keys.into_iter().zip(sets.iter().map(|set| Reply::Matches(set))).collect()),
+    ));
+    shapes
+}
+
+/// A lent match set is the listed array of it: at every budget and every
+/// meter the bytes left behind, the verdict and the spend are one, so no
+/// reader can tell which its reply was built from.
+#[test]
+fn a_lent_match_set_is_written_as_the_listed_array_of_it() {
+    let hold = |shape: &(Reply<'_>, Reply<'_>), opts: &SerializeOpts<'_>, limit, entries| {
+        let (listed, lent) = shape;
+        let write = |reply: &Reply<'_>| {
+            let (mut out, mut meter) = (b"before".to_vec(), EntryMeter::with_limit(entries));
+            let verdict = serialize_reply_into_bounded(reply, opts, &mut out, limit, &mut meter);
+            (verdict, meter.left(), out)
+        };
+        let (got, want) = (write(lent), write(listed));
+        assert!(got == want, "limit {limit}, {entries} entries: {got:?} for {want:?}");
+        (got.0.is_ok(), got.2.len())
+    };
+    let (mut served, mut refused) = (0, 0);
+    for idoc in corpus() {
+        let value = root(&idoc);
+        for shape in lent_shapes(&[&[value], &[], &[value, value]]) {
+            for opts in [COMPACT, FORMATTED] {
+                let (whole, end) = hold(&shape, &opts, usize::MAX, u64::MAX);
+                assert!(whole, "a reply of no budget is served");
+                // Each edge of a small reply, and both ends of a large one.
+                for limit in (0..=(end + 1).min(80)).chain(end.saturating_sub(24)..=end + 1) {
+                    let (ok, _) = hold(&shape, &opts, limit, u64::MAX);
+                    *(if ok { &mut served } else { &mut refused }) += 1;
+                }
+                let blocks = (end as u64).div_ceil(64);
+                for entries in (0..=2).chain(blocks.saturating_sub(1)..=blocks + 1) {
+                    hold(&shape, &opts, usize::MAX, entries);
+                }
+            }
+        }
+    }
+    assert!(served > 0 && refused > 0, "both verdicts were met");
+}
+
 fn hold_reply(value: MatchValue<'_>) {
     for opts in [COMPACT, FORMATTED] {
         for reply in shapes(value) {
