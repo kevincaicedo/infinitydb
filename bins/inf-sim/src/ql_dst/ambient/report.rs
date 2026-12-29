@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use inf_foundation::rng::{Entropy, SplitMix64};
+
 use super::points::{Command, POINTS};
 
 /// Seeds of a shard past which each point must have struck.
@@ -176,13 +178,20 @@ impl crate::driver::Fold for AmbientFold {
 }
 
 const NAME: &str = "m45-ambient";
-/// The sweep's cell counts, drawn by seed.
-const SWEEP_CELLS: [u16; 2] = [2, 4];
+/// The seed's own stream for its cell count; the value keeps the corpus's
+/// seeds at the cells they were found at.
+const CELLS_STREAM: u64 = 0x5F << 56;
+
+/// Two cells or four, drawn and not read off the seed's low bits: a shard takes
+/// every second seed, or eighth, and some points strike at one count alone.
+fn cells_of(seed: u64) -> u16 {
+    if SplitMix64::new(seed ^ CELLS_STREAM).next_u64() & 1 == 0 { 2 } else { 4 }
+}
 
 /// The life of `seed`, at the cells it draws: the sweep's and the corpus's.
 #[must_use]
 pub fn run_ambient_single(seed: u64) -> AmbientReport {
-    super::run(seed, SWEEP_CELLS[(seed % SWEEP_CELLS.len() as u64) as usize])
+    super::run(seed, cells_of(seed))
 }
 
 /// The CLI's arm: a single life, or a sweep whose shard judges the strikes.
@@ -249,6 +258,22 @@ mod tests {
         }
         fold.absorb(last);
         fold.shard_end_clauses()
+    }
+
+    /// Every shard of a split sweep holds both cell counts, near half each.
+    #[test]
+    fn a_shard_holds_both_cell_counts() {
+        for shards in [1, 2, 4, 8_usize] {
+            for first in 0..shards {
+                let seeds = (0xA3B1_0000..0xA3B1_07D0_u64).skip(first).step_by(shards);
+                let (of, two) = seeds
+                    .fold((0, 0), |(of, two), seed| (of + 1, two + u32::from(cells_of(seed) == 2)));
+                assert!(
+                    (of * 2 / 5..=of * 3 / 5).contains(&two),
+                    "{first}/{shards}: {two} of {of}"
+                );
+            }
+        }
     }
 
     /// A shard names each point that never struck and each count no life
