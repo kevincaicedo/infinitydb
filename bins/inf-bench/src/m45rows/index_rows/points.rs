@@ -160,7 +160,7 @@ pub(super) fn rows(run: &Run<'_>, node: &mut Node, log: &mut Log) -> Result<Sess
     let size = run.size;
     let judges = Judges {
         p50: Judge::of(run, "ql_point_p50_x", P50_BUDGET_PERCENT)?,
-        p99: Judge::of(run, "ql_point_p99_ms", P99_BUDGET_PERCENT)?,
+        p99: Judge::of(run, "ql_point_p99_ms", P99_BUDGET_PERCENT)?.of_a_tail(),
         key_rate: Judge::of(run, "ql_point_rate", RATE_BUDGET_PERCENT)?,
         equality_rate: Judge::of(run, "ql_equality_rate", RATE_BUDGET_PERCENT)?,
     };
@@ -463,7 +463,7 @@ mod tests {
     fn the_worse_of_two_p99s_decides_and_a_pass_needs_both() {
         let bar = Bar { side: Side::AtMost, threshold: 1.0 };
         let row = |readings: [Reading; 2]| {
-            both(Judge::at("ql_point_p99_ms", bar, P99_BUDGET_PERCENT), readings)
+            both(Judge::at("ql_point_p99_ms", bar, P99_BUDGET_PERCENT).of_a_tail(), readings)
         };
         let of = |ms: [f64; 2]| {
             equality_p99(&[ms.map(|ms| point(QueryClass::Equality, 8_000, ms))], &PASS)
@@ -472,7 +472,7 @@ mod tests {
             let Row { reading, verdict, .. } = row([of(first), of(second)]);
             assert!(near(reading.value, 0.9) && verdict == Verdict::Pass, "{verdict}");
         }
-        let (moved, slow) = ([0.4, 0.5], [2.0; 2]);
+        let (moved, slow) = ([0.6, 0.9], [2.0; 2]);
         assert!(matches!(row([of(moved), of([0.9; 2])]).verdict, Verdict::Void(_)));
         assert!(matches!(row([of([0.9; 2]), of([3.0, 5.0])]).verdict, Verdict::Void(_)));
         assert_eq!(row([of(slow), of([3.0, 5.0])]).verdict, Verdict::Red);
@@ -482,6 +482,14 @@ mod tests {
         assert_eq!(row([of(slow), broken]).verdict, Verdict::Invalid("an error".into()));
         let short = Reading { short: Some("no leg".into()), ..of([0.4; 2]) };
         assert_eq!(row([short, of(slow)]).verdict, Verdict::Vacuous("no leg".into()));
+        // A pair of small tails decides however far it reads apart, but not
+        // where its generator was the limit.
+        let small = || of([0.035, 0.046]);
+        assert_eq!(row([small(), of([0.04; 2])]).verdict, Verdict::Pass);
+        let bound = Reading { lowered: Some("its generator".into()), ..small() };
+        assert!(matches!(row([bound, of([0.04; 2])]).verdict, Verdict::Void(_)));
+        let plain = Judge::at("ql_point_p99_ms", bar, P99_BUDGET_PERCENT);
+        assert!(matches!(plain.row(small()).verdict, Verdict::Void(_)));
         // A leg with no sample has no p99, and the other's is not the row's.
         let unread = Reading { value: 0.0, ..of([0.4; 2]) };
         assert!(matches!(row([unread, of([0.9; 2])]).verdict, Verdict::Invalid(_)));
