@@ -29,7 +29,7 @@ mod tier_budget;
 
 use resp_client::Client;
 use server::{End, Server, data_root};
-use tier_budget::{MIB, VALUE, create, info, taken, tier_file_lens, tier_files};
+use tier_budget::{MIB, VALUE, behind, create, info, stands, taken, tier_file_lens, tier_files};
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -349,7 +349,8 @@ fn a_value_out_of_line_is_written_over_where_a_new_key_is_refused() {
 
 /// A node killed once the region was cut out to its file, and before a checkpoint
 /// lands, boots with the deletes in its log alone: none of the deleted keys is
-/// back, each held one is there, and the batch is let in again. A life whose
+/// back, each held one is there, and the batch is let in again. The kill waits
+/// until the last delete stands in the log. A life whose
 /// checkpoint landed ahead of the kill is no such state, and is lived again.
 #[test]
 fn a_node_killed_between_the_regions_cut_and_its_landing_gives_the_bytes_back() {
@@ -357,11 +358,13 @@ fn a_node_killed_between_the_regions_cut_and_its_landing_gives_the_bytes_back() 
     let lives = hang::Deadline::hang("a kill ahead of the landing");
     let (dir, refused, bytes) = loop {
         let mut t = Budget::of("disk-budget-region-cut", 32, 4);
+        let mut behind = behind(t.node.port);
         let refused = t.fill();
         t.delete(KEPT..refused);
         // New keys till one is refused again, which has the region cut.
         let more = (refused..).find(|key| !t.taken(*key)).expect("the budget is 4 MiB");
         t.delete(refused..more);
+        stands(&mut behind);
         let cut = hang::Deadline::hang("the region's cut");
         while tier_files(&t.dir) == 0 {
             t.taken(more);

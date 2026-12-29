@@ -326,6 +326,30 @@ at most 1 s for its last line to be written.
   returns, after a `SIGKILL` too. Its data directory stays locked until then,
   as an old write may still reach it.
 
+### What a crash or a kill can lose
+
+For a process that ends with no stop: a `SIGKILL`, the kernel's out-of-memory
+killer, a fault. What the kernel already has survives it; a power cut is another
+matter, for which see `FSYNC` in the
+[compatibility matrix](compat-matrix.md).
+
+- **`FSYNC always` loses no answered write.** The answer waits for the disk.
+- **`FSYNC everysec` can lose the writes answered last.** They are answered before
+  they are written. On a machine that keeps up that is about the last millisecond
+  and the log write under way.
+- **Behind a slow log write it is more.** What a cell answers meanwhile waits in
+  its memory, and nothing limits for how long. The buffers limit how much: 8 MiB a
+  cell by default, 16 where the disk is probed as `fua`, which is
+  `--log-staging-mib` times one more than the frames in flight that the boot
+  prints.
+- **What to watch.** `INFO persistence` has no field for those bytes.
+  `log_write_stall_p999_us` shows log writes that take long, and
+  `everysec_uncovered_age_ms` the age of the oldest write that no flush covers,
+  which is what a power cut takes.
+- **What comes back** is the log up to its first frame that is not whole, in the
+  order the cell made the writes: never a later write without an earlier one of the
+  same cell.
+
 ### A start after a crash or a kill
 
 A process that is killed frees its locks while writes it gave the kernel may

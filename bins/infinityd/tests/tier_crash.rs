@@ -28,7 +28,8 @@ mod tier_budget;
 use resp_client::Client;
 use server::{End, Server, data_root};
 use tier_budget::{
-    MIB, VALUE, compaction_rests, create, fill, info, taken, tier_files, unlinks_rest,
+    MIB, VALUE, behind, compaction_rests, create, fill, info, stands, taken, tier_files,
+    unlinks_rest,
 };
 
 use std::path::Path;
@@ -44,9 +45,7 @@ fn delete(c: &mut Client, port: u16, gone: impl Iterator<Item = usize>) {
             std::iter::once(&b"DEL"[..]).chain(some.iter().map(Vec::as_slice)).collect();
         assert_eq!(c.call(&delete), format!(":{}\r\n", some.len()).into_bytes());
     }
-    let mut behind = Client::connect(port);
-    create(&mut behind, "behind", &["FSYNC", "always"]);
-    behind.ok(&[b"SET", b"last", b"v"]);
+    stands(&mut behind(port));
 }
 
 /// The node on `dir` again, and a client in the namespace `t`.
