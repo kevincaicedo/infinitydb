@@ -254,7 +254,9 @@ fn past_capacity(
         ..shape.leg
     };
     let [over] = node.queries(0, [leg], log)?;
-    let row = p99.unpaired(P99_BUDGET_PERCENT).row(shape.alone(over, size, page_p99_ms));
+    let fault = over.fault_of_the_run(size);
+    let read = Reading { fault, ..shape.alone(over, size, page_p99_ms) };
+    let row = p99.unpaired(P99_BUDGET_PERCENT).row(read);
     let red = |verdict: &Verdict| *verdict == Verdict::Red;
     Ok(expect("60,000 pages a second, their p99", &row, red, "RED", log))
 }

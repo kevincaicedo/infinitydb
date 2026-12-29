@@ -219,9 +219,18 @@ impl QueryRead {
         Some(format!("{}: {why}", self.report.ask.name()))
     }
 
-    /// Why the leg is no reading at all. How a closed leg batches is read of a
-    /// box that runs nothing else.
+    /// Why the leg is no reading at all.
     pub(super) fn fault(&self, size: &Size) -> Option<String> {
+        self.fault_of_the_run(size).or_else(|| {
+            let pages = self.report.ask == Ask::Only(QueryClass::Page);
+            pages.then(|| self.unevenly_coordinated(size)).flatten()
+        })
+    }
+
+    /// [`Self::fault`], but for how evenly the cells coordinated: past capacity
+    /// each connection turns as fast as its cell, and no slot evens them out.
+    /// How a closed leg batches is read of a box that runs nothing else.
+    pub(super) fn fault_of_the_run(&self, size: &Size) -> Option<String> {
         let (tally, of) = (&self.report.tally, self.report.ask.name());
         if let Some(why) = &tally.first_error {
             return Some(format!("{of}: {} wrong answers, the first: {why}", tally.errors));
@@ -244,9 +253,6 @@ impl QueryRead {
         if closed && quiet && self.loops.sqes_per_submit < SQES_PER_SUBMIT_MIN {
             let read = self.loops.sqes_per_submit;
             return Some(format!("{of}: sqes/submit {read:.1}, under {SQES_PER_SUBMIT_MIN}"));
-        }
-        if self.report.ask == Ask::Only(QueryClass::Page) {
-            return self.unevenly_coordinated(size);
         }
         None
     }
