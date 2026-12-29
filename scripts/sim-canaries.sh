@@ -666,8 +666,6 @@ rows=(
   # path every site uses. On a serving cell the census counts the unsliced
   # drop, and this debug build asserts it with its token.
   "inf_canary_unsliced_drop crate-test inf-foundation lib a_live_slab_retires_by_steps_with_no_unsliced_drop unsliced-drop"
-  # An op that is not staged runs once those staged before it have run. Planted, it runs first.
-  "inf_canary_unstaged_op_passes_the_stage crate-test inf-sim lib a_drain_of_named_applies_answers_in_the_order_it_was_sent batch-order"
   # The same two plants on the extent-seal window's burst leg. One short,
   # the window holds 15 of its 16 and the leg's engagement reads it
   # unfilled; at the cap it admits a 17th extent barrier, which the census
@@ -4527,6 +4525,8 @@ ordered_rows=(
   # never retried, and the dropped namespace's file is on the disk once
   # every dropped owner has drained.
   "inf_canary_unlink_result_ignored m4-ns-lifetimes RETIRE-WINDOW"
+  # An op that is not staged runs once those staged before it have run. Planted, it runs first.
+  "inf_canary_unstaged_op_passes_the_stage crate-test inf-sim lib a_drain_of_named_applies_answers_in_the_order_it_was_sent batch-order"
   # The io_uring driver dispatches a reap's completions in the kernel's order, so the bytes a
   # peer wrote before its FIN, posted in one reap with the end of stream, come first. Planted,
   # the reap is dispatched last first, and the end of stream comes before the bytes.
