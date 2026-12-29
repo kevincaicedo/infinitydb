@@ -48,7 +48,7 @@ use inf_wire::{CommandId, Domain, FixedShape, Protocol, Refusal, RespWriter};
 use path::{CommandPaths, EditLog, JsonPath};
 
 use crate::exec::{Argv, ConnCx, NodeInfo, parse_i64};
-use crate::plane::WholeOpen;
+use crate::plane::{StreamMark, WholeOpen};
 pub(crate) use reply::REPLY_TOO_LARGE;
 use reply::{
     FixedReservation, FixedValue, JsonReply, ReplyBuild, ReplyError, ReplyStop, ReplyVerdict,
@@ -774,8 +774,10 @@ fn get_many<'a>(
 
 /// Whether a remote `JSON.GET`'s reply is a stream, opened here on its owner
 /// (ADR-0229 D2, D5): only the whole form, the document's own serialization,
-/// and only under the fabric-origin mark. Every form asks, so which one
-/// streams is decided here alone.
+/// and only under the fabric-origin mark, which a local read finds absent in
+/// its caller's own code. Every form asks, so which one streams is decided
+/// here alone.
+#[inline]
 fn open_stream(
     args: &GetArgs<'_>,
     store: &mut StoreMut<'_>,
@@ -783,7 +785,20 @@ fn open_stream(
     cx: &ConnCx,
     now: Nanos,
 ) -> Result<bool, ReplyError<'static>> {
-    let Some(mark) = cx.stream.mark.as_ref() else { return Ok(false) };
+    match cx.stream.mark.as_deref() {
+        None => Ok(false),
+        Some(mark) => open_marked(mark, args, store, key, now),
+    }
+}
+
+/// [`open_stream`] under the mark.
+fn open_marked(
+    mark: &StreamMark,
+    args: &GetArgs<'_>,
+    store: &mut StoreMut<'_>,
+    key: &[u8],
+    now: Nanos,
+) -> Result<bool, ReplyError<'static>> {
     let streams = match args.form {
         // The plant: the whole form answered whole, an eager producer, so a
         // reader that pauses holds the reply in its connection's `out`.

@@ -1935,14 +1935,21 @@ mod single_tests {
         read_by(eval_frames, program, root, EvalLimits::default().max_matches, entries_max)
     }
 
-    /// Holds [`eval`], which takes the direct read where a path has one, to
-    /// the frame walk: at the default match cap, and at none, where a match
-    /// is refused once it is paid for.
-    fn assert_command_alike(at: &str, program: &PathProgram, root: MatchValue<'_>, entries: u64) {
+    /// Holds [`eval`] and [`ClassedPath::eval`], which take the direct read
+    /// where a path has one, to the frame walk: at the default match cap, and
+    /// at none, where a match is refused once it is paid for.
+    fn assert_command_alike(at: &str, path: &ClassedPath, root: MatchValue<'_>, entries: u64) {
+        let program = path.program();
         for max_matches in [EvalLimits::default().max_matches, 0] {
-            let command = read_by(eval, program, root, max_matches, entries);
             let frames = read_by(eval_frames, program, root, max_matches, entries);
+            let command = read_by(eval, program, root, max_matches, entries);
             assert_eq!(command, frames, "{at}: a command's read under {max_matches} matches");
+            let mut meter = EntryMeter::with_limit(entries);
+            let kept = path.eval(root, &EvalLimits { max_matches }, &mut meter);
+            let values =
+                |kept: Evaluation<'_>| kept.values().iter().map(MatchValue::ident).collect();
+            let classed: Read = (kept.map(values), meter.left());
+            assert_eq!(classed, frames, "{at}: a recheck's read under {max_matches} matches");
         }
     }
 
@@ -1966,19 +1973,19 @@ mod single_tests {
             let evaluator = evaluated(program, root, PATH_WALK_ENTRIES_MAX);
             let Some(whole) = direct(&classed, root, PATH_WALK_ENTRIES_MAX) else {
                 assert!(!one_value, "{at}: a path of one-value steps has its direct read");
-                assert_command_alike(&at, program, root, PATH_WALK_ENTRIES_MAX);
+                assert_command_alike(&at, &classed, root, PATH_WALK_ENTRIES_MAX);
                 bump(&seen.general);
                 continue;
             };
             assert_alike(&at, &whole, &evaluator);
-            assert_command_alike(&at, program, root, PATH_WALK_ENTRIES_MAX);
+            assert_command_alike(&at, &classed, root, PATH_WALK_ENTRIES_MAX);
             let missed = whole.0.as_ref().is_ok_and(Vec::is_empty);
             bump(if missed { &seen.missed } else { &seen.found });
             for entries_max in 0..PATH_WALK_ENTRIES_MAX - whole.1 {
                 let short = direct(&classed, root, entries_max).expect("classed alike");
                 assert_eq!(short.0, Err(EvalError::TooManyEntries), "{at}: {entries_max} entries");
                 assert_alike(&at, &short, &evaluated(program, root, entries_max));
-                assert_command_alike(&at, program, root, entries_max);
+                assert_command_alike(&at, &classed, root, entries_max);
                 bump(&seen.stopped);
             }
         }
