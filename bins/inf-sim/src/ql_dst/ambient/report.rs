@@ -277,6 +277,21 @@ mod tests {
         }
     }
 
+    /// The coverage line counts strikes and the lives that had one, and keeps
+    /// the longest life's steps.
+    #[test]
+    fn the_coverage_line_counts_strikes_and_lives() {
+        let mut fold = AmbientFold::default();
+        for steps in [3, 9, 5] {
+            let mut report = if steps == 9 { AmbientReport::default() } else { struck(&[]) };
+            report.ql.scheduler_steps = steps;
+            fold.absorb(&report);
+        }
+        let line = fold.coverage();
+        assert!(line.starts_with("3 seeds, most steps a life 9, ended_budget=2 "), "{line}");
+        assert!(line.contains(&format!(" {}=2/2{{}}", POINTS[0].name)), "{line}");
+    }
+
     /// A shard names each point that never struck and each count no life
     /// met; past its second bound, each command of a point's row under which
     /// it never struck. Under its first bound it judges nothing.
@@ -289,6 +304,8 @@ mod tests {
         assert_eq!(shard(SHARD_SEEDS_JUDGED, &struck(&[])), Vec::<String>::new());
         let owed: usize = POINTS.iter().map(|point| point.under.len()).sum();
         assert_eq!(shard(COMMAND_SEEDS_JUDGED, &struck(&[])).len(), owed);
+        // A point that never struck is named once, not again by its commands.
+        assert_eq!(shard(COMMAND_SEEDS_JUDGED, &none).len(), POINTS.len() + counts);
         let every: Vec<Command> = POINTS.iter().flat_map(|p| p.under).copied().collect();
         assert_eq!(shard(COMMAND_SEEDS_JUDGED, &struck(&every)), Vec::<String>::new());
     }
