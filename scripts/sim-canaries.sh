@@ -4212,6 +4212,9 @@ ordered_rows=(
   # A spent meter stays spent for every index after (ADR-0223 D15). Planted, the next index
   # evaluates on what the refused charge left.
   "inf_canary_spent_unlatched crate-test inf-store lib a_spent_meter_stays_spent a spent meter charged again"
+  # A position whose command carried a value and wrote it stages it (ADR-0098 D4). Planted, it is
+  # staged by none, and a restart does not give the value back.
+  "inf_canary_stage_carried_lost crate-test inf-sim lib every_write_of_the_registry_recovers_what_it_left write-not-recovered"
   # An apply and its records are one poll, so an image's end is past every effect the
   # walk captured (ADR-0221 D1). Planted, the `everysec` effects applied under a walk
   # stage in the first poll after its footer's push.
@@ -4220,9 +4223,6 @@ ordered_rows=(
   # A position stages the value its command carried there or nothing (ADR-0098 D4), which is what
   # its admission charged. Planted, it stages whatever the key holds: a refused `NX` its old
   # value, a key named twice its last value at each place, and the cell's allowance is passed.
-  # Beside it, the other half: planted, a value a command carried and wrote is not staged, and a
-  # restart does not give it back.
-  "inf_canary_stage_carried_lost crate-test inf-sim lib every_write_of_the_registry_recovers_what_it_left write-not-recovered"
   "inf_canary_stage_value_not_carried crate-test inf-sim lib a_refused_nx_stages_nothing_of_the_old_value staged past its admission"
   "inf_canary_stage_value_not_carried crate-test inf-sim lib a_key_named_many_times_is_staged_as_it_was_carried staged past its admission"
   "inf_canary_stage_value_not_carried crate-test inf-sim lib a_key_with_no_value_beside_it_stages_nothing staged past its admission"
