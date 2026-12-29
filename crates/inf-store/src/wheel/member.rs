@@ -26,10 +26,6 @@ const NODE_MASK: u32 = NIL;
 
 const _: () = assert!(WHEEL_MEMBER_SHARDS == 256, "the shard is the hash's top byte");
 const _: () = assert!(EMPTY & NODE_MASK == NIL);
-/// How many entries a batch's second pass reads for a hash. At a shard's
-/// fullest over nine in ten of those scheduled stand within them; a hash that
-/// has no entry, as a write without a deadline brings, runs three times as far.
-const ASK_PROBE_MAX: usize = 8;
 
 /// A shard growth the allocator refused: the placement that needed it is
 /// `Refused` and the record is swept (ADR-0008 A1 rule 3).
@@ -79,20 +75,6 @@ fn node_of(entry: u32) -> u32 {
     entry & NODE_MASK
 }
 
-/// A read hint; the tests count what is asked for.
-#[inline]
-fn ask(line: *const u8) {
-    #[cfg(test)]
-    tests::ASKED.with_borrow_mut(|asked| asked.push(line));
-    inf_simd::prefetch_read(line);
-}
-
-/// The lines asked for on this thread since the last call.
-#[cfg(test)]
-pub(crate) fn lines_asked() -> usize {
-    tests::ASKED.take().len()
-}
-
 impl Membership {
     pub(super) fn new() -> Membership {
         Membership { shards: Vec::new(), len: 0, slot_bytes: 0 }
@@ -120,27 +102,6 @@ impl Membership {
     pub(super) fn lookup(&self, hash: u64, pool: &[Node]) -> Option<u32> {
         let shard = self.shards.get(shard_of(hash))?;
         shard.position(hash, pool).map(|at| node_of(shard.slots[at]))
-    }
-
-    /// Asks for the first line of `hash`'s probe sequence, where nearly every
-    /// probe ends.
-    #[inline]
-    pub(super) fn prefetch(&self, hash: u64) {
-        let Some(shard) = self.shards.get(shard_of(hash)) else { return };
-        if let Some(mask) = shard.slots.len().checked_sub(1) {
-            ask((&raw const shard.slots[home(hash, mask)]).cast());
-        }
-    }
-
-    /// Asks for the node of the first entry with `hash`'s fingerprint, which no
-    /// read confirms: another hash's (1 probed entry in 256) costs a line. It
-    /// gives up after [`ASK_PROBE_MAX`] entries.
-    #[inline]
-    pub(super) fn prefetch_node(&self, hash: u64, pool: &[Node]) {
-        let Some(shard) = self.shards.get(shard_of(hash)) else { return };
-        if let Some(at) = shard.probe_in(hash, ASK_PROBE_MAX, |e| e >> 24 == fingerprint(hash)) {
-            ask((&raw const pool[node_of(shard.slots[at]) as usize]).cast());
-        }
     }
 
     /// Adds `hash → node`. Precondition: `hash` has no entry (placement
@@ -202,27 +163,6 @@ impl Membership {
         shard.slots[at] = entry(to, hash);
     }
 
-    /// Points `key`'s entry at `other`'s node and `other`'s at `key`'s, each
-    /// `(hash, node)`. `other`'s hash may have no entry that names its node (a
-    /// tombstone's): then `key`'s alone moves. Both are found before either is
-    /// written, by the entry's own value, so no node is read.
-    pub(super) fn trade(&mut self, key: (u64, u32), other: (u64, u32)) {
-        let at_key = self.slot_naming(key);
-        let at_other = self.slot_naming(other);
-        debug_assert!(at_key.is_some(), "a traded key has its entry");
-        for (at, (hash, _), (_, node)) in [(at_key, key, other), (at_other, other, key)] {
-            if let Some(at) = at {
-                self.shards[shard_of(hash)].slots[at] = entry(node, hash);
-            }
-        }
-    }
-
-    /// The slot of `hash`'s entry when that entry names `node`.
-    fn slot_naming(&self, (hash, node): (u64, u32)) -> Option<usize> {
-        let shard = self.shards.get(shard_of(hash))?;
-        shard.probe(hash, |e| e == entry(node, hash))
-    }
-
     /// Every `(hash, node)` entry (test-support audits).
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn entries<'a>(&'a self, pool: &'a [Node]) -> impl Iterator<Item = (u64, u32)> + 'a {
@@ -232,17 +172,6 @@ impl Membership {
                 (pool[node as usize].hash, node)
             },
         )
-    }
-}
-
-#[cfg(test)]
-impl Membership {
-    /// Every entry's hash with its shard and slot.
-    pub(super) fn places(&self, pool: &[Node]) -> Vec<(u64, usize, usize)> {
-        let shards = self.shards.iter().enumerate();
-        let entries = shards.flat_map(|(at, shard)| (0..).zip(&shard.slots).map(move |e| (at, e)));
-        let held = entries.filter(|(_, (_, e))| **e != EMPTY);
-        held.map(|(shard, (slot, e))| (pool[node_of(*e) as usize].hash, shard, slot)).collect()
     }
 }
 
@@ -257,18 +186,12 @@ impl Shard {
     /// `slots.len()` steps.
     #[inline]
     fn probe(&self, hash: u64, is: impl Fn(u32) -> bool) -> Option<usize> {
-        self.probe_in(hash, self.slots.len(), is)
-    }
-
-    /// [`probe`](Self::probe) over the sequence's first `steps` slots.
-    #[inline]
-    fn probe_in(&self, hash: u64, steps: usize, is: impl Fn(u32) -> bool) -> Option<usize> {
         if self.slots.is_empty() {
             return None;
         }
         let mask = self.slots.len() - 1;
         let mut at = home(hash, mask);
-        for _ in 0..steps {
+        for _ in 0..self.slots.len() {
             let e = self.slots[at];
             if e == EMPTY {
                 return None;
@@ -331,56 +254,7 @@ impl Shard {
 
 #[cfg(test)]
 mod tests {
-    use core::cell::RefCell;
-
     use super::*;
-
-    thread_local! {
-        /// Every line [`ask`] asked for on this thread.
-        pub(super) static ASKED: RefCell<Vec<*const u8>> = const { RefCell::new(Vec::new()) };
-    }
-
-    /// The two passes ask for what a look-up reads: the slot its probe
-    /// begins at, then the node its entry names.
-    #[test]
-    fn the_two_passes_ask_for_the_probes_slot_and_the_node() {
-        let hashes: Vec<u64> = (0..300u64).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15)).collect();
-        let (pool, mut members) = (pool_of(&hashes), Membership::new());
-        members.prefetch(hashes[0]);
-        members.prefetch_node(hashes[0], &pool);
-        assert!(ASKED.take().is_empty(), "no shard, nothing to ask for");
-        for (node, hash) in hashes.iter().enumerate().skip(1) {
-            members.insert(*hash, node as u32, &pool).expect("growth");
-        }
-        let mut others = 0;
-        for (node, hash) in hashes.iter().enumerate().skip(1) {
-            members.prefetch(*hash);
-            let slots = &members.shards[shard_of(*hash)].slots;
-            assert_eq!(ASKED.take(), [slots[home(*hash, slots.len() - 1)..].as_ptr().cast()]);
-            members.prefetch_node(*hash, &pool);
-            others += u32::from(ASKED.take() != [pool[node..].as_ptr().cast()]);
-        }
-        assert!(others <= 2, "{others} nodes of another hash");
-        members.prefetch_node(hashes[0], &pool);
-        assert!(ASKED.take().is_empty(), "a hash with no entry has no node");
-    }
-
-    /// The second pass gives a hash up where its entry stands past the
-    /// [`ASK_PROBE_MAX`]th of its probe sequence.
-    #[test]
-    fn the_second_pass_reads_no_further_than_its_bound() {
-        let hashes: Vec<u64> = (0..12u64).map(|i| i << 48).collect();
-        let (pool, mut members) = (pool_of(&hashes), Membership::new());
-        for (node, hash) in hashes.iter().enumerate() {
-            members.insert(*hash, node as u32, &pool).expect("growth");
-        }
-        for (node, hash) in hashes.iter().enumerate() {
-            members.prefetch_node(*hash, &pool);
-            let near: Vec<*const u8> =
-                (node < ASK_PROBE_MAX).then(|| pool[node..].as_ptr().cast()).into_iter().collect();
-            assert_eq!(ASKED.take(), near, "the entry at step {node}");
-        }
-    }
 
     fn pool_of(hashes: &[u64]) -> Vec<Node> {
         hashes.iter().map(|h| Node::new(*h, 0, NIL)).collect()
