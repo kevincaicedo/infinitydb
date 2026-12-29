@@ -666,6 +666,8 @@ rows=(
   # path every site uses. On a serving cell the census counts the unsliced
   # drop, and this debug build asserts it with its token.
   "inf_canary_unsliced_drop crate-test inf-foundation lib a_live_slab_retires_by_steps_with_no_unsliced_drop unsliced-drop"
+  # An op that is not staged runs once those staged before it have run. Planted, it runs first.
+  "inf_canary_unstaged_op_passes_the_stage crate-test inf-sim lib a_drain_of_named_applies_answers_in_the_order_it_was_sent batch-order"
   # The same two plants on the extent-seal window's burst leg. One short,
   # the window holds 15 of its 16 and the leg's engagement reads it
   # unfilled; at the cap it admits a 17th extent barrier, which the census
@@ -4280,10 +4282,15 @@ ordered_rows=(
   # Only a published stage applies (ADR-0223 D5, I8): a stage whose record was not written is
   # dropped at the commit-half. Planted, the commit-half applies an unpublished image stage.
   "inf_canary_stage_without_publish crate-test inf-store test:index_prospect a_stage_whose_record_is_not_written_applies_nothing an unpublished stage applies nothing"
+  # A staged named apply asks for its origin's pump when it runs, not when it was staged.
+  # Planted, one of a batch passes another of its connection that parked before it.
+  "inf_canary_staged_apply_passes_the_pump crate-test inf-sim lib an_apply_behind_one_that_parked_in_its_batch_waits_its_turn batch-order"
   # An op of a batch is looked up by its own key's hash. The debug build hashes the key again;
   # the simulator's model sees the wrong key answered.
   "inf_canary_staged_hash_of_neighbour crate-test inf-server lib a_staged_batch_answers_as_its_commands_do_one_by_one a kept hash is joined to another key"
   "inf_canary_staged_hash_of_neighbour m0-adversarial divergence"
+  # Each named apply of a batch runs and is answered. Planted, its second is dropped.
+  "inf_canary_staged_ns_apply_lost crate-test inf-sim lib a_drain_of_named_applies_answers_in_the_order_it_was_sent unanswered"
   # ADR-0257 D4: a stall marks the active file by a mark of its own. Planted, it raises the
   # commit's watermark (ADR-0247 D3) to the file's end: a commit waits for a stall's seal, and
   # names files made after its walk began.

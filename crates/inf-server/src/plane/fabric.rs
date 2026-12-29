@@ -215,6 +215,9 @@ fn handle_apply_ns<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     staged: &mut Vec<(CellId, FabricToken, StagedReply)>,
 ) {
     let from_lane = (from, lane);
+    // Canary: a staged apply does not ask for the pump again when it runs, so
+    // it passes one of its connection that parked since.
+    let passes = cfg!(inf_canary_staged_apply_passes_the_pump) && first.is_some();
     // Named-namespace apply (ADR-0015 D1): the namespace
     // travels as an explicit id; the owner resolves class and
     // semantics authoritatively (never trusting the origin).
@@ -240,7 +243,7 @@ fn handle_apply_ns<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     // Memory namespaces never queue behind durable pressure
     // (namespace isolation). `fabric_in` wakes the pump after
     // this batch.
-    if shared.diverts_to_pump(from_lane, ns) {
+    if !passes && shared.diverts_to_pump(from_lane, ns) {
         park_ns_apply(shared, from_lane, token, ns, proto, argv, program, staged);
         return;
     }
@@ -699,9 +702,7 @@ fn stage_or_handle_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
             stage_apply(shared, (from, token, cmd, program), to, args, stage, stage_bytes);
         }
         Op::ApplyNs { token, cmd, ns, args, program, lane, .. }
-            // A command of its name alone has no key to ask for: it runs in
-            // its turn, as every op that is not staged.
-            if (2..=MAX_INLINE_APPLY_ARGS).contains(&args.len()) =>
+            if ns_apply_stages(shared, NsId(ns), args) =>
         {
             let to = StagedStore::Ns(NsId(ns), lane);
             stage_apply(shared, (from, token, cmd, program), to, args, stage, stage_bytes);
@@ -719,10 +720,32 @@ fn stage_or_handle_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
         | Op::StreamResult { .. }
         | Op::IdxLeg { .. }
         | Op::QueryOp { .. }) => {
-            flush_apply_stage(shared, stage, stage_bytes, scratch, staged);
+            // Canary: an op that is not staged runs before those staged.
+            if !cfg!(inf_canary_unstaged_op_passes_the_stage) {
+                flush_apply_stage(shared, stage, stage_bytes, scratch, staged);
+            }
             handle_fabric_leaf(shared, now, from, other, scratch, staged, orphans);
         }
     }
+}
+
+/// What a named apply may carry and be staged: the flat copy of a larger one
+/// costs more than the misses it hides, as in the parse stage. A `SET` of a
+/// 512-byte value carries some 540 bytes.
+const NS_STAGE_MAX_BYTES: usize = 1024;
+
+/// Whether a named apply is staged with its drain's others. One of its name
+/// alone has no key to ask for, and a tiered namespace's goes to its origin's
+/// pump, which copies it again and asks the store for nothing here. What is
+/// not staged runs in its turn.
+fn ns_apply_stages<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    ns: NsId,
+    args: inf_fabric::ApplyArgs<'_>,
+) -> bool {
+    (2..=MAX_INLINE_APPLY_ARGS).contains(&args.len())
+        && args.iter().map(<[u8]>::len).sum::<usize>() <= NS_STAGE_MAX_BYTES
+        && !shared.store.borrow().is_tiered(ns)
 }
 
 /// Stages one apply: its argv copied flat, its first key hashed, the lines of
@@ -790,9 +813,14 @@ pub(super) fn flush_apply_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone
         }
     }
     let mut argv_buf: [&[u8]; MAX_INLINE_APPLY_ARGS] = [b""; MAX_INLINE_APPLY_ARGS];
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        let named = stage.iter().filter(|e| matches!(e.to, StagedStore::Ns(..))).count();
+        shared.named_batches.set(shared.named_batches.get() + u64::from(named > 1));
+    }
     // Canary: an op is given the hash of the op staged before it.
     let mut before: Option<KeyHash> = None;
-    for e in stage.iter() {
+    for (at, e) in stage.iter().enumerate() {
         let argc = read_argv_block(stage_bytes, e.off, &mut argv_buf);
         let argv = &argv_buf[..argc];
         let first = e.first.map(|own| {
@@ -807,6 +835,8 @@ pub(super) fn flush_apply_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone
             StagedStore::Db(_) => {
                 handle_apply(shared, from, token, cmd, program, argv, first, scratch, staged);
             }
+            // Canary: a batch's second named apply is neither run nor answered.
+            StagedStore::Ns(..) if at == 1 && cfg!(inf_canary_staged_ns_apply_lost) => {}
             StagedStore::Ns(ns, lane) => {
                 let to = (ns, lane);
                 handle_apply_ns(

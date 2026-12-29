@@ -61,6 +61,7 @@ pub(crate) use boot_shape::BootShape;
 
 #[cfg(test)]
 mod admit_keys;
+mod apply_stage;
 mod audit;
 mod boot_shape;
 #[cfg(test)]
@@ -2534,6 +2535,7 @@ fn boot_cells(
         )
         .map_err(std::io::Error::other)?;
         crate::dispatch_path::arm(&mut plane, scenario.seed, clock.now(), i as u16);
+        apply_stage::arm(&mut plane, scenario.seed, clock.now(), i as u16);
         let part = node.tier.take_part(i as u16).ok_or_else(|| {
             std::io::Error::other("the boot reservation made one transport part per cell")
         })?;
