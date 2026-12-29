@@ -322,6 +322,7 @@ impl Node {
                 let value = image.value.to_vec();
                 self.stage(&RecordView::StringPostImage { ns, key, value: &value });
             }
+            Some(LogFullImage::NotCarried) => unreachable!("no value was carried"),
             None => self.stage(&RecordView::Delete { ns, key }),
         }
     }
