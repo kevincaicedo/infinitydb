@@ -35,6 +35,7 @@ macro_rules! count {
     };
 }
 
+mod ambient;
 mod ddl;
 mod judge;
 pub(crate) mod lines;
@@ -110,6 +111,8 @@ pub struct Tally {
     pub probes_inside: u64,
     pub pages_across: u64,
     pub writes_refused: u64,
+    /// `m45-ambient`: strikes of the armed fault points.
+    pub struck: u64,
     /// Steps each phase of the life took, in its order: the run-time
     /// estimator's parts.
     pub phase_steps: [u64; 5],
@@ -942,7 +945,7 @@ pub fn single(mut report: QlReport) -> QlReport {
 }
 
 /// The scenarios' names, as the registry and the CLI name them.
-pub const SCENARIO_NAMES: [&str; 3] = ["m45-ql-storm", "m45-ql-ddl", "m45-ql-ttl"];
+pub const SCENARIO_NAMES: [&str; 4] = ["m45-ql-storm", "m45-ql-ddl", "m45-ql-ttl", "m45-ambient"];
 
 /// The sweep's cell counts, drawn by seed: 2, 4 or 8.
 const SWEEP_CELLS: [u16; 3] = [2, 4, 8];
@@ -964,6 +967,7 @@ pub fn run_named(name: &str, seed: u64, cells: Option<u16>) -> Option<QlReport> 
             let shape = QlTtlScenario::m45_ql_ttl(seed);
             ttl::run(&QlTtlScenario { cells: cells.unwrap_or(shape.cells), ..shape })
         }
+        "m45-ambient" => ambient::run(seed, cells.unwrap_or(2)),
         _ => return None,
     })
 }
@@ -996,7 +1000,8 @@ pub fn run_cli(
              {} exact, {} two, {} more; {} contested), {} lines, {} fetched stubs, {} straddles, \
              {} merges ({} late), {} drained across pages, {} .SCAN drained, cursor writes {} \
              DEL {} moved, rounds {} moved {} mid {} re-issued, crossings {} reaped, {} probes \
-             inside, {} pages across, {} writes refused, {} steps (phases {:?}), hash {:#018x}",
+             inside, {} pages across, {} writes refused, {} strikes, {} steps (phases {:?}), hash \
+             {:#018x}",
             report.cells,
             t.pages,
             t.items,
@@ -1020,6 +1025,7 @@ pub fn run_cli(
             t.probes_inside,
             t.pages_across,
             t.writes_refused,
+            t.struck,
             report.scheduler_steps,
             t.phase_steps,
             report.trace_hash

@@ -209,6 +209,7 @@ pub const SCENARIOS: &[ScenarioRow] = &[
     ScenarioRow::sweeps("m45-ql-storm"),
     ScenarioRow::sweeps("m45-ql-ddl"),
     ScenarioRow::sweeps("m45-ql-ttl"),
+    ScenarioRow::sweeps("m45-ambient"),
     ScenarioRow::single("m1-pub-cross").with_default_leg(LegValue::PubTarget(PubTarget::Next)),
 ];
 
