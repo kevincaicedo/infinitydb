@@ -1870,7 +1870,7 @@ ordered_rows=(
   "inf_canary_disk_refusal_forgotten crate-test inf-store test:tiered_diskfull a_refused_write_is_given_the_dead_bytes_of_its_table refused beside dead bytes"
   # A write displaces the record that stands in the step it takes effect in. Planted, it displaces the one
   # it read, which another connection's write had displaced meanwhile.
-  "inf_canary_displaces_what_it_read crate-test inf-sim lib two_writes_of_one_cold_key_displace_it_once displaced-twice"
+  "inf_canary_displaces_what_it_read crate-test inf-sim lib two_writes_of_one_cold_key_displace_it_once replace target present"
   # A flat durable apply goes by the pump while its lane number has a lane open, which may hold what its
   # connection sent before. Planted, it runs inline and the earlier write lands after it.
   "inf_canary_divert_passes_the_lane crate-test inf-sim lib a_flat_write_behind_its_own_in_a_lane_keeps_its_order later-write-lost"
