@@ -92,7 +92,13 @@ const ALLOWED: &[(Class, &[Line])] = &[
     (Class::Absent, &[Line::UnknownIndex, Line::NoPath]),
     (
         Class::Closed,
-        &[Line::NotReady("backfilling"), Line::NotReady("dropping"), Line::Busy, Line::Limit],
+        &[
+            Line::NotReady("declared"),
+            Line::NotReady("backfilling"),
+            Line::NotReady("dropping"),
+            Line::Busy,
+            Line::Limit,
+        ],
     ),
 ];
 
@@ -138,7 +144,7 @@ pub(crate) fn line_of(reply: &[u8], ns: &str, index: &str) -> Option<Line> {
     if let Some((_, line)) = named.iter().find(|(literal, _)| literal.as_bytes() == text) {
         return Some(*line);
     }
-    ["backfilling", "dropping"].into_iter().find_map(|state| {
+    ["declared", "backfilling", "dropping"].into_iter().find_map(|state| {
         let literal = format!("-ERR index '{index}' is {state}; only ready indexes serve queries");
         (literal.as_bytes() == text).then_some(Line::NotReady(state))
     })

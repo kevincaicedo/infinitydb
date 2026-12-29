@@ -131,6 +131,12 @@ pub(super) fn catalog(life: &mut Life, rig: &mut Rig, when: &str) {
         if !moved {
             if let Some(why) = fault {
                 life.violations.push_named("amb-catalog", format!("{when}: {why}"));
+                return;
+            }
+            // A cell's own rebuild accepted here is what the next round, with
+            // no strike to excuse it, starts from.
+            for name in verbs::NAMES {
+                rig.verbs.adopt(name, held_on(&rig.watch, 0, name));
             }
             return;
         }

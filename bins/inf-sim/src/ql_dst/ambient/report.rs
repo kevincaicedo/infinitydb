@@ -4,10 +4,11 @@ use std::collections::BTreeMap;
 
 use super::points::{Command, POINTS};
 
-/// Seeds of a shard past which each point must have struck, and under each of
-/// its commands: the rarest strikes about one life in five, so a shard of 100
-/// misses it about once in 10⁹.
+/// Seeds of a shard past which each point must have struck.
 const SHARD_SEEDS_JUDGED: u64 = 100;
+/// Seeds of a shard past which each must have struck under each command of its
+/// row: a stopping point under one verb is the rarest.
+const COMMAND_SEEDS_JUDGED: u64 = 500;
 
 /// What a life met beside its strikes: how its storms ended, and what its
 /// checks read.
@@ -163,7 +164,7 @@ impl crate::driver::Fold for AmbientFold {
                 continue;
             }
             for command in point.under {
-                if !self.under[at].contains_key(command) {
+                if self.seeds >= COMMAND_SEEDS_JUDGED && !self.under[at].contains_key(command) {
                     let name = point.name;
                     owed.push(format!("VACUOUS {name}: no strike under {command:?}"));
                 }
@@ -240,25 +241,28 @@ mod tests {
         }
     }
 
-    /// A shard whose points each struck under each of their commands, and
-    /// whose counts were each met, is green; one where a point never struck,
-    /// or never under a command of its row, or a count was not met, names it;
-    /// a shard under its bound judges nothing.
-    #[test]
-    fn a_point_that_never_struck_under_its_command_is_named() {
-        let every: Vec<Command> = POINTS.iter().flat_map(|p| p.under).copied().collect();
+    fn shard(seeds: u64, last: &AmbientReport) -> Vec<String> {
         let mut fold = AmbientFold::default();
-        for _ in 1..SHARD_SEEDS_JUDGED {
+        for _ in 1..seeds {
             fold.absorb(&AmbientReport::default());
         }
-        assert_eq!(fold.shard_end_clauses(), Vec::<String>::new());
-        fold.absorb(&AmbientReport::default());
+        fold.absorb(last);
+        fold.shard_end_clauses()
+    }
+
+    /// A shard names each point that never struck and each count no life
+    /// met; past its second bound, each command of a point's row under which
+    /// it never struck. Under its first bound it judges nothing.
+    #[test]
+    fn a_point_that_never_struck_under_its_command_is_named() {
+        let none = AmbientReport::default();
+        assert_eq!(shard(SHARD_SEEDS_JUDGED - 1, &none), Vec::<String>::new());
         let counts = Counts::default().rows().len();
-        assert_eq!(fold.shard_end_clauses().len(), POINTS.len() + counts);
-        fold.absorb(&struck(&[]));
+        assert_eq!(shard(SHARD_SEEDS_JUDGED, &none).len(), POINTS.len() + counts);
+        assert_eq!(shard(SHARD_SEEDS_JUDGED, &struck(&[])), Vec::<String>::new());
         let owed: usize = POINTS.iter().map(|point| point.under.len()).sum();
-        assert_eq!(fold.shard_end_clauses().len(), owed);
-        fold.absorb(&struck(&every));
-        assert_eq!(fold.shard_end_clauses(), Vec::<String>::new());
+        assert_eq!(shard(COMMAND_SEEDS_JUDGED, &struck(&[])).len(), owed);
+        let every: Vec<Command> = POINTS.iter().flat_map(|p| p.under).copied().collect();
+        assert_eq!(shard(COMMAND_SEEDS_JUDGED, &struck(&every)), Vec::<String>::new());
     }
 }

@@ -117,7 +117,7 @@ fn command(life: &mut Life) -> Option<(usize, KeyState, Fields, Vec<Vec<u8>>)> {
             life.expire(&pk, ms, false)
         }
         _ => {
-            let mut drawn = life.small_fields();
+            let mut drawn = super::small(life);
             let argv = life.version(&pk, &mut drawn);
             life.keys[index].fields = drawn;
             argv

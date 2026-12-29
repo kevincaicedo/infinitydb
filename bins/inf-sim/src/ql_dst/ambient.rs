@@ -25,6 +25,7 @@ mod verbs;
 mod watch;
 
 use inf_store::NsId;
+use inf_store::limits::BACKFILL_TICK_DOCS_MAX;
 
 use super::storm::RESERVED_P;
 use super::{Key, KeyClass, KeyState, LARGE_PAD, Life, QlReport};
@@ -39,10 +40,14 @@ use verbs::{Verbs, held_on};
 pub(crate) use watch::Watch;
 
 const NS: &str = "qs";
-/// Small documents of a life; those the corpus leaves out are the writers' to
-/// create.
+/// Small documents of a life, and a cell of one at two cells: past two ticks of
+/// a walk, so writes meet a build. Those the corpus leaves out are the writers'
+/// to create.
 const DOCS: usize = 600;
+const TWO_CELLS_DOCS: usize = 2 * BACKFILL_TICK_DOCS_MAX as usize + 200;
 const SPARE: usize = 40;
+/// A short pad's bytes, at least, and at most twice as many.
+const SHORT_PAD: u32 = 23;
 /// Keys the writers give deadlines, and documents past one leg's bytes.
 const TTL_KEYS: usize = 24;
 const LARGE: usize = 4;
@@ -50,8 +55,8 @@ const LARGE: usize = 4;
 /// recovered.
 const ROUNDS: u32 = 2;
 /// Each client's commands a storm.
-const WRITERS: usize = 4;
-const WRITES: u32 = 70;
+const WRITERS: usize = 8;
+const WRITES: u32 = 35;
 const READERS: usize = 2;
 const STATEMENTS: u32 = 10;
 const VERBS: u32 = 7;
@@ -111,11 +116,20 @@ fn keys(life: &mut Life) {
         let fields = super::Fields { p, t: b'a', pad: LARGE_PAD, seed: 0 };
         push(life, format!("L:{i}"), KeyClass::Large, fields);
     }
-    for i in 0..TTL_KEYS + DOCS {
+    let docs = if life.cells == 2 { 2 * TWO_CELLS_DOCS } else { DOCS };
+    for i in 0..TTL_KEYS + docs {
         let class = if i < TTL_KEYS { KeyClass::Ttl } else { KeyClass::Regular };
-        let fields = life.small_fields();
+        let fields = small(life);
         push(life, format!("d:{i}"), class, fields);
     }
+}
+
+/// A small document's fields, half of them with a short `x`: a longer one's
+/// first write doubles its cell's scratch past what the build's share needs.
+fn small(life: &mut Life) -> super::Fields {
+    let fields = life.small_fields();
+    let pad = if life.draw(2) == 0 { SHORT_PAD + fields.pad % SHORT_PAD } else { fields.pad };
+    super::Fields { pad, ..fields }
 }
 
 fn push(life: &mut Life, pk: String, class: KeyClass, fields: super::Fields) {
@@ -124,11 +138,11 @@ fn push(life: &mut Life, pk: String, class: KeyClass, fields: super::Fields) {
 
 /// The namespace at `FSYNC always`, so an answered write is a promise a power
 /// cut must keep; its corpus; `by_p`, serving. The storm's first verb declares
-/// `by_x`, so its walk meets writes that own no scratch for its long keys.
+/// `by_x`.
 fn setup(life: &mut Life) -> Option<Rig> {
     let ns = life.setup_at(NS, "always")?;
     for i in 0..SPARE {
-        let fields = life.small_fields();
+        let fields = small(life);
         push(life, format!("s:{i}"), KeyClass::Regular, fields);
     }
     let watch = Watch::new(life.seed, ns);
@@ -199,6 +213,7 @@ fn clients(life: &mut Life, rig: &mut Rig) {
     }
     let cell = life.draw(cells as u64) as usize;
     (rig.verbs.conn, rig.verbs.left) = (life.connect(cell), VERBS);
+    (rig.verbs.think, rig.verbs.opening) = (0, true);
 }
 
 /// The clients run until each spent its budget, the power goes, or a strike

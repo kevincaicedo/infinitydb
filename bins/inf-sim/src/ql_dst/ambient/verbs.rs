@@ -62,6 +62,9 @@ pub(super) struct Verbs {
     pub(super) conn: usize,
     pub(super) left: u32,
     pub(super) think: u64,
+    /// The round's first verb is not answered yet: it declares or rebuilds
+    /// `by_x`, whose keys are the long ones.
+    pub(super) opening: bool,
     pub(super) flight: Option<Flight>,
     /// The model: each index an answered verb left.
     pub(super) held: BTreeMap<&'static str, Held>,
@@ -121,16 +124,17 @@ impl Verbs {
         }
         let missing: Vec<&str> =
             NAMES.into_iter().filter(|name| !self.held.contains_key(name)).collect();
-        let first = self.last_id == 1;
-        let odd = !first && life.draw(16) == 0;
+        let odd = !self.opening && life.draw(16) == 0;
         let name = NAMES[life.draw(3) as usize];
-        let (verb, name) = if first {
-            (Verb::Create, "by_x")
+        let (verb, name) = if self.opening {
+            let stands = self.held.contains_key("by_x");
+            (if stands { Verb::Rebuild } else { Verb::Create }, "by_x")
         } else if !missing.is_empty() && !odd && life.draw(2) == 0 {
             (Verb::Create, missing[life.draw(missing.len() as u64) as usize])
         } else if odd || self.held.contains_key(name) {
-            let verbs = [Verb::Rebuild, Verb::Rebuild, Verb::Drop, Verb::List, Verb::Create];
-            (verbs[life.draw(4 + u64::from(odd)) as usize], name)
+            let verbs =
+                [Verb::Rebuild, Verb::Rebuild, Verb::Drop, Verb::Drop, Verb::List, Verb::Create];
+            (verbs[life.draw(5 + u64::from(odd)) as usize], name)
         } else {
             return;
         };
@@ -147,6 +151,7 @@ impl Verbs {
         let Some(flight) = self.flight else { return };
         let Some(reply) = life.recv(self.conn) else { return };
         self.flight = None;
+        self.opening = false;
         self.think = life.draw(120);
         let cell = life.conns[self.conn].cell();
         let now = held_on(watch, cell, flight.name);
@@ -170,7 +175,7 @@ impl Verbs {
             let (got, verb, name) =
                 (String::from_utf8_lossy(&reply).into_owned(), flight.verb, flight.name);
             let text = format!(
-                "{verb:?} {name} answered {got:?}: the model holds {:?}, the cell {:?} then {now:?}",
+                "{verb:?} {name} answered {got:?}: the model has {:?}, the cell {:?} then {now:?}",
                 self.held.get(name),
                 flight.before
             );
