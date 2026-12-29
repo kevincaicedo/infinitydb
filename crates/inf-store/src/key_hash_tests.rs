@@ -545,30 +545,3 @@ fn a_document_from_another_secret_is_filed_by_its_new_stores() {
     assert_eq!(found(&store, b"k", SECRET), Some((Form::Blob, 1)), "a key lost");
     assert_eq!(found(&store, b"k", other), None, "filed under the secret it came from");
 }
-
-/// The log's image of a key that came with its hash makes none, and is the
-/// image the key alone reads; a pair of a key not there reads none.
-#[test]
-fn an_image_read_by_a_pair_makes_no_hash() {
-    let config = StoreConfig { hasher: SECRET, ..StoreConfig::default() };
-    let mut ks = Keyspace::new(config, &CapCensus::new(CellId(0)).0);
-    let options = SetOptions { expire: SOON, ..SetOptions::default() };
-    text(&mut ks, b"k", options);
-    let mut store = ks.db_mut(0);
-    let (key, gone) = (SECRET.hashed(b"k"), SECRET.hashed(b"gone"));
-    let image = |image: Option<crate::LogFullImage<'_>>| match image {
-        Some(crate::LogFullImage::String(image)) => {
-            Some((image.value.to_vec(), image.expire_at_ms))
-        }
-        Some(crate::LogFullImage::JsonDoc(_)) => panic!("a string was set"),
-        None => None,
-    };
-    HASHES.set(0);
-    let by_pair = image(store.log_full_image_hashed(key, T0));
-    assert_eq!(image(store.log_full_image_hashed(gone, T0)), None);
-    assert_eq!(image(store.log_full_image_hashed(key, LATER)), None, "past its deadline");
-    assert_eq!(HASHES.get(), 0);
-    assert_eq!(by_pair, Some((b"text".to_vec(), Some(2_000))));
-    assert_eq!(image(store.log_full_image(b"k", T0)), by_pair);
-    assert_eq!(HASHES.get(), 1);
-}

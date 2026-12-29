@@ -874,30 +874,16 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         last
     }
 
-    /// The first argument of a durable write with its hash: made once, for the
-    /// execution's lookup and the post-image's after it. None where nothing
-    /// is staged, whose one lookup makes its own.
-    pub(super) fn durable_first<'k>(
-        &self,
-        durable_write: bool,
-        argv: &[&'k [u8]],
-    ) -> Option<HashedKey<'k>> {
-        let key = argv.get(1).filter(|_| durable_write)?;
-        Some(self.hasher.hashed(key))
-    }
-
     /// Post-execution effect emission (ADR-0015 D5, amended by ADR-0098):
     /// per written key, the post-image (+ `ExpireAt` when a deadline is
     /// set) or a `Delete` — the one hook covering every string/key/expiry
     /// command, error reply or not for the commands that can partially
-    /// apply. `first` is [`Self::durable_first`]'s pair, if it made one.
-    /// Returns the last staged seq (the `always` gate key).
+    /// apply. Returns the last staged seq (the `always` gate key).
     pub(super) fn stage_durable_effects(
         &self,
         ns: NsId,
         meta: &'static inf_wire::CommandMeta,
         argv: &[&[u8]],
-        first: Option<HashedKey<'_>>,
         class: FsyncClass,
     ) -> Option<u64> {
         let mut ks = self.store.borrow_mut();
@@ -991,8 +977,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         }
 
         for key in extract_keys_iter(meta, argv) {
-            let pair = first.filter(|first| first.key() == key);
-            match store.log_full_image_hashed(pair.unwrap_or_else(|| store.hashed(key)), now) {
+            match store.log_full_image(key, now) {
                 #[cfg(feature = "doc")]
                 Some(LogFullImage::JsonDoc(JsonLogDecision::Full {
                     lineage,
@@ -1098,11 +1083,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
                 return NsApplyOutcome::Reply;
             }
         };
-        let first = self.durable_first(is_write && gate.class().is_some(), argv);
         self.execute_owned_into(
             ExecOrigin::Fabric(from),
             argv,
-            first,
+            None,
             proto,
             0,
             0,
@@ -1122,7 +1106,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             streamed || !out.bytes().is_empty(),
             "every command writes at least one frame"
         );
-        let outcome = self.settle_ns_apply(read, gate, ns, argv, first, out);
+        let outcome = self.settle_ns_apply(read, gate, ns, argv, out);
         #[cfg(feature = "doc")]
         if !cfg!(inf_measure_no_index_guard) {
             self.end_bracket(ns, begun);
@@ -1139,14 +1123,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         gate: ApplyGate<Watermark>,
         ns: NsId,
         argv: &[&[u8]],
-        first: Option<HashedKey<'_>>,
         out: &ReplyBuf,
     ) -> NsApplyOutcome {
         let staged = if read.is_write()
             && let (Some(meta), Some(class)) = (read.meta(), gate.class())
             && stages(out.outcome(), meta.id)
         {
-            self.stage_durable_effects(ns, meta, argv, first, class)
+            self.stage_durable_effects(ns, meta, argv, class)
         } else {
             None
         };

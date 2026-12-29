@@ -669,17 +669,6 @@ impl CellStore {
         self.cfg.hasher.hashed(key)
     }
 
-    /// The hash of a key that came with it. A store probes with hashes of its
-    /// own secret alone (ADR-0232): a debug build hashes the key again here,
-    /// whoever made the pair, by the hasher itself, so the tests' count of a
-    /// write's hashes is a release build's.
-    #[inline]
-    pub(crate) fn pair_hash(&self, key: HashedKey<'_>) -> u64 {
-        let hash = key.hash().get();
-        debug_assert_eq!(hash, self.cfg.hasher.hash(key.key()), "a pair of another key or secret");
-        hash
-    }
-
     /// This store's key hasher (the plane copies it at construction).
     #[inline]
     #[must_use]
@@ -1263,18 +1252,7 @@ impl StoreMut<'_> {
     /// Resolve and materialize the post-command full image once. Document
     /// cadence resets as part of consuming this image for the log.
     pub fn log_full_image(&mut self, key: &[u8], now: Nanos) -> Option<LogFullImage<'_>> {
-        let key = self.store.hashed(key);
-        self.log_full_image_hashed(key, now)
-    }
-
-    /// [`log_full_image`](StoreMut::log_full_image) of a key whose hash its
-    /// caller has.
-    pub fn log_full_image_hashed(
-        &mut self,
-        key: HashedKey<'_>,
-        now: Nanos,
-    ) -> Option<LogFullImage<'_>> {
-        let (key, hash) = (key.key(), self.store.pair_hash(key));
+        let hash = self.hash_key(key);
         let arena = &self.store.arena;
         let addr = self.store.index.find(hash, |addr| record_at(arena, addr).key() == key)?;
         let (_encoded_len, kind, expired) = {

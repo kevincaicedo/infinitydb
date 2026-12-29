@@ -728,14 +728,22 @@ impl StoreMut<'_> {
     }
 
     /// [`resolve_hashed`](StoreMut::resolve_hashed) of a key that came with its
-    /// hash, checked by [`pair_hash`](CellStore::pair_hash).
+    /// hash. A store probes with hashes of its own secret alone (ADR-0232): a
+    /// debug build hashes the key again here, whoever made the pair, by the
+    /// hasher itself, so the tests' count of a write's hashes is a release
+    /// build's.
     #[inline]
     pub(crate) fn resolve_pair(
         &mut self,
         key: HashedKey<'_>,
         now: Nanos,
     ) -> Option<(ArenaAddr, usize)> {
-        let hash = self.store.pair_hash(key);
+        let hash = key.hash().get();
+        debug_assert_eq!(
+            hash,
+            self.store.cfg.hasher.hash(key.key()),
+            "a pair of another key or secret"
+        );
         self.resolve_hashed(key.key(), hash, now)
     }
 

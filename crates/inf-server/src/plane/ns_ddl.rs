@@ -195,12 +195,11 @@ impl Admission {
 }
 
 /// One command on this cell's namespace `ns`, executed into a pool reply
-/// that carries its outcome (ADR-0190 D2); the flag is `QUIT`'s close. `first`
-/// is the pair [`Shared::durable_first`] made, if any.
+/// that carries its outcome (ADR-0190 D2); the flag is `QUIT`'s close.
 fn execute_ns_local<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     origin: ExecOrigin,
-    (argv, first): (&[&[u8]], Option<HashedKey<'_>>),
+    argv: &[&[u8]],
     proto: Protocol,
     id: u64,
     db: u16,
@@ -210,7 +209,7 @@ fn execute_ns_local<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let close = shared.execute_owned_into(
         origin,
         argv,
-        first,
+        None,
         proto,
         id,
         db,
@@ -455,8 +454,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
         }
         begun => begun.and_then(Result::ok),
     };
-    let first = shared.durable_first(is_write && class.is_some(), argv);
-    let (reply, close) = execute_ns_local(shared, origin, (argv, first), proto, id, db, ns);
+    let (reply, close) = execute_ns_local(shared, origin, argv, proto, id, db, ns);
     if close {
         close_after_reply(shared, key);
     }
@@ -464,7 +462,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
         && stages(reply.outcome(), meta.id)
         && let Some(class) = class
     {
-        shared.stage_durable_effects(ns, meta, argv, first, class)
+        shared.stage_durable_effects(ns, meta, argv, class)
     } else {
         None
     };
