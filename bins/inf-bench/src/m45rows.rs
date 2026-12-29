@@ -701,7 +701,7 @@ fn s27_write_repeat_row(
         raw.push_str(&format!(
             "provoked regime: parked_total(delta)={parked} \
              write_stall_p99_us(worst cell)={stall_p99} {}\n",
-            sync_sign(&after)
+            leg_sync(&before, &after)
         ));
         if parked == 0 {
             m.note(
@@ -732,6 +732,7 @@ fn s27_write_repeat_row(
     s35_idle(idle_s, "the s27 D5 set");
     {
         let (server, port) = s27_spawn(flags, infinityd, cells, data_root, None)?;
+        let before = scrape_cells(port, cells)?;
         for rep in 0..S27_REPEATS {
             let report = s27_leg(port, "s27press", 1, duration)?;
             check_non_busy(&report, &format!("s27 d5 rep{rep}"))?;
@@ -747,7 +748,8 @@ fn s27_write_repeat_row(
                 report.ops_per_sec, report.p99_us, report.max_us, report.busy_retryable
             ));
         }
-        raw.push_str(&format!("d5-shape regime: {}\n", sync_sign(&scrape_cells(port, cells)?)));
+        let after = scrape_cells(port, cells)?;
+        raw.push_str(&format!("d5-shape regime: {}\n", leg_sync(&before, &after)));
         drop(server);
     }
 
@@ -1235,8 +1237,8 @@ struct S36Leg {
     cpu_pct: f64,
     parked: u64,
     write_stall_p99_us: u64,
-    /// [`sync_sign`] at the leg's end.
-    sync_sign: String,
+    /// [`leg_sync`] of this leg.
+    leg_sync: String,
 }
 
 /// The M4.5-S36 device-budget row (ADR-0088 D7/D9). On the device root:
@@ -1283,7 +1285,7 @@ fn s36_device_budget_row(
         device.cpu_pct,
         device.parked,
         device.write_stall_p99_us,
-        device.sync_sign
+        device.leg_sync
     ));
     let infos = scrape_cells(port, cells)?;
     let undefined = crate::gaterun::max_field(&infos, "write_amp_log_checkpoint_undefined");
@@ -1348,7 +1350,7 @@ fn s36_device_budget_row(
         paced.refused_pct,
         paced.cpu_pct,
         paced.parked,
-        paced.sync_sign
+        paced.leg_sync
     ));
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1500,15 +1502,23 @@ fn s36_write_leg(
         parked: sum_field(&after, "log_admission_parked_total")
             .saturating_sub(sum_field(&before, "log_admission_parked_total")),
         write_stall_p99_us: crate::gaterun::max_field(&after, "log_write_stall_p99_us"),
-        sync_sign: sync_sign(&after),
+        leg_sync: leg_sync(&before, &after),
     })
 }
 
-/// The last field of a drive leg's raw line: the slowest thousandth of the
-/// node's log syncs since its boot, its worst cell's. Beside a long reply it
-/// says whether the drive made the wait or the node did (ADR-0279 D9).
-fn sync_sign(infos: &[std::collections::BTreeMap<String, String>]) -> String {
-    format!("fsync_p999_us={}", crate::gaterun::max_field(infos, "fsync_latency_p999_us"))
+/// The last field of a drive leg's raw line: a sync at least so slow ended
+/// during this leg, on its worst cell; 0 where none is shown. The node's own
+/// figure is since its boot, and legs share a node, so only a rise is the
+/// leg's: quick syncs never raise a percentile. A slow one that raises
+/// nothing is not told, and the leg is then judged as it reads (ADR-0279 D9).
+fn leg_sync(
+    before: &[std::collections::BTreeMap<String, String>],
+    after: &[std::collections::BTreeMap<String, String>],
+) -> String {
+    let p999 =
+        |cell| crate::gaterun::max_field(std::slice::from_ref(cell), "fsync_latency_p999_us");
+    let risen = before.iter().zip(after).filter(|(was, is)| p999(is) > p999(was));
+    format!("leg_sync_us={}", risen.map(|(_, is)| p999(is)).max().unwrap_or(0))
 }
 
 /// Drive-state idle before a durable leg (disclosed on stdout so a
@@ -1839,7 +1849,7 @@ fn write_leg(
         report.p99_us,
         report.p999_us,
         report.busy_retryable,
-        sync_sign(&after)
+        leg_sync(&before, &after)
     ));
     Ok(LegSample {
         ops_per_sec: report.ops_per_sec,
@@ -1862,20 +1872,44 @@ mod tests {
             cpu_pct,
             parked,
             write_stall_p99_us,
-            sync_sign: String::new(),
+            leg_sync: String::new(),
         }
     }
 
-    /// The field that the reader of a drive leg's line looks for, by the
-    /// node's own names: the worst cell's, and 0 from a node that has none.
+    /// The field that the reader of a drive leg's line looks for, over the
+    /// scrapes of legs that share a node.
     #[test]
-    fn a_drive_legs_line_ends_with_its_nodes_slowest_sync() {
-        let cell = |p999: &str| {
-            let info = format!("fsync_latency_p99_us:1247\r\nfsync_latency_p999_us:{p999}\r\n");
-            crate::resp::parse_info(info.as_bytes())
+    fn a_drive_legs_line_ends_with_the_slow_sync_of_that_leg_alone() {
+        let node = |p999: [u64; 2]| {
+            p999.map(|us| {
+                let info = format!("fsync_latency_p99_us:900000\r\nfsync_latency_p999_us:{us}\r\n");
+                crate::resp::parse_info(info.as_bytes())
+            })
         };
-        assert_eq!(sync_sign(&[cell("9540"), cell("398767")]), "fsync_p999_us=398767");
-        assert_eq!(sync_sign(&[]), "fsync_p999_us=0");
+        let leg = |was, is| leg_sync(&node(was), &node(is));
+        assert_eq!(leg([0, 0], [9540, 398_767]), "leg_sync_us=398767", "a fresh node's first");
+        assert_eq!(leg([9540, 398_767], [9540, 398_767]), "leg_sync_us=0", "an earlier leg's");
+        assert_eq!(leg([9540, 398_767], [14_206, 398_767]), "leg_sync_us=14206", "cell by cell");
+        assert_eq!(leg([9540, 398_767], [9540, 41_711]), "leg_sync_us=0", "diluted");
+        assert_eq!(leg_sync(&[], &[]), "leg_sync_us=0");
+    }
+
+    /// What [`leg_sync`] rests on: quick syncs never raise the percentile
+    /// that the node tells.
+    #[test]
+    fn only_a_new_slow_sync_raises_the_nodes_percentile() {
+        let mut hist = inf_foundation::LogHistogram::new();
+        for slow in [0, 1, 3] {
+            (0..slow).for_each(|_| hist.record(400_000));
+            for _ in 0..3000 {
+                let was = hist.percentile(99.9);
+                hist.record(5000);
+                assert!(hist.percentile(99.9) <= was.max(5000));
+            }
+        }
+        let was = hist.percentile(99.9);
+        (0..20).for_each(|_| hist.record(400_000));
+        assert!(was <= 5120 && hist.percentile(99.9) >= 400_000, "from {was}");
     }
 
     /// The bar is read at the comparators' rate or above it, and only where
