@@ -26,6 +26,13 @@
   A node that ends with `driver setup (ring create): Cannot allocate memory` was
   refused one: free some memory on the host and start the node again. Kernels
   from 6.14 until 7.3 may charge rings to `RLIMIT_MEMLOCK`; raise it there.
+- **Memory before the first key.** A node that holds nothing takes about 57 MiB
+  with one cell, 139 MiB with four (the default) and 232 MiB with eight. With
+  `--data-dir` it takes about 60, 143 and 242 MiB. This was measured on
+  2026-12-25 with build `3ea6d4899` at the default options, a minute after the
+  start. `used_memory_rss` in `INFO memory` includes it; no field of `INFO`
+  shows it by itself yet. What to give a container is
+  [below](#running-with-docker).
 - For Docker: a runtime that lets you set a seccomp profile (Docker, Podman,
   containerd) — see [below](#the-io_uring--seccomp-requirement).
 - macOS builds for development and correctness testing (via `kqueue`) but is
@@ -260,6 +267,42 @@ any cell creates a log, and every later boot reads them:
 | `topology.toml` | The **cell topology** (ADR-0095): the `--cells` count the directory was written at. The keyspace's slot ranges are partitioned by it, so a boot whose `--cells` disagrees is refused with a typed error naming both counts — reopening at another count would silently lose access to acked durable data. Resizing a node is an explicit re-shard, never a flag edit. A directory written by an older build, before this file existed, gets one at its first boot on a current build: the count is derived from its `shard-*` directories, and a boot whose `--cells` disagrees is refused the same way. |
 | `io-properties.toml` | The device model and barrier class the probe measured (ADR-0091); identity-bound to the filesystem + device. |
 | `key-hash.toml` | The **key-hash secret** (ADR-0232): the index hashes every key with SipHash-1-3 under a 128-bit secret drawn from the OS at this first boot. Every checkpoint ref and index sidecar under the directory is placed by it — never edit it, never copy it between directories, and back it up with the directory. A directory that holds data without it (one written by an older build, before this file existed) is refused at boot with a typed message: reload from a dump into a new directory. A node without `--data-dir` draws a fresh secret per boot. |
+
+#### If the first boot met a busy drive
+
+The first boot of a data directory measures the drive and keeps the figures
+in `io-properties.toml`. Later boots use them as they are, and measure again
+only when the directory has moved to another device.
+
+If the drive was busy or slow during that first boot, the write rate it
+measured is too low. A node writes a tiered namespace's records out at about
+that rate and no faster, so heavy writes to it stay slow. **A plain restart does
+not help:** it reads the same file. On our test computer, 10 of 30 first boots
+on 2026-12-28 and 29 kept a rate of 31 to 196 MiB/s, some of them beside other
+work. The rest read 455 or more.
+
+**To see it,** read `io_budget_write_bytes_per_s` in `INFO persistence`. It is
+one cell's share in bytes a second: multiply it by the number of cells. Each
+start also prints the whole rate, in the line `device model probed`. Doubt a
+rate far under what the drive's maker states for long writes. For an NVMe
+drive, doubt anything under 200 MiB/s: with four cells, a share under 52428800.
+
+**The way at once,** for one start only: start the node with
+`--device-write-mbps <N>`, the whole drive's write rate in MiB/s. It is used in
+place of the kept rate and is not kept itself. A start without it reads the
+file again.
+
+**The lasting way:** stop the node, leave the drive idle for a minute, run
+`inf probe-device <data-dir>`, and start the node again. This measures the
+drive anew and replaces the file. The measurement writes several gigabytes
+in about 25 seconds, so leave the drive another minute before a heavy load.
+
+We tried both on 2026-12-29, on a directory whose file said 40 MiB/s. A bulk
+load into a tiered namespace ran at 55,000 to 76,000 writes a second, before and
+after a plain restart. It ran at 268,000 with the flag, and at 295,000 after
+`inf probe-device`.
+
+#### Files of a tiered namespace, and a boot after a crash
 
 A tiered namespace's cold directory (`shard-N/ns-N/cold/`) may also hold
 `blob-NNNNNN.iblob.quarantine` files (ADR-0096): a boot that finds a
@@ -527,6 +570,39 @@ redis-cli INF.NS SET sessions MAXMEMORY 0
   log and the connections: 0 is no promise that the node fits.
 - Like `maxmemory`, a namespace's `MAXMEMORY` divides across cells; a tiered
   namespace's `MEM-BUDGET` does not: each cell has all of it.
+
+### Memory that compaction of a tiered namespace takes
+
+When compaction moves a record of a tiered namespace, the node keeps 127 to 174
+bytes of memory for it, whatever the record's size. It does the same for a record
+that repeated reads bring back from the disk. A start after a crash can add
+entries too. An entry goes when its record is written again or deleted, or when a
+checkpoint that began after the move is complete.
+
+- **This memory is outside the namespace's `MEM-BUDGET`, and no field of `INFO`
+  shows it yet.** Its only bound is one entry for each record of the namespace.
+  On 2026-12-29 a node with four cells took 48 MB for 378,000 moved records, and
+  99 MB for 734,000.
+- **Leave room for it.** Allow 225 bytes for each record that may move between two
+  checkpoints: 225 MB for a million records. An entry takes 174 at most, and some
+  221 for the moment in which a cell's table doubles. To estimate how many moved,
+  take the growth of `tiering_compaction_bytes` and `tiering_promoted_bytes` in
+  `INFO tiering` since the last checkpoint, added together. Both are one cell's:
+  multiply by the number of cells, and divide by the size of a record.
+- **`INF.CKPT WAIT` clears the entries** of all records moved before it began. In
+  the same test it cleared all 378,000, and about as many moves again then took no
+  further memory. The node may give none of it back to the system. A part is a
+  table that keeps its largest size, for later entries, until a restart.
+- **A node that mostly reads begins no checkpoint by itself,** unless a
+  `DISK-BUDGET` is nearly full: checkpoints follow the growth of the log. There the
+  entries stay until you send `INF.CKPT WAIT`, so send it at regular times.
+- **Send it often, and not once late.** Each cell clears its entries in one go and
+  serves nobody meanwhile. On 2026-12-29 that took 14 ms for 95,000 entries in one
+  cell, and 69 to 91 ms for 350,000 to 430,000. We read it on our development
+  machine beside other work, on a node with one cell, so one core at a time. An
+  automatic checkpoint does the same at its end.
+- On a full device no checkpoint completes, and the command does not return until
+  there is room.
 
 ### Durable writes that outrun the disk
 
