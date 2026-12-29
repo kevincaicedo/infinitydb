@@ -216,7 +216,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     let root_fstype =
         crate::gaterun::admit_device_root(flags, std::path::Path::new(&data_root), reference_box)?;
     let mut m = Measurements::owing(&readers(flags)?);
-    m.drive = crate::drive::Drive::of(flags)?;
+    m.drive = Some(crate::drive::Drive::of(flags)?);
     if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");
     }

@@ -538,8 +538,9 @@ pub(crate) struct Measurements {
     sidecars: Vec<(String, String)>,
     failures: Vec<String>,
     generator_probes: Vec<saturation::GeneratorProbe>,
-    /// Asked before each durable node of the drive's rows boots.
-    pub(crate) drive: crate::drive::Drive,
+    /// Asked before each durable node of the drive's rows boots; a run that
+    /// has such rows names it.
+    pub(crate) drive: Option<crate::drive::Drive>,
 }
 
 impl Measurements {
@@ -554,7 +555,7 @@ impl Measurements {
             sidecars: Vec::new(),
             failures: Vec::new(),
             generator_probes: Vec::new(),
-            drive: crate::drive::Drive::default(),
+            drive: None,
         }
     }
 
@@ -613,7 +614,8 @@ impl Measurements {
     /// directory `dir`, each try in the terminal's log and in the report.
     pub(crate) fn await_drive(&mut self, dir: &str, node: &str) -> Result<(), String> {
         let dir = std::path::Path::new(dir);
-        for line in self.drive.awake(dir.parent().unwrap_or(dir), node)? {
+        let drive = self.drive.as_mut().ok_or("this run named no drive to ask")?;
+        for line in drive.awake(dir.parent().unwrap_or(dir), node)? {
             println!("  {line}");
             self.notes.push(line);
         }

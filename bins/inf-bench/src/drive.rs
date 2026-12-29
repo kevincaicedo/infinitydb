@@ -1,16 +1,16 @@
 //! What a durable row asks of the drive before it boots a node on it, and
 //! what each such node then tells of the drive it met (ADR-0279 D9).
 //!
-//! A node probes the drive as it boots and paces its tier flush at the rate
-//! it read for its whole life (ADR-0088), so one that boots while the drive
-//! digests the bytes before it runs slow ever after. The wait stands before
-//! each boot, the same for every arm and before any figure exists. Both are
-//! told; no row is judged by them.
+//! A data directory's first boot probes the drive once and keeps the figure
+//! (ADR-0091 D1), and its node paces its checkpoints and its tier flush by it
+//! (ADR-0088): one that boots while the drive digests the bytes before it
+//! runs slow ever after. The wait stands before each boot, the same for every
+//! arm and before any figure exists. Both are told here and judged nowhere.
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::cli::Flags;
 use crate::gaterun::{max_field, sum_field};
@@ -19,7 +19,8 @@ const MIB: usize = 1 << 20;
 /// The write that asks: sequential, one file, one `fdatasync`.
 const ASK_MIB: usize = 32;
 /// Half of what this write gives on the drive at rest: 2,056 MiB/s by the
-/// median of ten, 1,610 the least (2026-12-29).
+/// median of ten, 1,610 the least (2026-12-29). The boot probe's own synced
+/// writes of 1 MiB read 1,939 to 2,149 on an awake drive, 74 to 155 else.
 const AWAKE_MIB_S: f64 = 1028.0;
 /// Rests a run takes beyond its rows' own, all its nodes together
 /// (`--drive-rests`): past them a node boots on the drive as it is.
@@ -29,15 +30,9 @@ const RESTS: u32 = 5;
 /// how long one is.
 #[derive(Debug)]
 pub(crate) struct Drive {
-    rest_s: u64,
+    rest: Duration,
     rests: u32,
     left: u32,
-}
-
-impl Default for Drive {
-    fn default() -> Drive {
-        Drive { rest_s: 0, rests: RESTS, left: RESTS }
-    }
 }
 
 impl Drive {
@@ -47,29 +42,24 @@ impl Drive {
             .get("drive-rests")
             .map_or(Ok(RESTS), str::parse)
             .map_err(|e| format!("--drive-rests: {e}"))?;
-        Ok(Drive { rest_s: crate::m45rows::reference_idle_s(flags)?, rests, left: rests })
+        let rest = Duration::from_secs(crate::m45rows::reference_idle_s(flags)?);
+        Ok(Drive { rest, rests, left: rests })
     }
 
     /// Waits for an awake drive under `root`, where `node` is about to boot:
     /// a line for each try.
     pub(crate) fn awake(&mut self, root: &Path, node: &str) -> Result<Vec<String>, String> {
-        let rest_s = self.rest_s;
         std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
-        self.wait(
-            node,
-            || ask(root),
-            || {
-                #[allow(clippy::disallowed_methods)] // bench orchestration idle, not cell code
-                std::thread::sleep(std::time::Duration::from_secs(rest_s));
-            },
-        )
+        #[allow(clippy::disallowed_methods)] // bench orchestration idle, not cell code
+        let rest = std::thread::sleep;
+        self.wait(node, || ask(root), rest)
     }
 
     fn wait(
         &mut self,
         node: &str,
         mut ask: impl FnMut() -> Result<f64, String>,
-        mut rest: impl FnMut(),
+        mut rest: impl FnMut(Duration),
     ) -> Result<Vec<String>, String> {
         let mut told = Vec::new();
         loop {
@@ -88,12 +78,12 @@ impl Drive {
             }
             told.push(format!(
                 "{line}, under {AWAKE_MIB_S:.0}: rests {} s, {} of {}",
-                self.rest_s,
+                self.rest.as_secs(),
                 self.rests - self.left + 1,
                 self.rests
             ));
             self.left -= 1;
-            rest();
+            rest(self.rest);
         }
     }
 }
@@ -130,15 +120,21 @@ pub(crate) fn node_line(node: &str, fill: bool, infos: &[BTreeMap<String, String
 mod tests {
     use super::*;
 
-    /// `drive`'s tries before one node, over these rates: its lines, and how
-    /// often it rested.
-    fn tries(drive: &mut Drive, rates: &[f64]) -> (Vec<String>, u32) {
+    fn drive(args: &[&str]) -> Result<Drive, String> {
+        let args: Vec<String> = args.iter().map(|&arg| arg.to_owned()).collect();
+        let known = ["reference-box", "leg-idle-s", "drive-rests"];
+        Drive::of(&Flags::parse(&args, &["reference-box"], &known).expect("flags"))
+    }
+
+    /// `drive`'s tries before one node, over these rates: its lines, and the
+    /// seconds that it rested.
+    fn tries(drive: &mut Drive, rates: &[f64]) -> (Vec<String>, u64) {
         let (mut rates, mut rested) = (rates.iter(), 0);
         let told = drive
             .wait(
                 "n",
                 || rates.next().copied().ok_or("asked once too often".into()),
-                || rested += 1,
+                |rest| rested += rest.as_secs(),
             )
             .expect("each try has a rate");
         assert_eq!(rates.next(), None, "a rate was never asked for");
@@ -147,14 +143,14 @@ mod tests {
 
     #[test]
     fn a_node_waits_until_the_drive_is_awake() {
-        let mut drive = Drive { rest_s: 40, ..Drive::default() };
+        let mut drive = drive(&["--reference-box"]).expect("a drive");
         let (told, rested) = tries(&mut drive, &[1028.0]);
         assert_eq!(
             (told, rested),
             (vec!["drive before n: 1028 MiB/s over 32 MiB synced".into()], 0)
         );
         let (told, rested) = tries(&mut drive, &[41.0, 1027.0, 2056.0]);
-        assert_eq!(rested, 2);
+        assert_eq!(rested, 80);
         assert_eq!(
             told[0],
             "drive before n: 41 MiB/s over 32 MiB synced, under 1028: rests 40 s, 1 of 5"
@@ -165,17 +161,27 @@ mod tests {
 
     #[test]
     fn a_run_rests_so_often_and_then_boots_all_the_same() {
-        let mut drive = Drive::default();
-        let (told, rested) = tries(&mut drive, &[41.0; 6]);
-        assert_eq!((told.len(), rested), (6, 5));
+        let mut run = drive(&["--leg-idle-s", "7"]).expect("a drive");
+        let (told, rested) = tries(&mut run, &[41.0; 6]);
+        assert_eq!((told.len(), rested), (6, 35));
         assert!(
             told[5].ends_with("under 1028 with its 5 rests taken: it boots all the same"),
             "{told:?}"
         );
         // The next node of the run asks once and takes no rest of its own.
-        assert_eq!(tries(&mut drive, &[41.0]).1, 0);
-        let none = &mut Drive { rests: 0, left: 0, ..Drive::default() };
-        assert_eq!(tries(none, &[41.0]).1, 0);
+        assert_eq!(tries(&mut run, &[41.0]).1, 0);
+        // A part's later run has what the runs before it left.
+        let mut later = drive(&["--reference-box", "--drive-rests", "1"]).expect("a drive");
+        let (told, rested) = tries(&mut later, &[41.0; 2]);
+        assert_eq!(rested, 40);
+        assert!(told[1].ends_with("with its 1 rests taken: it boots all the same"), "{told:?}");
+        assert!(drive(&["--drive-rests", "many"]).is_err());
+    }
+
+    #[test]
+    fn a_run_that_named_no_drive_boots_no_node_on_it() {
+        let mut run = crate::gaterun::Measurements::owing(&[]);
+        assert_eq!(run.await_drive("/", "n"), Err("this run named no drive to ask".into()));
     }
 
     #[test]

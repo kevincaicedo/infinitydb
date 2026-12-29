@@ -976,7 +976,7 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
     let root_fstype = crate::gaterun::admit_device_root(flags, &data_root, reference_box)?;
     sweep_stale_row_dirs(&data_root);
     let mut m = Measurements::owing(&readers(flags));
-    m.drive = crate::drive::Drive::of(flags)?;
+    m.drive = Some(crate::drive::Drive::of(flags)?);
     m.note("generator scope: deterministic attribution fills measure memory, not capacity");
     if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");
