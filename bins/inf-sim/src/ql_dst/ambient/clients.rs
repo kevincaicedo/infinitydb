@@ -225,7 +225,7 @@ impl Reader {
     }
 
     /// A page whose stream lost its receiver once a byte was served closes its
-    /// connection (ADR-0229 D4), by a strike alone. The cursor sent is good on
+    /// connection (ADR-0249 D4), by a strike alone. The cursor sent is good on
     /// another.
     fn closed(&mut self, life: &mut Life, watch: &mut Watch, sent: u64) {
         if !life.conns[self.conn].closed(&life.node) {
