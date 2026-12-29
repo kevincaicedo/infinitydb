@@ -210,7 +210,11 @@ fn spawn_durable_loaded(
     extra: &[&str],
     label: &str,
 ) -> Result<ServerGuard, String> {
+    let dir = extra.iter().position(|&arg| arg == "--data-dir").and_then(|at| extra.get(at + 1));
     for attempt in 0..2 {
+        if let Some(dir) = dir {
+            m.await_drive(dir, label)?;
+        }
         let server = spawn_infinityd(infinityd, cells, extra)?;
         match wait_loaded(server.port, cells) {
             Ok(()) => {
@@ -351,6 +355,7 @@ fn pressure_leg(
         setup: use_press.clone(),
         ..Default::default()
     })?;
+    m.tell_node(&format!("pressure {label}"), true, &scrape_cells(server.port, cells)?);
 
     // VmRSS + live ckpt-buffer sampler (100 ms) across the whole mix.
     let stop = AtomicBool::new(false);
@@ -465,6 +470,7 @@ fn always_row(
 
     let (conns, pipeline) = if canary { (1, 1) } else { (64, 16) };
     let before = scrape_cells(server.port, cells)?;
+    m.tell_node("always row", false, &before);
     let (frames_0, iters_0) =
         (sum_field(&before, "log_frames_queued"), sum_field(&before, "raw_iterations"));
     let spec = LoadSpec {
@@ -625,6 +631,7 @@ fn everysec_row(
             ..Default::default()
         })?;
     }
+    m.tell_node("everysec row", true, &scrape_cells(server.port, cells)?);
 
     let spec_for = |ns: &[u8]| LoadSpec {
         port: server.port,
@@ -744,6 +751,7 @@ fn attribution_row(
         ..Default::default()
     })?;
     let infos = scrape_cells(server.port, cells)?;
+    m.tell_node("attribution row", true, &infos);
     let domains = attributed_bytes(&infos);
     let doc_domains = sum_field(&infos, "doc_resident_bytes")
         + sum_field(&infos, "doc_scratch_bytes")
@@ -968,6 +976,7 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
     let root_fstype = crate::gaterun::admit_device_root(flags, &data_root, reference_box)?;
     sweep_stale_row_dirs(&data_root);
     let mut m = Measurements::owing(&readers(flags));
+    m.drive = crate::drive::Drive::of(flags)?;
     m.note("generator scope: deterministic attribution fills measure memory, not capacity");
     if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");
