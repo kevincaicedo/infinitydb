@@ -236,7 +236,6 @@ impl FrameBuilder {
         reason = "bound: a record is >= 1 byte, so a count past u32::MAX is a frame past \
                   u32::MAX bytes, which finalize's frame_len refuses before it reads the count"
     )]
-    #[inline]
     pub fn append(&mut self, record: &RecordView<'_>) {
         assert!(!self.sealed, "append on a sealed frame (missing reset)");
         record.encode_into(&mut self.buf);

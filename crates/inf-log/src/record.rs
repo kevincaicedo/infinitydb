@@ -205,7 +205,6 @@ impl RecordView<'_> {
         clippy::arithmetic_side_effects,
         reason = "bound: a live record's body plus its ≤ 10-byte prefix fits the address space"
     )]
-    #[inline]
     pub fn encoded_len(&self) -> usize {
         let body = self.body_len();
         varint_len(body as u64) + body
@@ -215,7 +214,6 @@ impl RecordView<'_> {
         clippy::arithmetic_side_effects,
         reason = "bound: live slice lengths plus ≤ 10-byte varints fit the address space"
     )]
-    #[inline]
     fn body_len(&self) -> usize {
         // type + flags = 2 bytes, then per-variant fields.
         2 + match *self {
@@ -260,7 +258,6 @@ impl RecordView<'_> {
 
     /// Append the canonical encoding to `out`. Writes straight into the
     /// caller's staging memory — no intermediate buffer (M2-S01 task).
-    #[inline]
     pub fn encode_into(&self, out: &mut Vec<u8>) {
         varint::encode_u64(self.body_len() as u64, out);
         match *self {
