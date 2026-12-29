@@ -338,6 +338,30 @@ fn a_write_that_waits_for_room_reads_its_record_once() {
     rig.finish();
 }
 
+/// A `SET` whose answer is the old value stays on its pump, and one that waited
+/// for room after its read answers that value: it reads it again, since what a
+/// write keeps over a wait is the record's place.
+#[test]
+fn a_set_that_answers_the_old_value_answers_it_after_a_wait_for_room() {
+    let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
+    let cold = cold_keys(&mut rig, 2, "cold", 1);
+    let writer = rig.users(ORIGIN, 1)[0];
+    rig.withhold(Some(|_: &Path| true), Some(is_tier_file));
+    let filled = fill_the_staging(&mut rig);
+    rig.send(writer, &[b"SET", &cold[0], &[b'n'; 3000], b"GET"]);
+    rig.settle();
+    assert_eq!(lanes(&rig), (0, 0), "a write that asks left its pump");
+    rig.withhold(Some(|_: &Path| true), None);
+    rig.settle();
+    assert_eq!(rig.clients[writer].owed, 1, "VACUOUS: the staging had room");
+    rig.withhold(None, None);
+    rig.drain();
+    assert_eq!(rig.replies(writer), [bulk(b"old")], "old-value-lost");
+    filled.iter().for_each(|&writer| assert_eq!(rig.replies(writer), [OK]));
+    assert_eq!(rig.call(writer, &[b"GET", &cold[0]]), bulk(&[b'n'; 3000]));
+    rig.finish();
+}
+
 /// Writes of the owner's own cell, which stand on no pump, until not one byte
 /// more finds room. The device withholds every barrier. The writers, one write
 /// each.
