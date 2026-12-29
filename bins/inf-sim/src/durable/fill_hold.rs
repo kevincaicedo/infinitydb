@@ -204,13 +204,14 @@ fn a_frame_a_writer_waits_to_drain_is_not_held_for_fill() {
 /// the first frame was held (`hold-unengaged`), and the document was refused for it.
 fn a_document_refused_for_a_held_frame(io_mode: SegmentIoMode) {
     let mut quiet = boot(io_mode);
+    let mut docs = client(&mut quiet, b"docs", b"everysec", &[]);
     let mut tick = client(&mut quiet, b"tick", b"everysec", &[]);
     let held = append(&mut quiet, &mut tick, 8 << 10);
     assert_eq!(held.fill_hold_open, 1, "VACUOUS hold-unengaged: no everysec frame is held");
     let len = usize::try_from(held.staging_capacity_bytes).expect("fits usize") - (4 << 10);
     let text = [b"\"", &vec![b'd'; len][..], b"\""].concat();
     let set: &[&[u8]] = &[b"JSON.SET", b"d", b"$", &text];
-    let refused = quiet.call(&mut tick, set, "JSON.SET");
+    let refused = quiet.call(&mut docs, set, "JSON.SET");
     assert!(refused.starts_with(b"-BUSY"), "VACUOUS document-unrefused: {refused:?}");
     for _ in 0..SETTLE_STEPS {
         quiet.step();
@@ -219,7 +220,7 @@ fn a_document_refused_for_a_held_frame(io_mode: SegmentIoMode) {
         stats(&quiet).frames_queued > held.frames_queued,
         "refused-document-held: the frame a document was refused for is held for fill"
     );
-    assert_eq!(quiet.call(&mut tick, set, "JSON.SET again"), b"+OK\r\n");
+    assert_eq!(quiet.call(&mut docs, set, "JSON.SET again"), b"+OK\r\n");
 }
 
 #[test]
