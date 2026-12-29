@@ -326,9 +326,9 @@ fn a_document_near_the_buffers_size_is_logged_whole_only_where_it_fits() {
 }
 
 /// `{V}`: an existing value, longer than any slack of an estimate.
-const VALUE: [u8; 40_000] = [b'v'; 40_000];
+static VALUE: [u8; 40_000] = [b'v'; 40_000];
 /// `{A}`: an argument.
-const ARGUMENT: [u8; 30_000] = [b'a'; 30_000];
+static ARGUMENT: [u8; 30_000] = [b'a'; 30_000];
 /// Members of `{D}`: an operand is written at each, so an edit's image grows
 /// by many times what its arguments charge.
 const MEMBERS: usize = 200;
