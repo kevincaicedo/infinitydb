@@ -184,7 +184,7 @@ fn a_need_above_the_tail_is_left_by_nobody() {
         assert!(rig.set_waiting(key, 1_000).is_ok());
         key += 1;
     }
-    rig.idle();
+    rig.idle_cold();
     let need = rig.set(1_000, long).expect_err("past the ring's top").expect("a need");
     let tail = rig.table.space().tail();
     assert!(need > tail, "VACUOUS: {need:?} is not above {tail:?}");
@@ -192,7 +192,7 @@ fn a_need_above_the_tail_is_left_by_nobody() {
     while rig.table.space().tail() < need {
         assert!(rig.set_waiting(key, 100).is_ok());
         key += 1;
-        rig.idle();
+        rig.idle_cold();
     }
     let after = rig.table.need_counters();
     assert!(key > 40, "engagement: {key} writes");
@@ -244,19 +244,19 @@ fn a_move_whose_need_is_above_the_tail_waits_for_the_tail() {
     rig.table.set_compaction_config(CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 30 });
     assert!(rig.set_waiting(0, long).is_ok(), "half the ring");
     rig.pages_to(1, 11);
-    rig.idle();
+    rig.idle_cold();
     assert!(rig.compact_turn().expect("the long record's file").stalled, "past the ring's top");
     let before = rig.stall_seals();
     for page in 12..15 {
         rig.pages_to(100 * page, u64::from(page));
-        rig.idle();
+        rig.idle_cold();
         assert!(rig.compact_turn().is_none(), "it reads again with the tail at page {page}");
     }
     assert_eq!(rig.stall_seals(), before, "a file is sealed for a need nobody can meet");
     rig.pages_to(1_500, 15);
     assert!(rig.compact_turn().expect("the tail is there").stalled, "its need is the tail");
     assert!(rig.compact_turn().is_none(), "it waits for the head now");
-    rig.idle();
+    rig.idle_cold();
     assert!(rig.compact_turn().expect("the head is there").relocated > 0);
     assert_eq!(rig.reads, 3);
 }
@@ -272,7 +272,7 @@ fn a_wait_ends_with_the_record_it_was_for() {
     rig.table.set_compaction_config(CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 30 });
     assert!(rig.set_waiting(0, long).is_ok(), "half the ring");
     rig.pages_to(1, 11);
-    rig.idle();
+    rig.idle_cold();
     assert!(rig.compact_turn().expect("the long record's file").stalled, "past the ring's top");
     assert!(rig.compact_turn().is_none(), "VACUOUS: it does not wait");
     rig.delete_cold(0, long);
@@ -301,8 +301,8 @@ fn a_waiting_move_is_let_go_by_a_new_budget_and_by_its_files_end() {
         if rig.flush.sealed().is_empty() {
             // No record met the ring's top or stood on a need: a commit seals.
             rig.commit_seal(1);
-            rig.idle();
         }
+        rig.idle_cold();
         while rig.set(1_000 + rig.table.len() as u32, len).is_ok() {}
         while !rig.compact_turn().expect("VACUOUS: nothing to move").stalled {}
         assert!(rig.compact_turn().is_none(), "it waits");
@@ -343,7 +343,7 @@ fn copy_forward_is_offered_no_file_before_its_seal_and_its_release() {
     for key in 0..20 {
         rig.set(key, 1_000).expect("fits");
     }
-    rig.idle();
+    rig.idle_cold();
     let first = format!("{:0width$}", 0, width = MAX_KEY_LEN).into_bytes();
     let hash = rig.hasher.hash(&first);
     let TieredLookup::Cold(addr) = rig.table.lookup(&first, hash, &[]) else { panic!("cold") };
@@ -373,7 +373,7 @@ fn copy_forward_is_offered_no_file_before_its_seal_and_its_release() {
     }
     assert!(end(&rig) > rig.table.space().head(), "VACUOUS: nothing of it is left in RAM");
     assert_eq!(offered(&mut rig), [false; 2], "its last record is in RAM");
-    rig.idle();
+    rig.idle_cold();
     assert_eq!(offered(&mut rig), [true; 2]);
 }
 
@@ -389,7 +389,7 @@ fn a_stalls_seal_leaves_a_commit_the_files_its_walk_counted() {
     for key in 0..4 {
         assert!(rig.set_waiting(key, long / 2).is_ok());
     }
-    rig.idle();
+    rig.idle_cold();
     let watermark = rig.table.begin_ckpt_walk(1);
     let begun = rig.flush.sealed().len() + usize::from(rig.flush.active().is_some());
     // Writes refused room under the pin leave their needs: files are sealed
@@ -620,11 +620,11 @@ fn asked_beside_one_dead_page(pages: u32, sealed: bool, marked: bool, room: u64)
             break;
         }
         rig.set_waiting(key, len).expect("it has room");
-        rig.idle();
+        rig.idle_cold();
     }
     if sealed {
         rig.commit_seal(1);
-        rig.idle();
+        rig.idle_cold();
     }
     let dead = LogicalAddr::from_raw(PAGE).expect("in range");
     rig.delete_at(1, dead, len);

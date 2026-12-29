@@ -59,17 +59,27 @@ fn a_long_write_finds_room_under_a_budget_that_is_not_full() {
     assert!(rig.table.space().head().to_raw() > 0, "VACUOUS: no need was left");
 }
 
-/// Dead files the budget would hold are given back once the disk is pressed.
+/// A pressed disk has the head follow the flush, and so has a device that refused a
+/// round: compaction takes a file that lies wholly below the head, so one that the
+/// budget holds would keep its dead bytes.
 #[test]
 fn a_pressed_disk_takes_the_files_the_budget_would_hold() {
-    let mut rig = Rig::new(WINDOW, 250);
-    rig.pages_to(0, LOW);
+    let held = || {
+        let mut rig = Rig::new(WINDOW, 250);
+        rig.pages_to(0, LOW);
+        rig.idle();
+        assert_eq!(rig.table.release_if_due(rig.flush.disk_bytes()), 0, "VACUOUS: it is due");
+        assert_eq!(rig.table.space().head().to_raw(), 0, "VACUOUS: the head moved before");
+        rig
+    };
+    let mut rig = held();
+    rig.table.set_disk_budget(rig.flush.disk_bytes());
     rig.idle();
-    rig.commit_seal(1);
-    let file = rig.table.live_set().files()[0].clone();
-    assert_eq!(rig.table.space().head().to_raw(), 0, "VACUOUS: the head moved before");
-    rig.table.set_disk_budget(rig.gross() + PAGE);
-    rig.idle();
-    let head = rig.table.space().head().to_raw();
-    assert!(head >= file.dead_bytes.max(PAGE), "the head stands at {head} on a pressed disk");
+    let space = rig.table.space();
+    assert_eq!(space.head(), space.flushed(), "the head stands on a pressed disk");
+
+    let mut rig = held();
+    rig.table.note_flush_device_full();
+    let released = rig.table.release_if_due(rig.flush.disk_bytes());
+    assert!(released > 0, "the head stands on a full device");
 }

@@ -128,6 +128,13 @@ impl Rig {
         turns
     }
 
+    /// [`idle`](Self::idle), then lets all that is flushed go, as under pressure:
+    /// what the budget would hold is cold.
+    pub fn idle_cold(&mut self) {
+        self.idle();
+        while self.table.release_slice() > 0 {}
+    }
+
     /// One `SET` of a new key: its address, or the address a refused one
     /// waits for.
     pub fn set(&mut self, key: u32, len: usize) -> Result<LogicalAddr, Option<LogicalAddr>> {
