@@ -2678,23 +2678,21 @@ mod tests {
         };
         let store_read =
             counted(&mut || assert!(store.json_get(b"d", now).is_ok_and(|read| read.is_some())));
-        // What the command `name` keeps to answer `text` for `paths`.
-        let mut kept = |name: &str, paths: &[&str], text: &str| {
-            let mut argv = vec![name.as_bytes(), b"d"];
-            argv.extend(paths.iter().map(|path| path.as_bytes()));
+        // What a command keeps to answer `text`, in an array of `header`.
+        let mut kept = |argv: &[&[u8]], header: Option<usize>, text: &str| {
             let mut bare = Vec::new();
             let written = counted(&mut || {
                 let mut out = inf_wire::ReplyStream::new(Vec::new());
                 let mut writer = RespWriter::new(out.open(), Protocol::Resp2);
-                if name == "JSON.MGET" {
-                    writer.array_header(1);
+                if let Some(count) = header {
+                    writer.array_header(count);
                 }
                 writer.bulk_patched(|out| out.extend_from_slice(text.as_bytes()));
                 bare = out.into_vec();
             });
             // The first run compiles the path into the cache.
-            assert_eq!(run(&argv, &mut store, &cx, now), bare, "{name} {paths:?}");
-            let run = counted(&mut || drop(run(&argv, &mut store, &cx, now)));
+            assert_eq!(run(argv, &mut store, &cx, now), bare, "{text}");
+            let run = counted(&mut || drop(run(argv, &mut store, &cx, now)));
             run - written - store_read
         };
         for (path, text) in [
@@ -2703,12 +2701,14 @@ mod tests {
             (".a[-1]", "2"),
             ("$.none", "[]"),
         ] {
-            for name in ["JSON.GET", "JSON.MGET"] {
-                assert_eq!(kept(name, &[path], text), 0, "{name} {path}");
-            }
+            let at = path.as_bytes();
+            assert_eq!(kept(&[b"JSON.GET", b"d", at], None, text), 0, "JSON.GET {path}");
+            assert_eq!(kept(&[b"JSON.MGET", b"d", at], Some(1), text), 0, "JSON.MGET {path}");
         }
-        assert!(kept("JSON.GET", &["$.n", "$.none"], r#"{"$.n":[7],"$.none":[]}"#) > 0);
-        assert!(kept("JSON.GET", &["$.*.p"], "[]") > 0, "a wildcard");
+        let two = [b"JSON.GET", b"d".as_slice(), b"$.n", b"$.none"];
+        let both = r#"{"$.n":[7],"$.none":[]}"#;
+        assert!(kept(&two, None, both) > 0, "several paths");
+        assert!(kept(&[b"JSON.GET", b"d", b"$.*.p"], None, "[]") > 0, "a wildcard");
     }
 
     /// ADR-0246 I2 at a command's path list: unless a filter path repeats,
