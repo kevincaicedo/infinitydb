@@ -24,10 +24,10 @@ use core::ops::ControlFlow;
 use crate::cursor::{MatchArr, MatchArrIter, MatchObj, MatchObjIter, MatchValue};
 use crate::limits::{ENTRY_COMPARE_BYTES, PATH_WALK_ENTRIES_MAX};
 
-use super::PathProgram;
 use super::program::{
     FilterPath, Op, SimpleStep, SimpleSteps, SinglePath, filter_operand, read_op,
 };
+use super::{ClassedPath, PathProgram};
 
 /// Evaluation bounds (ADR-0217 D6). `max_matches` is a product limit
 /// (documented at S22): the pathological `$..*` over a 16 MiB document
@@ -761,23 +761,51 @@ impl<'a> ProgramView<'a> {
 
 /// A read's evaluation: each match's value, every selection charged to the
 /// command's `meter` (ADR-0217 D3, D6). A path of one value is read by its
-/// hops ([`SinglePath::read`]), any other by the frame walk.
+/// hops ([`SinglePath::read`]), any other by the frame walk. The class is
+/// read off the program here; an owner that evaluates one program many times
+/// keeps it ([`ClassedPath::eval`]).
 pub fn eval<'a>(
     program: &PathProgram,
     root: MatchValue<'a>,
     limits: &EvalLimits,
     meter: &mut EntryMeter,
 ) -> Result<Evaluation<'a>, EvalError> {
-    let Some(steps) = program.simple_steps() else {
-        return eval_frames(program, root, limits, meter);
-    };
+    match program.simple_steps() {
+        Some(steps) => eval_single(&SinglePath { steps }, root, limits, meter),
+        None => eval_frames(program, root, limits, meter),
+    }
+}
+
+impl ClassedPath {
+    /// [`eval`] by the class this path keeps: its program is not read for it.
+    pub fn eval<'a>(
+        &self,
+        root: MatchValue<'a>,
+        limits: &EvalLimits,
+        meter: &mut EntryMeter,
+    ) -> Result<Evaluation<'a>, EvalError> {
+        match self.single() {
+            Some(single) => eval_single(&single, root, limits, meter),
+            None => eval_frames(self.program(), root, limits, meter),
+        }
+    }
+}
+
+/// The read by hops, its one match under the caller's cap.
+#[inline]
+fn eval_single<'a>(
+    single: &SinglePath<'_>,
+    root: MatchValue<'a>,
+    limits: &EvalLimits,
+    meter: &mut EntryMeter,
+) -> Result<Evaluation<'a>, EvalError> {
     #[cfg(debug_assertions)]
     #[allow(clippy::disallowed_methods, reason = "meter: the debug re-run's own (ADR-0217 D6)")]
     let mut scratch = meter.scratch();
-    let read = SinglePath { steps }.read(root, meter);
+    let read = single.read(root, meter);
     #[cfg(debug_assertions)]
-    if let Some(steps) = program.simple_steps() {
-        let again = SinglePath { steps }.read(root, &mut scratch);
+    {
+        let again = single.read(root, &mut scratch);
         debug_assert_eq!(meter.left, scratch.left, "a re-run spends what the first run spent");
         match (&read, &again) {
             (Ok(value), Ok(twin)) => assert_same_values(value.as_slice(), twin.as_slice()),
@@ -1142,12 +1170,12 @@ impl SinglePath<'_> {
     /// match, its charge and its stop, with no frame and no list. No match
     /// cap applies; a caller that has one holds it.
     pub fn read<'a>(
-        self,
+        &self,
         root: MatchValue<'a>,
         meter: &mut EntryMeter,
     ) -> Result<Option<MatchValue<'a>>, EvalError> {
         let mut node = root;
-        for step in self.steps {
+        for step in self.steps.clone() {
             let before = meter.left;
             let child = hop(step, node, meter);
             // The planted canary reads every entry free.

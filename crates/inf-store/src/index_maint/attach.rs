@@ -148,7 +148,7 @@ pub(crate) enum WalkEnd {
 pub(crate) struct ServingIndex<'t> {
     pub(crate) tree: &'t IndexTree,
     pub(crate) key_type: IndexKeyType,
-    pub(crate) program: &'t PathProgram,
+    pub(crate) program: &'t ClassedPath,
 }
 
 /// One attached index: the maintenance-facing copy of its registry entry
@@ -389,7 +389,7 @@ impl AttachTable {
         Some(Ok(ServingIndex {
             tree: &entry.tree,
             key_type: entry.key_type,
-            program: entry.program.program(),
+            program: &entry.program,
         }))
     }
 
