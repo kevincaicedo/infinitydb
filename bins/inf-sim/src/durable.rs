@@ -59,6 +59,8 @@ use crate::resp::reply_len;
 use crate::root_judge::trace::{StepFacts, TraceWriter};
 pub(crate) use boot_shape::BootShape;
 
+#[cfg(test)]
+mod admit_keys;
 mod audit;
 mod boot_shape;
 #[cfg(test)]

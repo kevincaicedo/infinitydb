@@ -78,20 +78,25 @@ impl Quiet {
     /// cells waking at most `wakes` acks between two LOG steps.
     pub(super) fn boot_with(options: QuietBoot) -> Quiet {
         let QuietBoot { seed, cells, spin_iters, watched, wakes } = options;
-        assert!(watched < cells, "the watched cell is on the node");
-        let clock = Rc::new(VirtualClock::new(Nanos(1)));
-        let disk = build_disk(seed, Some(&StallConfig::write_reorder()));
         let scenario = DurableScenario {
             cells,
             spin_iters,
             ack_wakes_per_turn: wakes,
             ..DurableScenario::m2_durable(seed)
         };
+        Quiet::boot_scenario(&scenario, watched)
+    }
+
+    /// Boots the node of `scenario` and watches cell `watched`.
+    pub(super) fn boot_scenario(scenario: &DurableScenario, watched: u16) -> Quiet {
+        assert!(watched < scenario.cells, "the watched cell is on the node");
+        let clock = Rc::new(VirtualClock::new(Nanos(1)));
+        let disk = build_disk(scenario.seed, Some(&StallConfig::write_reorder()));
         let observer = TraceObserver::default();
-        let node = boot(&scenario, PathBuf::from("node"), &disk, &clock, &observer).expect("boot");
+        let node = boot(scenario, PathBuf::from("node"), &disk, &clock, &observer).expect("boot");
         let mut quiet = Quiet {
             node,
-            rng: SplitMix64::new(seed),
+            rng: SplitMix64::new(scenario.seed),
             clock,
             disk,
             step_ns_max: scenario.step_ns_max,
