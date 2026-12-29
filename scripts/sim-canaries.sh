@@ -1322,6 +1322,24 @@ ordered_rows=(
   # (ADR-0223 D15). Planted, the walking index is measured alone, and the second build converges:
   # the schedule's store then holds a document its converged indexes cannot hold together.
   "inf_canary_alias_members_share_walk crate-test inf-store test:index_maint_meter an_alias_member_measures_on_its_own_meter an alias member's diff walk shared the key's meter"
+  # m45-ambient's own nine. A refusal whose strike is credited to no span has no cause; an answered
+  # write taken as never sent is not what a boot reads; an arm's seed drawn from a count of the
+  # process makes a seed's second run another run; and a storm with nothing armed is right in every
+  # reply and tree, which only the shard's counts of strikes see, a stopping point's among them.
+  # One cell applies the `CREATE` or the `REBUILD` that another refused, by the plane's entries for a
+  # test host; a refused write is answered as an applied one; and a trip is read one step early, so
+  # the index it stopped has a cause in the round and none in its own step. A strike credited to two
+  # effects is the unit test's: a sound engine never asks one twice.
+  "inf_canary_ambient_blames_nothing m45-ambient amb-line: --sweep 8 --seed 0xD5EE0000"
+  "inf_canary_ambient_cause_outlives m45-ambient amb-cause: --sweep 8 --seed 0xD5EE0000"
+  "inf_canary_ambient_forgets_ack m45-ambient amb-kept: --sweep 16 --seed 0xD5EE0000"
+  "inf_canary_ambient_refusal_reads_ok m45-ambient amb-line: --sweep 8 --seed 0xD5EE0000"
+  "inf_canary_ambient_refused_applies m45-ambient amb-catalog: --sweep 8 --seed 0xD5EE0000"
+  "inf_canary_ambient_refused_rebuilds m45-ambient amb-catalog: --sweep 16 --seed 0xD5EE0000"
+  "inf_canary_ambient_reseeds m45-ambient determinism: --sweep 8 --seed 0xD5EE0000"
+  "inf_canary_ambient_spends_nothing crate-test inf-sim/dst lib a_strike_is_the_cause_of_one_effect a second refusal by one strike"
+  "inf_canary_ambient_vacuous m45-ambient amb-struck-idx_reserve_refuse --sweep 100 --seed 0xD5EE0000"
+  "inf_canary_ambient_vacuous m45-ambient amb-struck-catalog_cut_after_swap --sweep 100 --seed 0xD5EE0000"
   # A cell's wall anchor is the Unix time of its clock's origin, whatever the setup spends
   # between the two reads (ADR-0111 D2). Planted, the wait is not counted.
   "inf_canary_anchor_wait_uncounted crate-test infinityd bin a_wait_between_the_clock_and_its_anchor_moves_no_wall_time a cell's wall time is Unix time"
@@ -1432,6 +1450,8 @@ ordered_rows=(
   # The schedule property arms the build's point for one JSON.SET: where it fires, the write
   # stands and the build parks for its shortage. Planted, the property sees the refusal.
   "inf_canary_building_shortage_refuses crate-test inf-store test:index_maint_schedule a_schedule_keeps_every_index_state_judged the write refused for the build's scratch"
+  # Planted under strikes at random, a write is refused by a point of the build's alone.
+  "inf_canary_building_shortage_refuses m45-ambient amb-line: --sweep 96 --seed 0xD5EE0000"
   # The building index's stop at step 1 is its own: noted, and parked where a key changed
   # (ADR-0223 D17). Planted, it sweeps the participating set, and the holder is vetoed.
   "inf_canary_building_stop_is_the_set crate-test inf-store test:index_maint_meter a_later_index_is_measured_last_and_stops_alone holder vetoed by a building index's stop"
@@ -1708,10 +1728,12 @@ ordered_rows=(
   # The same plant under m45-ddl's three cuts: each boot's copies are compared with the documents.
   "inf_canary_ddl_boot_trusts_ready m45-ddl tree-truth:"
   # ADR-0227 D21 rule 1: a mark's park names the marking cell. Planted, the reading cell.
+  "inf_canary_ddl_cause_names_reader m45-ambient amb-cause: --sweep 16 --seed 0xD5EE0000"
   "inf_canary_ddl_cause_names_reader m45-ddl park-cause:"
   # ADR-0216 D6: a degrade of a converged tree asks the node-wide rebuild.
   # Planted, it asks nothing, and the vetoed copy waits for an operator.
   "inf_canary_ddl_degrade_asks_nothing crate-test inf-store test:index_maint_meter a_degrade_of_a_converged_copy_asks_the_rebuild_and_withdraws_its_word a degrade of a converged tree asks the rebuild"
+  "inf_canary_ddl_degrade_asks_nothing m45-ambient ql-stall: --sweep 32 --seed 0xD5EE0000"
   # ADR-0216 D9: a DROP's validate leg reserves its reclaim slot. Planted, a
   # full queue passes the leg and meets the apply after the catalog's swap.
   "inf_canary_ddl_drop_ignores_full_queue crate-test inf-store lib a_drop_finds_the_reclaim_queue_full_in_its_validate_leg a full queue refuses the validate leg"
@@ -1741,6 +1763,7 @@ ordered_rows=(
   # M4.5-S10 K8: `INF.IDX LIST` is a node fold. The fold answers
   # from its own cell alone, so a peer's declaration is missing from it.
   "inf_canary_ddl_list_one_cell crate-test infinityd test:index_ddl create_reaches_ready_on_every_cell_and_list_folds_them every cell holds the declaration"
+  "inf_canary_ddl_list_one_cell m45-ambient amb-catalog: --sweep 8 --seed 0xD5EE0000"
   # ADR-0227 D21 rule 5 across a power cut, judged by the durable plane's own watermark: META
   # reads Ready while a copy's walk end is not durable. Planted, the tick hands the keyspace its
   # last staged seq as the watermark, so the word stands before the log's sync.
@@ -1779,6 +1802,7 @@ ordered_rows=(
   # ADR-0216 D3: a refused program's release fan ends every cell's reservation.
   # Planted, it leaves the origin's.
   "inf_canary_ddl_release_skips_cell m45-ddl reservation-ends:"
+  "inf_canary_ddl_release_skips_cell m45-ambient amb-rest: --sweep 96 --seed 0xD5EE0000"
   # ADR-0227 D21 rule 2: a copy that has read Ready stops alone and marks
   # nothing. Planted, the reporter ignores its bit.
   "inf_canary_ddl_reporter_ignores_bit crate-test inf-store test:index_maint_meter a_copy_that_read_ready_stops_alone_and_marks_nothing a copy that has read Ready marks nothing"
@@ -1844,6 +1868,7 @@ ordered_rows=(
   # A document's rows leave its trees with it, at an expiry, an eviction or a delete. Planted, a
   # death keeps every second row, which no bracket's plant reaches.
   "inf_canary_death_skips_delete m45-index-equiv equiv-tree: --sweep 96 --seed 0xD5EE0000"
+  "inf_canary_death_skips_delete m45-ambient amb-tree: --sweep 96 --seed 0xD5EE0000"
   # A death takes its rows and leaves every tree served. Planted, it stops them all, and the
   # walk that follows rebuilds each right: no comparison of trees reads the loss.
   "inf_canary_death_stops_trees m45-index-equiv equiv-rebuilt: --sweep 96 --seed 0xD5EE0000"
@@ -2181,6 +2206,7 @@ ordered_rows=(
   "inf_canary_idx_accepts_not_next crate-test inf-store test:index_book a_delta_names_the_counters_next_or_is_refused writer.next_only"
   # A declaration delta's verdict is answered before its META swap returns (ADR-0189 D2).
   "inf_canary_idx_answer_before_swap crate-test inf-server lib a_verdict_is_answered_over_a_durable_payload writer.ack_after_swap"
+  "inf_canary_idx_answer_before_swap m45-ambient amb-landing: --sweep 16 --seed 0xD5EE0100"
   # A readiness delta over a Declared record is dropped (ADR-0216 D20).
   "inf_canary_idx_backfilling_only crate-test inf-store test:index_book readiness_is_applied_from_declared_and_from_backfilling writer.readiness_outcome"
   # A boot reads the index counters back from the records: a retired pair is issued again.
@@ -2424,6 +2450,7 @@ ordered_rows=(
   # bracket keeps every second one: a served tree holds rows of no document.
   "inf_canary_maint_skips_delete m45-ddl-cut tree-truth: --sweep 96 --seed 0xD5EE0000"
   "inf_canary_maint_skips_delete m45-index-equiv equiv-tree: --sweep 96 --seed 0xD5EE0000"
+  "inf_canary_maint_skips_delete m45-ambient amb-cause: --sweep 96 --seed 0xD5EE0000"
   # The list ends at the durable watermark's segment (ADR-0221 D5). Planted, it runs through
   # the active one, whose name a cut can take.
   "inf_canary_manifest_lists_active crate-test inf-sim lib a_manifest_lists_the_durable_log the boot refused the list"
@@ -3227,6 +3254,7 @@ ordered_rows=(
   # Only an index served by every cell answers a page. Planted, the compiler and each leg's two
   # gates take an index in any state: a boot's walk serves what it has not walked.
   "inf_canary_ql_serves_unready m45-index-equiv equiv-unready: --sweep 96 --seed 0xD5EE0000"
+  "inf_canary_ql_serves_unready m45-ambient ql-untouched: --sweep 96 --seed 0xD5EE0000"
   # ADR-0238 D5.2: the compiler and the statement cache share one size gate, its ceiling held
   # whatever cap a caller passes. Planted, the caller's cap alone, and a text past the ceiling
   # compiles under no lowered cap.

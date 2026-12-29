@@ -15,6 +15,13 @@ pub(crate) struct Fields {
     pub(crate) seed: u64,
 }
 
+impl Fields {
+    /// The byte the pad repeats.
+    pub(crate) fn pad_byte(&self) -> u8 {
+        b'a' + (self.seed % 26) as u8
+    }
+}
+
 /// What a statement's access step reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Access {
@@ -24,6 +31,8 @@ pub(crate) enum Access {
     Path { lo: i64, hi: i64 },
     /// `FROM ns WHERE $key = 'pk'`.
     Point { pk: Vec<u8> },
+    /// `FROM ns.by_x WHERE x = '<byte, len times>'`: the pads of one text.
+    Text { byte: u8, len: u32 },
     /// `FROM ns.SCAN`: every document, in no order the client may assume.
     Scan,
 }
@@ -76,6 +85,11 @@ impl Statement {
                 conditions.push(format!("$key = '{}'", String::from_utf8_lossy(pk)));
                 ns.to_owned()
             }
+            Access::Text { byte, len } => {
+                let text = char::from(*byte).to_string().repeat(*len as usize);
+                conditions.push(format!("x = '{text}'"));
+                format!("{ns}.{index}")
+            }
             Access::Scan => format!("{ns}.SCAN"),
         };
         match self.residual {
@@ -101,6 +115,7 @@ impl Statement {
             Access::Named { lo, hi } => *lo <= fields.p && fields.p < *hi,
             Access::Path { lo, hi } => *lo <= fields.p && fields.p <= *hi,
             Access::Point { pk: want } => want.as_slice() == pk,
+            Access::Text { byte, len } => fields.pad_byte() == *byte && fields.pad == *len,
             Access::Scan => true,
         };
         let residual = match self.residual {
@@ -111,13 +126,13 @@ impl Statement {
         in_access && residual
     }
 
-    /// Whether the statement pages in index order: an index range does, a
-    /// point holds one item and `.SCAN` pages in no order a client may
-    /// assume.
+    /// Whether the statement's items rise in `p`: a range of `p` does, a
+    /// point holds one item, a text's items are in their references' order
+    /// and `.SCAN` pages in no order a client may assume.
     pub(crate) fn ordered(&self) -> bool {
         match self.access {
             Access::Named { .. } | Access::Path { .. } => true,
-            Access::Point { .. } | Access::Scan => false,
+            Access::Point { .. } | Access::Text { .. } | Access::Scan => false,
         }
     }
 
@@ -133,11 +148,10 @@ impl Statement {
 /// The text of the document `stamp` names: generated again from its fields to
 /// compare with the bytes a page served.
 pub(crate) fn document(stamp: u64, fields: &Fields) -> Vec<u8> {
-    let pad_byte = b'a' + (fields.seed % 26) as u8;
     let mut text =
         format!(r#"{{"p":{},"t":"{}","v":{stamp},"x":""#, fields.p, char::from(fields.t))
             .into_bytes();
-    text.resize(text.len() + fields.pad as usize, pad_byte);
+    text.resize(text.len() + fields.pad as usize, fields.pad_byte());
     text.extend_from_slice(br#""}"#);
     text
 }
@@ -186,6 +200,9 @@ mod tests {
         assert_eq!(point.text(), b"SELECT * FROM qs WHERE $key = 'd:1' AND t = 'c'");
         let scan = Statement { access: Access::Scan, residual: Residual::None, ..point };
         assert_eq!(scan.text(), b"SELECT * FROM qs.SCAN");
+        let access = Access::Text { byte: b'c', len: 3 };
+        let text = Statement { index: "by_x", access, ..scan };
+        assert_eq!(text.text(), b"SELECT * FROM qs.by_x WHERE x = 'ccc'");
     }
 
     #[test]
@@ -200,6 +217,12 @@ mod tests {
         let differs = range(Projection::Count, Residual::Differs(b'b'), None);
         assert!(!differs.satisfies(b"k", &fields(12, b'b')));
         assert!(differs.satisfies(b"k", &fields(12, b'z')));
+        let access = Access::Text { byte: b'c', len: 3 };
+        let text = Statement { access, residual: Residual::None, ..differs };
+        let pad = |pad, seed| Fields { p: 1, t: b'a', pad, seed };
+        assert!(text.satisfies(b"k", &pad(3, 2)));
+        assert!(!text.satisfies(b"k", &pad(4, 2)));
+        assert!(!text.satisfies(b"k", &pad(3, 3)));
     }
 
     #[test]

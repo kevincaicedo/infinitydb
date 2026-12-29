@@ -227,6 +227,14 @@ dispatch-sweep seeds="200" base="0x0258D300":
 equiv-sweep seeds="10000" base="0xA1510000":
     ./scripts/run-sweep.sh m45-index-equiv {{seeds}} {{base}}
 
+# The index commands while the fault points on their paths strike at random,
+# swept: a refusal needs a strike in its own span, each tree is what its cell's
+# documents derive. A shard is red where a point never struck in 100 seeds, or in
+# 1,000 never under a command its row names: so two shards, not eight. Usage:
+#   just ambient-sweep [seeds] [base]
+ambient-sweep seeds="2000" base="0xA3B10000":
+    INF_SWEEP_SHARDS=2 ./scripts/run-sweep.sh m45-ambient {{seeds}} {{base}}
+
 # M4.5-S36 device-budget sweep (ADR-0088 D8): the m2 durable shape under
 # a tight budget model over a bandwidth-modeled disk — the accounting
 # identity, the rate bound, engagement, progress, the foreground bound,

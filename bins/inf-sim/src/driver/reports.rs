@@ -4,12 +4,12 @@
 
 use super::{SeedReport, SimSeconds, Verdict, Violations};
 use crate::{
-    BackfillReport, BootStormReport, CapacityReport, ColdStormReport, CombinedReport, DdlReport,
-    DiskfullReport, DurableReport, EquivReport, EverysecSlowDiskReport, ExtentWindowReport,
-    NsCreateWindowReport, NsDdlRaceReport, NsDropWindowReport, NsLifetimesReport, PressureReport,
-    PushOrderReport, QlReport, RecoveryReport, ReplyAccountReport, ReplyKeepReport,
-    ReplyRetainedReport, RequestBytesReport, ScanPaceReport, SidecarReport, SimReport, SteelReport,
-    TieredNodeReport, WakeReport,
+    AmbientReport, BackfillReport, BootStormReport, CapacityReport, ColdStormReport,
+    CombinedReport, DdlReport, DiskfullReport, DurableReport, EquivReport, EverysecSlowDiskReport,
+    ExtentWindowReport, NsCreateWindowReport, NsDdlRaceReport, NsDropWindowReport,
+    NsLifetimesReport, PressureReport, PushOrderReport, QlReport, RecoveryReport,
+    ReplyAccountReport, ReplyKeepReport, ReplyRetainedReport, RequestBytesReport, ScanPaceReport,
+    SidecarReport, SimReport, SteelReport, TieredNodeReport, WakeReport,
 };
 
 impl SeedReport for SimReport {
@@ -237,3 +237,27 @@ hashed!(
     ColdStormReport,
     BootStormReport,
 );
+
+impl SeedReport for AmbientReport {
+    type Readings = ();
+
+    fn trace_hash(&self) -> u64 {
+        self.ql.trace_hash
+    }
+    fn state_hash(&self) -> u64 {
+        self.ql.state_hash
+    }
+    fn verdict(&self) -> Verdict {
+        self.ql.verdict()
+    }
+    fn violations(&self) -> &Violations {
+        &self.ql.violations
+    }
+    fn trace(&self) -> Option<&[u8]> {
+        None
+    }
+    fn sim_seconds(&self) -> Option<SimSeconds> {
+        None
+    }
+    fn readings(&self) {}
+}

@@ -546,7 +546,10 @@ fn main() {
         std::process::exit(exit.code());
     }
     // `INF.QL` under writes, index DDL and expiry: a shadow of each cell's applied writes.
-    if matches!(scenario_name.as_str(), "m45-ql-storm" | "m45-ql-ddl" | "m45-ql-ttl") {
+    if matches!(
+        scenario_name.as_str(),
+        "m45-ql-storm" | "m45-ql-ddl" | "m45-ql-ttl" | "m45-ambient"
+    ) {
         let cells = overrides.iter().find(|(flag, _)| flag == "--cells");
         let cells = cells.map(|(_, value)| checked_cells(*value));
         let sweep = sweep.as_ref();

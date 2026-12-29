@@ -112,6 +112,10 @@ pub(crate) struct CellFacts {
     pub(crate) wait_nodes_full: u64,
 }
 
+/// The clause of a census no iteration marked: a node refused inside a cell's
+/// first iteration owes none.
+pub(crate) const NEVER_MARKED: Clause = Clause::named("census-never-marked");
+
 /// The census verdict of one run: every cell of every life it judged.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CensusVerdict {
@@ -129,7 +133,7 @@ impl CensusVerdict {
     pub(crate) fn judge(&mut self, cell: usize, census: &CapCensus, facts: CellFacts) {
         if census.phase() == CensusPhase::Assembling {
             self.violations.push(
-                Clause::here(),
+                NEVER_MARKED,
                 format!(
                     "CAP CENSUS VIOLATION cell {cell}: census-never-marked — the census its \
                  containers registered with is still assembling after the cell's last iteration"

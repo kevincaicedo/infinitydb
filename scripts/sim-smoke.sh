@@ -215,6 +215,9 @@ rows=(
   # crossing leg reads its cell's block expired and unreaped, serves none of it
   # and reaps it.
   "m45-ql-ttl --verify-determinism"
+  # Index DDL while faults strike at random: each refusal needs a strike in its own
+  # span, and with the faults off each tree is what its cell's documents derive.
+  "m45-ambient --verify-determinism"
   "m45-sidecar"
   # The pressure storm on a ring past the seal marks' reach at one page: their
   # stride is two pages, so a seal step may overrun its slice by one stride.
