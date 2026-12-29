@@ -700,7 +700,8 @@ fn s27_write_repeat_row(
             .unwrap_or(0);
         raw.push_str(&format!(
             "provoked regime: parked_total(delta)={parked} \
-             write_stall_p99_us(worst cell)={stall_p99}\n"
+             write_stall_p99_us(worst cell)={stall_p99} {}\n",
+            sync_sign(&after)
         ));
         if parked == 0 {
             m.note(
@@ -746,6 +747,7 @@ fn s27_write_repeat_row(
                 report.ops_per_sec, report.p99_us, report.max_us, report.busy_retryable
             ));
         }
+        raw.push_str(&format!("d5-shape regime: {}\n", sync_sign(&scrape_cells(port, cells)?)));
         drop(server);
     }
 
@@ -1233,6 +1235,8 @@ struct S36Leg {
     cpu_pct: f64,
     parked: u64,
     write_stall_p99_us: u64,
+    /// [`sync_sign`] at the leg's end.
+    sync_sign: String,
 }
 
 /// The M4.5-S36 device-budget row (ADR-0088 D7/D9). On the device root:
@@ -1271,14 +1275,15 @@ fn s36_device_budget_row(
     let device = s36_write_leg(&server, port, cells, 2 * duration, None)?;
     raw.push_str(&format!(
         "device closed-loop c32 everysec ops/s={:<8.0} p99_us={:<7.0} max_us={:<8.0} \
-         server_cpu_pct={:<5.0} parked={} write_stall_p99_us={}
+         server_cpu_pct={:<5.0} parked={} write_stall_p99_us={} {}
 ",
         device.ops_per_sec,
         device.p99_us,
         device.max_us,
         device.cpu_pct,
         device.parked,
-        device.write_stall_p99_us
+        device.write_stall_p99_us,
+        device.sync_sign
     ));
     let infos = scrape_cells(port, cells)?;
     let undefined = crate::gaterun::max_field(&infos, "write_amp_log_checkpoint_undefined");
@@ -1335,14 +1340,15 @@ fn s36_device_budget_row(
     let paced = s36_write_leg(&server, port, cells, duration, Some(offered))?;
     raw.push_str(&format!(
         "device offered-rate c32 P16 target={offered} everysec achieved ops/s={:<8.0} \
-         p99_us={:<7.0} max_us={:<8.0} refused_pct={:.2} server_cpu_pct={:<5.0} parked={}
+         p99_us={:<7.0} max_us={:<8.0} refused_pct={:.2} server_cpu_pct={:<5.0} parked={} {}
 ",
         paced.ops_per_sec,
         paced.p99_us,
         paced.max_us,
         paced.refused_pct,
         paced.cpu_pct,
-        paced.parked
+        paced.parked,
+        paced.sync_sign
     ));
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1494,7 +1500,15 @@ fn s36_write_leg(
         parked: sum_field(&after, "log_admission_parked_total")
             .saturating_sub(sum_field(&before, "log_admission_parked_total")),
         write_stall_p99_us: crate::gaterun::max_field(&after, "log_write_stall_p99_us"),
+        sync_sign: sync_sign(&after),
     })
+}
+
+/// The last field of a drive leg's raw line: the slowest thousandth of the
+/// node's log syncs since its boot, its worst cell's. Beside a long reply it
+/// says whether the drive made the wait or the node did (ADR-0279 D9).
+fn sync_sign(infos: &[std::collections::BTreeMap<String, String>]) -> String {
+    format!("fsync_p999_us={}", crate::gaterun::max_field(infos, "fsync_latency_p999_us"))
 }
 
 /// Drive-state idle before a durable leg (disclosed on stdout so a
@@ -1819,8 +1833,13 @@ fn write_leg(
     raw.push_str(&format!(
         "rep{rep} {ns:<9} c{conns:<3} ops/s={:<8.0} p50_us={:<6} p99_us={:<7} p999_us={:<7} \
          busy={} acks/fsync={group:.2} flush_rounds={rounds} cold_reads={cold} \
-         promotions={promos}\n",
-        report.ops_per_sec, report.p50_us, report.p99_us, report.p999_us, report.busy_retryable
+         promotions={promos} {}\n",
+        report.ops_per_sec,
+        report.p50_us,
+        report.p99_us,
+        report.p999_us,
+        report.busy_retryable,
+        sync_sign(&after)
     ));
     Ok(LegSample {
         ops_per_sec: report.ops_per_sec,
@@ -1835,7 +1854,28 @@ mod tests {
 
     fn leg(ops_per_sec: f64, max_us: f64, refused_pct: f64) -> S36Leg {
         let (p99_us, cpu_pct, parked, write_stall_p99_us) = (0.0, 0.0, 0, 0);
-        S36Leg { ops_per_sec, p99_us, max_us, refused_pct, cpu_pct, parked, write_stall_p99_us }
+        S36Leg {
+            ops_per_sec,
+            p99_us,
+            max_us,
+            refused_pct,
+            cpu_pct,
+            parked,
+            write_stall_p99_us,
+            sync_sign: String::new(),
+        }
+    }
+
+    /// The field that the reader of a drive leg's line looks for, by the
+    /// node's own names: the worst cell's, and 0 from a node that has none.
+    #[test]
+    fn a_drive_legs_line_ends_with_its_nodes_slowest_sync() {
+        let cell = |p999: &str| {
+            let info = format!("fsync_latency_p99_us:1247\r\nfsync_latency_p999_us:{p999}\r\n");
+            crate::resp::parse_info(info.as_bytes())
+        };
+        assert_eq!(sync_sign(&[cell("9540"), cell("398767")]), "fsync_p999_us=398767");
+        assert_eq!(sync_sign(&[]), "fsync_p999_us=0");
     }
 
     /// The bar is read at the comparators' rate or above it, and only where
