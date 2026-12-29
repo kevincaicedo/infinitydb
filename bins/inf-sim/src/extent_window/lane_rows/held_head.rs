@@ -156,12 +156,17 @@ fn a_head_far_behind_the_flush_meets_a_checkpoint_a_cut_and_a_pressed_disk() {
         // The dead bytes the head held back are given back once the disk is pressed.
         (0..ROUNDS).for_each(|_| round(&mut rig, user, &mut model));
         let slices = |rig: &Rig| table(rig, |table| table.space().counters().compact_slices);
-        let before = slices(&rig);
+        let head = |rig: &Rig| table(rig, |table| table.space().head().to_raw());
+        let (before, stood, behind) = (slices(&rig), head(&rig), held(&rig));
+        assert!(behind > 0, "VACUOUS: nothing is held back");
         let press: [&[u8]; 5] = [b"INF.NS", b"SET", NS, b"DISK-BUDGET", b"4mb"];
         assert_eq!(rig.call(user, &press), OK);
         // Where one open file holds the dead bytes, a refused write asks for its seal.
         let refused = rig.call(user, &[b"SET", b"new", &[b'n'; 1024]]);
         assert!(refused.starts_with(b"-DISKFULL"), "VACUOUS: the disk is not pressed");
+        // Files of the lives before are below the head already: one of them taken says
+        // nothing of the head.
+        rig.until("the head's step on a pressed disk", |rig| head(rig) > stood);
         rig.until("a file taken under pressure", |rig| slices(rig) > before);
         rig.until("the pressure's end", |rig| {
             table(rig, |table| !table.disk_pressure(table.disk_admission_used()))
