@@ -37,6 +37,8 @@ pub(in crate::plane) enum LeftBy {
     Extent,
     /// An `APPEND` or a `SETRANGE` whose value only this cell can size.
     Judged,
+    /// It reads the head of the cold record it displaces (ADR-0278 D9).
+    Read,
 }
 
 impl LeftBy {
@@ -57,6 +59,11 @@ pub(in crate::plane) trait Seat: Copy {
     const WAITS: bool;
     /// The word to wait here, or the leave.
     fn stay(self, by: LeftBy) -> Result<MayWait, Self::Leave>;
+    /// Where a write that has done nothing reads its key's cold record: here,
+    /// but for a pump, which gives the leave while `free` says that a lane is.
+    fn read_here(self, _free: impl FnOnce() -> bool) -> Result<(), Self::Leave> {
+        Ok(())
+    }
     /// The pump, where the seat is one.
     fn pump(self) -> Option<OnPump>;
 }
@@ -91,6 +98,10 @@ impl Seat for OnPump {
             return Ok(MayWait(()));
         }
         Err(by)
+    }
+
+    fn read_here(self, free: impl FnOnce() -> bool) -> Result<(), LeftBy> {
+        if free() { Err(LeftBy::Read) } else { Ok(()) }
     }
 
     fn pump(self) -> Option<OnPump> {
@@ -131,6 +142,9 @@ pub(super) struct Terms<S> {
     pub(super) threshold: BlobThreshold,
     /// Why it leaves where its resolve meets an extent.
     pub(super) at_resolve: LeftBy,
+    /// A `SET` that asks nothing: it may leave its pump to read the cold record
+    /// it displaces (ADR-0278 D9).
+    pub(super) plain_set: bool,
 }
 
 /// Whether a command writes a blob by its own arguments: the head's rule of

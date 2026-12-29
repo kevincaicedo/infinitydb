@@ -1066,6 +1066,15 @@ pub const OWNER_PUB_TASKS: Cap = Cap::entries::<1>("owner-pub-tasks", CapFill::A
 /// Crossing: pace; a lane waits in line, holding nothing but its commands.
 pub const BLOB_LANE_TASKS: Cap = Cap::entries::<16>("blob-lane-tasks", CapFill::Serving);
 
+/// Lanes a cell has open at once that a plain `SET` opened to read the cold
+/// record it displaces (ADR-0278 D9): half of [`BLOB_LANE_TASKS`], so extents
+/// keep the other half. Fewer where the cell's cold queue has fewer reads in
+/// flight (`COLD-READ-QD`). Unit: lanes per cell. Owner: the plane's
+/// `ns_applies`. Crossing: pace; the write reads on its pump, and
+/// `read_lanes_full` counts it.
+pub const READ_LANES_MAX: u32 = 8;
+const _: () = assert!(READ_LANES_MAX * 2 <= BLOB_LANE_TASKS.entries_max(), "half of the tasks");
+
 /// Lanes of one origin that an `APPEND` or a `SETRANGE` opened, a write only
 /// its owner can judge (ADR-0255 D3). Unit: lanes per origin. Owner: the
 /// plane's `ns_applies`. Crossing: the next such write is answered

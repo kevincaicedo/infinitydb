@@ -1585,6 +1585,9 @@ ordered_rows=(
   # A closing slot holds no descriptor, so nothing is sent after its Close (X1). Planted, it keeps
   # a copy and RESPOND sends to it; the net reads bytes for a closed fd.
   "inf_canary_closing_slot_sends m0-capacity bytes-after-close --close-leg close"
+  # A write keeps the cold record it read over a wait for room (ADR-0278 D9). Planted, it reads it again
+  # after each wait, and later writes take the room meanwhile.
+  "inf_canary_cold_place_forgotten crate-test inf-sim lib a_write_that_waits_for_room_reads_its_record_once cold-record-read-again"
   # A client row is inserted only through the plane's admission. Planted, SETNAME and the
   # state mirror insert, and a command run after Closed puts the closed client back.
   "inf_canary_command_registers_client m0-capacity ghost-client-row --close-leg registry-reset"
@@ -1865,6 +1868,9 @@ ordered_rows=(
   # Planted, the refusal is forgotten at the next refresh, which leaves a few bytes to admit: the
   # table is refused for good beside its dead bytes.
   "inf_canary_disk_refusal_forgotten crate-test inf-store test:tiered_diskfull a_refused_write_is_given_the_dead_bytes_of_its_table refused beside dead bytes"
+  # A write displaces the record that stands in the step it takes effect in. Planted, it displaces the one
+  # it read, which another connection's write had displaced meanwhile.
+  "inf_canary_displaces_what_it_read crate-test inf-sim lib two_writes_of_one_cold_key_displace_it_once displaced-twice"
   # A flat durable apply goes by the pump while its lane number has a lane open, which may hold what its
   # connection sent before. Planted, it runs inline and the earlier write lands after it.
   "inf_canary_divert_passes_the_lane crate-test inf-sim lib a_flat_write_behind_its_own_in_a_lane_keeps_its_order later-write-lost"
@@ -3216,6 +3222,15 @@ ordered_rows=(
   # A QUIT the pump runs empties the queue behind it. Planted, the queue is kept, and the SETs
   # behind the QUIT run.
   "inf_canary_quit_keeps_queue m0-capacity post-quit-ran --close-leg deferred-quit"
+  # A SET that asks nothing leaves its pump for its cold record's read (ADR-0278 D9). Planted, it reads on
+  # the pump, and a warm write of another connection waits behind it.
+  "inf_canary_read_lane_never crate-test inf-sim lib a_cold_write_holds_no_other_connection read-held-the-pump"
+  # A write leaves for its read while a task is free for its lane (ADR-0278 D9). Planted, it leaves with
+  # sixteen lanes open, and waits in line for extents it does not need.
+  "inf_canary_read_lane_waits_in_line crate-test inf-sim lib extents_hold_no_cold_write extent-held-a-cold-write"
+  # No more lanes read than the cold queue has in flight (ADR-0278 D9). Planted, eight fill a queue of one
+  # and its four, and a client's write is refused.
+  "inf_canary_read_lanes_past_the_queue crate-test inf-sim lib a_read_queue_of_one_refuses_no_cold_write cold-queue-filled"
   # A read lists at most IDX_READ_REAPS_MAX expired records to reap after it, a scan leg's and
   # an index read's (ADR-0241 D7). Planted, the cap is no cap at both listing sites.
   "inf_canary_read_reaps_uncapped crate-test inf-store lib a_scan_leg_reaps_at_most_its_cap_of_expired_records the list's reaps"
@@ -3232,6 +3247,9 @@ ordered_rows=(
   # A first read of a value may read an extent, so it asks for a follower's half (ADR-0255 D3).
   # Planted, it asks for one credit, and 1,100 of them hold every one beside the victim.
   "inf_canary_reads_take_all crate-test inf-sim lib a_command_is_answered_beside_more_reads_than_credits victim-held"
+  # Extents keep half of the lanes' tasks (ADR-0278 D9). Planted, reads take all sixteen, and a blob write
+  # waits for a cold read.
+  "inf_canary_reads_take_every_task crate-test inf-sim lib reads_hold_no_blob_write read-held-an-extent"
   # A reap weighs every entry its hook offers a tree, found or not (ADR-0223 A1 rule 1).
   # Planted, only an entry the tree held weighs, and a tick reaps past its budget.
   "inf_canary_reap_entry_found_only crate-test inf-store test:index_maint_meter a_reap_weighs_the_entries_it_offers 45 expired such reaped in one tick"
