@@ -91,6 +91,7 @@ mod stage_bound;
 mod stop_tick;
 mod tier_budget;
 mod timers;
+mod transition;
 #[cfg(test)]
 mod watermark;
 mod wedge_class;
@@ -488,6 +489,9 @@ impl CkptOverrunArm {
 pub struct Prelude {
     pub io_mode: SegmentIoMode,
     pub ops_per_writer: u64,
+    /// The cell whose packed log the torn-tail plant first fills to the 4 KiB
+    /// alignment: about one seed in 4,000 ends one there by itself.
+    pub aligned_cell: Option<usize>,
 }
 
 /// Per-step log oracles (batch 42). One sample per cell per traffic
@@ -1050,7 +1054,7 @@ impl DurableScenario {
             (SegmentIoMode::Direct, SegmentIoMode::Buffered)
         };
         scenario.io_mode = second;
-        scenario.prelude = Some(Prelude { io_mode: first, ops_per_writer: 40 });
+        scenario.prelude = Some(Prelude { io_mode: first, ops_per_writer: 40, aligned_cell: None });
         // The device budget (ADR-0178 D2) at the `m2-device-budget`
         // model, 32 KiB/s per device: the zero-fill class's share grants
         // the 16 KiB next-segment fill only after ~1–2 sim-seconds, so
@@ -1517,8 +1521,11 @@ pub struct DurableReport {
     pub write_stall_max_us: u64,
     /// Packed tails reopened `Buffered` under a `Direct` rotor at the
     /// transition boot (ADR-0086 D4 as amended) — the `m2-mode-transition`
-    /// FLUSH → FUA seeds report ≥ 1 per cell that had a v2 tail.
+    /// FLUSH → FUA seeds report 1 for each cell whose packed log ended off
+    /// the 4 KiB alignment.
     pub reopened_packed_tails: u64,
+    /// The cells whose packed log ended on it: their boot reopens `Direct`.
+    pub packed_ends_aligned: u64,
     /// M4.5-S39b (ADR-0090 D5): recycling coverage scraped at the cut —
     /// segments recycled, pool misses, fallbacks, rotations — and what
     /// the reboot proved about the residue (segment stops + slacks). A

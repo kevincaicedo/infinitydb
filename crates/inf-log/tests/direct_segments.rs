@@ -1009,6 +1009,87 @@ fn packed_tail_reopens_buffered_under_a_direct_rotor_and_upgrades_at_rotation() 
     assert_eq!(rotor.stats().reopened_packed_tails, 0);
 }
 
+/// Goal: a packed tail that ends exactly on the 4 KiB alignment, which the FUA
+/// class reopens `Direct`, loses no frame. Method: packed frames filled to
+/// 4,096, the reopen, one aligned write-through frame behind them, a power cut,
+/// and every frame read back in one walk (ADR-0086 D4 as amended: the rule
+/// binds on the tail's end, and there is no zero word between the two).
+#[test]
+fn a_packed_tail_that_ends_aligned_reopens_direct_without_a_gap() {
+    let disk = SimDisk::new();
+    let dir = PathBuf::from("log");
+    disk.create_dir_all(&dir).expect("dir");
+    let segment_bytes = 16 << 10;
+    let packed =
+        SegmentConfig { segment_bytes, io_mode: SegmentIoMode::Buffered, ..Default::default() };
+    let build = |seq: u64, value: &[u8], first: Lsn, layout: FrameLayout| {
+        let mut b = FrameBuilder::new();
+        b.append(&RecordView::StringPostImage { ns: NsId(1), key: &seq.to_le_bytes(), value });
+        b.finalize(first, stamp(seq), layout).to_vec()
+    };
+    let len = |value: &[u8]| {
+        let mut b = FrameBuilder::new();
+        b.append(&RecordView::StringPostImage { ns: NsId(1), key: &[0; 8], value });
+        b.frame_len()
+    };
+    // Life 1 (FLUSH class): 200-byte values, the last one sized to end at 4,096.
+    let mut rotor =
+        SegmentRotor::create_fresh(disk.clone(), dir.clone(), geometry(packed)).expect("fresh");
+    let mut frames = 0;
+    while rotor.active_written() < FRAME_ALIGN {
+        let left = FRAME_ALIGN - rotor.active_written();
+        let last = (0..400).map(|n| vec![7; n]).find(|value| len(value) == left);
+        let value = last.unwrap_or(vec![7; 200]);
+        let slot = rotor.begin_frame(len(&value), 0).expect("reserve");
+        assert_eq!(slot.layout(), FrameLayout::Packed);
+        frames += 1;
+        let bytes = build(frames, &value, slot.first_record_lsn(), FrameLayout::Packed);
+        rotor.commit_frame(slot, &bytes).expect("commit");
+    }
+    assert_eq!(rotor.active_written(), FRAME_ALIGN, "the last packed frame ends on the alignment");
+    assert!(frames > 2, "several packed frames");
+    let path = dir.join(inf_log::segment_file_name(SegmentId(0)));
+    disk.open_write(&path).and_then(|mut file| file.sync_data()).expect("sync");
+    disk.sync_dir(&dir).expect("names");
+    drop(rotor);
+
+    // Life 2 (FUA class): the tail reopens `Direct` at that very byte.
+    let scan = inf_log::scan_log_dir(&disk, &dir).expect("scan");
+    let mut rotor = SegmentRotor::open_existing(
+        disk.clone(),
+        dir.clone(),
+        geometry(direct_cfg(segment_bytes)),
+        &scan,
+        FRAME_ALIGN,
+    )
+    .expect("reopen");
+    assert_eq!(rotor.active_io_mode(), SegmentIoMode::Direct);
+    assert_eq!(rotor.stats().reopened_packed_tails, 0);
+    let (slot, handoff) = rotor.begin_frame_deferred(len(&[9; 200]), 0).expect("reserve");
+    assert!(handoff.is_none(), "it lands in the reopened tail");
+    assert_eq!(slot.base(), Lsn::new(SegmentId(0), FRAME_ALIGN), "no slack before it");
+    assert_eq!(slot.layout(), FrameLayout::Aligned);
+    frames += 1;
+    let bytes = build(frames, &[9; 200], slot.first_record_lsn(), FrameLayout::Aligned);
+    let fd = rotor.active_raw_fd().expect("fd");
+    disk.driver_write_through(fd, FileOffset::from_u32_bytes(FRAME_ALIGN), &bytes)
+        .expect("through");
+    rotor.commit_frame_queued(slot);
+    drop(rotor);
+    disk.power_cut(0xA9F1_0520);
+
+    // One walk reads both classes: every frame of either life, in order.
+    let mut reader =
+        SegmentReader::open(&disk, &dir, SegmentId(0), ReaderConfig::default()).expect("open");
+    let mut seen = 0;
+    while let Some(frame) = reader.next_frame().expect("frame") {
+        seen += 1;
+        assert_eq!(frame.stamp().expect("stamped").seq, seen);
+    }
+    assert_eq!(seen, frames, "a frame of the two lives is lost");
+    assert_eq!(reader.read_end(), Some(ReadEnd::ZeroTail { at: 2 * FRAME_ALIGN }));
+}
+
 // ---- F-L04-14 sibling: the sync tier's injecting points on a Direct segment ----
 
 /// Goal: `torn_frame` and `log_append_short_write` inject on a `Direct`

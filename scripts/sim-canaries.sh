@@ -4562,6 +4562,10 @@ ordered_rows=(
   # Planted, the clock alone, and at the stall's end a client whose PING waits in the net for a
   # receive buffer is closed with it unread.
   "inf_canary_timeout_since_ignores_stall crate-test inf-sim lib timeout_spares_the_replies_of_a_stalled_cell reply-owed-close"
+  # ADR-0086 D4 as amended: a packed tail that ends off the alignment is reopened packed under
+  # a `Direct` rotor. Planted, the transition boot keeps the first life's class, so it reopens
+  # none of them, and each cell's end on the image says it owed one.
+  "inf_canary_transition_class_kept m2-mode-transition TRANSITION-TAIL --seed 0xa9f10520"
   # A flush, a rebuild, a sidecar's discard and a boot veto's discharge empty an index's tree in
   # place, and the ticks free its chunks. Planted, a new tree takes its place and the old one is
   # dropped in the step.
