@@ -97,7 +97,9 @@ fn answered<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 const ERR_BLOB_WRITES: &str = "TRYAGAIN too many blob writes wait at this key's cell";
 
 /// A command left its pump with nothing done: it opens its connection's lane,
-/// which MAINTAIN gives a task, or is refused as one judged here too many.
+/// which MAINTAIN gives a task, or is refused as one judged here too many. For
+/// one that left to read its cold record a lane was free in this step (ADR-0278
+/// D9).
 fn leave_pump<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     from: CellId,
@@ -109,6 +111,10 @@ fn leave_pump<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         by != LeftBy::Extent || states_its_read(shared, &taken),
         "read-not-stated: a command that read an extent is paced as one that reads no value"
     );
+    if by == LeftBy::Read {
+        shared.ns_applies.borrow_mut().leave_to_read(from, &shared.node, taken);
+        return;
+    }
     let judged = by == LeftBy::Judged;
     let left = shared.ns_applies.borrow_mut().leave(from, &shared.node, taken, judged);
     let Err(taken) = left else { return };

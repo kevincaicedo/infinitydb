@@ -1014,6 +1014,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             let carried = match meta.value.carried(nth, argv) {
                 // Canary: a position stages whatever its key holds.
                 _ if cfg!(inf_canary_stage_value_not_carried) => None,
+                // Canary: an empty value is taken for none.
+                Carried::Value([]) if cfg!(inf_canary_stage_empty_value_lost) => continue,
                 Carried::Value(value) => Some(value.len()),
                 Carried::Missing => continue,
                 Carried::Derived => None,

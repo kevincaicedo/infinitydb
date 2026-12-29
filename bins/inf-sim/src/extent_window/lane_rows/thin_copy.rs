@@ -45,7 +45,7 @@ fn filled() -> (Rig, usize, usize) {
 }
 
 /// The dead bytes of the namespace's files.
-fn dead(rig: &Rig) -> u64 {
+pub(super) fn dead(rig: &Rig) -> u64 {
     let ks = rig.node().plane(OWNER).keyspace();
     let tables = ks.tiered_namespaces();
     tables.flat_map(|(_, table)| table.live_set().files()).map(|file| file.dead_bytes).sum()

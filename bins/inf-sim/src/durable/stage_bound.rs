@@ -260,12 +260,14 @@ fn long_key() -> Vec<u8> {
     [b"{h}".to_vec(), vec![b'k'; 252]].concat()
 }
 
-/// The text of a document whose image the staging buffer just holds, so the
-/// estimate of any edit of it is above an empty buffer and bounds nothing.
-fn near_capacity_text() -> Vec<u8> {
-    let text = |pad: usize| [br#"{"n":1,"p":""#, &vec![b'x'; pad][..], br#""}"#].concat();
+/// The text of a document whose image is `slack` bytes shorter than the staging
+/// buffer. At 600 the estimate of any edit of it is above an empty buffer and
+/// bounds nothing.
+fn near_capacity_text(slack: usize) -> Vec<u8> {
+    let head = br#"{"n":1,"b":true,"s":"ab","a":[1,2,3],"p":""#;
+    let text = |pad: usize| [head, &vec![b'x'; pad][..], br#""}"#].concat();
     let image = |pad: usize| JsonParser::new().parse(&text(pad)).expect("a document").len();
-    let most = inf_log::DEFAULT_STAGING_BYTES as usize - FRAMING - 600;
+    let most = inf_log::DEFAULT_STAGING_BYTES as usize - FRAMING - slack;
     text(most - (image(most) - most))
 }
 
@@ -309,7 +311,7 @@ fn a_document_that_leaves_no_room_for_its_expiry_is_too_large() {
 /// `JSON.DEL` of the root stages the key's `Delete` and meets no late check.
 #[test]
 fn a_document_near_the_buffers_size_is_deleted_within_its_charge() {
-    let (key, text) = (long_key(), near_capacity_text());
+    let (key, text) = (long_key(), near_capacity_text(600));
     let set: &[&[u8]] = &[b"JSON.SET", &key, b"$", &text];
     assert_eq!(waits_for_its_whole_bound(&[set], &[b"JSON.DEL", &key]), b":1\r\n");
 }
@@ -318,7 +320,7 @@ fn a_document_near_the_buffers_size_is_deleted_within_its_charge() {
 /// cadence owes after 64 of them.
 #[test]
 fn a_document_near_the_buffers_size_is_patched_within_its_charge() {
-    let (key, text) = (long_key(), near_capacity_text());
+    let (key, text) = (long_key(), near_capacity_text(600));
     let set: &[&[u8]] = &[b"JSON.SET", &key, b"$", &text];
     let patch: &[&[u8]] = &[b"JSON.NUMINCRBY", &key, b".n", b"1"];
     assert_eq!(waits_for_its_whole_bound(&[set], patch), b"$1\r\n2\r\n");
@@ -336,7 +338,7 @@ fn a_document_near_the_buffers_size_is_logged_whole_only_where_it_fits() {
     let mut quiet = Quiet::boot_scenario(&scenario(), 0);
     let mut client = client_of(&mut quiet, 0, b"everysec");
     let mut always = client_of(&mut quiet, 0, b"always");
-    let (key, text) = (long_key(), near_capacity_text());
+    let (key, text) = (long_key(), near_capacity_text(600));
     let patch: &[&[u8]] = &[b"JSON.NUMINCRBY", &key, b".n", b"1"];
     let emptied = |quiet: &mut Quiet| {
         step_until(quiet, "buffer-not-empty", |quiet| {
@@ -372,9 +374,10 @@ const MEMBERS: usize = 200;
 
 /// Every write row of the registry at its worst shapes over a long existing
 /// value, a run a line, the judged command last. `k`, `l` and `m` are keys of
-/// one cell, `far` one of another; `m` and `far` are absent. A line that begins
-/// with `!` is refused before it stages anything: a durable named namespace
-/// takes no `COPY`, no flush and no command over two cells.
+/// one cell, `far` one of another; `m` and `far` are absent; `{E}` is a value of
+/// no bytes. A line that begins with `!` is refused before it stages anything: a
+/// durable named namespace takes no `COPY`, no flush and no command over two
+/// cells.
 const SHAPES: &str = r#"
 SET k {V} EX 100 | SET k v
 SET k {V} EX 100 | SET k {A} EX 100
@@ -384,6 +387,7 @@ SET k {V} EX 100 | SET k v XX GET
 SET k {V} EX 100 | SET k v PXAT 1
 JSON.SET k $ {D} | SET k v
 JSON.SET k $ {D} | SET k v NX
+SET k {V} EX 100 | SET k {E}
 SETNX k {A}
 SET k {V} EX 100 | SETNX k v
 JSON.SET k $ {D} | SETNX k v
@@ -396,6 +400,7 @@ MSET k {V} l {V} | UNLINK k l k m
 MSET k {V} l {V} | MSET k v k {A} l v l v
 MSET k {V} l {V} | MSET k v l v m
 MSET k {V} l {V} | MSET k v l
+MSET k {V} l {V} | MSET k {E} l v k {E}
 SET k {V} EX 100 | MSET k v l v
 MSETNX k v k {A}
 MSET k {V} l {V} | MSETNX m v k v l v
@@ -477,6 +482,7 @@ fn argv_of(command: &str, tag: &str) -> Vec<Vec<u8>> {
     let argument = |word: &str| match word {
         "{V}" => VALUE.to_vec(),
         "{A}" => ARGUMENT.to_vec(),
+        "{E}" => Vec::new(),
         "{D}" => format!("[{}]", vec![member; MEMBERS].join(",")).into_bytes(),
         "{J}" => format!("\"{}\"", "j".repeat(2_000)).into_bytes(),
         name if KEYS.contains(&name) => key_of(name, tag),
@@ -551,17 +557,27 @@ fn every_write_of_the_registry_stages_within_its_admission() {
     });
 }
 
-/// What a client reads of the keys of every run: type, deadline and value.
+/// The head of a reply, for a message.
+fn shown(reply: &[u8]) -> String {
+    reply[..reply.len().min(48)].escape_ascii().to_string()
+}
+
+/// What a client reads of `key`: type, deadline and value.
+fn read_key(quiet: &mut Quiet, client: &mut MiniClient, key: &[u8]) -> [Vec<u8>; 3] {
+    let kind = quiet.call(client, &[b"TYPE", key], "TYPE");
+    let deadline = quiet.call(client, &[b"PEXPIRETIME", key], "PEXPIRETIME");
+    let get: &[u8] = if kind == b"+string\r\n" { b"GET" } else { b"JSON.GET" };
+    let value = quiet.call(client, &[get, key], "GET");
+    [kind, deadline, value]
+}
+
+/// The same of the keys of every run.
 fn read_back(quiet: &mut Quiet, client: &mut MiniClient) -> Vec<(String, [Vec<u8>; 3])> {
     let mut read = Vec::new();
     for (n, (run, _)) in runs().iter().enumerate() {
         for name in KEYS {
             let key = key_of(name, &format!("r{n}"));
-            let kind = quiet.call(client, &[b"TYPE", &key], "TYPE");
-            let deadline = quiet.call(client, &[b"PEXPIRETIME", &key], "PEXPIRETIME");
-            let get: &[u8] = if kind == b"+string\r\n" { b"GET" } else { b"JSON.GET" };
-            let value = quiet.call(client, &[get, &key], "GET");
-            read.push((format!("`{name}` after {run}"), [kind, deadline, value]));
+            read.push((format!("`{name}` after {run}"), read_key(quiet, client, &key)));
         }
     }
     read
@@ -594,7 +610,6 @@ fn every_write_of_the_registry_recovers_what_it_left() {
     let mut quiet = quiet.cut_and_reboot(&scenario);
     let mut client = MiniClient::connect(&mut quiet.node, 0);
     assert_eq!(quiet.call(&mut client, &[b"INF.NS", b"USE", b"always"], "USE"), OK);
-    let shown = |reply: &[u8]| reply[..reply.len().min(48)].escape_ascii().to_string();
     for ((what, left), (_, found)) in left.iter().zip(read_back(&mut quiet, &mut client)) {
         for (n, read) in ["type", "deadline", "value"].iter().enumerate() {
             assert!(
@@ -635,4 +650,132 @@ fn a_plain_set_clears_a_deadline_that_a_restart_does_not_bring_back() {
     }
     let kept = quiet.call(&mut client, &[b"PTTL", b"{h}dated"], "PTTL");
     assert!(!kept.starts_with(b":-"), "VACUOUS: no deadline outlives a restart: {kept:?}");
+}
+
+/// Every command that edits, replaces or removes the document `k`, and some
+/// that are refused over one.
+const NEAR_EDITS: &str = r#"
+JSON.SET k .n 7
+JSON.SET k .q 7
+JSON.SET k $ 1
+JSON.SET k $ 1 NX
+JSON.DEL k
+JSON.DEL k .n
+JSON.DEL k .p
+JSON.FORGET k
+JSON.NUMINCRBY k .n 1
+JSON.NUMINCRBY k .n 1.5
+JSON.NUMMULTBY k .n 3
+JSON.STRAPPEND k .s "abc"
+JSON.STRAPPEND k .p "abc"
+JSON.STRAPPEND k .p {J}
+JSON.TOGGLE k .b
+JSON.CLEAR k .a
+JSON.CLEAR k $
+JSON.ARRAPPEND k .a 5
+JSON.ARRAPPEND k .a {J}
+JSON.ARRINSERT k .a 0 5
+JSON.ARRPOP k .a
+JSON.ARRTRIM k .a 0 0
+JSON.MERGE k $ {"n":9}
+JSON.MERGE k $ {"p":null}
+EXPIRE k 100
+EXPIRE k 0
+PERSIST k
+RENAME k l
+SET k v NX
+SET k v
+SETNX k v
+GETDEL k
+DEL k
+MSETNX l v k v
+MSET l v k v
+"#;
+
+/// Steps a frame slot is held for while an edit is answered or waits.
+const HELD_STEPS: usize = 200;
+
+/// The reply of `argv`, sent while another write waits in the buffer for the
+/// frame slot. The slot is freed after [`HELD_STEPS`], for an edit that waits.
+fn behind_another_write(
+    quiet: &mut Quiet,
+    (client, always): (&mut MiniClient, &mut MiniClient),
+    argv: &[&[u8]],
+) -> Vec<u8> {
+    let owner = hold_the_frame_slot(quiet, always);
+    let beside: &[&[u8]] = &[b"SET", b"{h}s", &[b's'; 1_000]];
+    assert_eq!(quiet.call(client, beside, "SET"), OK);
+    assert!(stats(quiet, owner).records_staged > 0, "VACUOUS: the buffer is empty");
+    client.send(&mut quiet.node, argv);
+    let mut reply = None;
+    for _ in 0..HELD_STEPS {
+        quiet.step();
+        reply = reply.or_else(|| client.recv(&mut quiet.node));
+    }
+    quiet.disk.hold_barriers(None);
+    reply.unwrap_or_else(|| answered(quiet, client))
+}
+
+/// Runs `edit` over the document `text`, cuts the power and boots; whether the
+/// edit was refused. Oracle: a refusal changed nothing, and what a client read
+/// before the cut it reads after it.
+fn edit_near_the_buffers_size(edit: &str, text: &[u8], behind: bool) -> bool {
+    let scenario = scenario();
+    let mut quiet = Quiet::boot_scenario(&scenario, 0);
+    let mut client = client_of(&mut quiet, 0, b"everysec");
+    let mut always = client_of(&mut quiet, 0, b"always");
+    let keys = [key_of("k", "h"), key_of("l", "h")];
+    let read = |quiet: &mut Quiet, client: &mut MiniClient| {
+        [&keys[0], &keys[1]].map(|key| read_key(quiet, client, key))
+    };
+    let set: &[&[u8]] = &[b"JSON.SET", &keys[0], b"$", text];
+    assert_eq!(quiet.call(&mut client, set, "JSON.SET"), OK);
+    let first = read(&mut quiet, &mut client);
+    let argv = argv_of(edit, "h");
+    let argv: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
+    let reply = if behind {
+        behind_another_write(&mut quiet, (&mut client, &mut always), &argv)
+    } else {
+        quiet.call(&mut client, &argv, edit)
+    };
+    let refused = reply.starts_with(b"-");
+    let left = read(&mut quiet, &mut client);
+    assert!(!refused || left == first, "{edit}: refused, and it changed a key");
+
+    // The reply of a later `always` write of the cell promises every record
+    // staged before it. Its client is a new one: `always` can owe a reply yet.
+    let mut last = client_of(&mut quiet, 0, b"always");
+    assert_eq!(quiet.call(&mut last, &[b"SET", b"{h}", b"w"], "SET"), OK);
+    let mut quiet = quiet.cut_and_reboot(&scenario);
+    let mut client = MiniClient::connect(&mut quiet.node, 0);
+    assert_eq!(quiet.call(&mut client, &[b"INF.NS", b"USE", b"everysec"], "USE"), OK);
+    let found = read(&mut quiet, &mut client);
+    assert!(left == found, "write-not-recovered: {edit}, which answered {}", shown(&reply));
+    refused
+}
+
+fn edits_near_the_buffers_size(slack: usize, behind: bool) {
+    let text = near_capacity_text(slack);
+    let edits: Vec<&str> = NEAR_EDITS.lines().filter(|line| !line.is_empty()).collect();
+    let refused =
+        edits.iter().filter(|edit| edit_near_the_buffers_size(edit, &text, behind)).count();
+    assert!(refused > 0, "VACUOUS: no edit was refused");
+    assert!(refused < edits.len(), "VACUOUS: every edit was refused");
+}
+
+/// Alone the buffer is empty, and the document's own bound judges the edit.
+#[test]
+fn an_edit_900_bytes_under_the_buffers_size_recovers() {
+    edits_near_the_buffers_size(900, false);
+}
+
+/// Another write in the buffer: an image that would fit alone does not.
+#[test]
+fn an_edit_900_bytes_under_the_buffers_size_recovers_behind_another_write() {
+    edits_near_the_buffers_size(900, true);
+}
+
+#[test]
+fn an_edit_600_bytes_under_the_buffers_size_recovers_behind_another_write() {
+    edits_near_the_buffers_size(600, true);
 }
