@@ -2549,6 +2549,10 @@ ordered_rows=(
   # ADR-0257 D4: a need stands until the head is there. Planted, the region's seal ends it, and
   # nobody is left to seal the file it stands on: a move that asks no more waits for good.
   "inf_canary_need_ends_at_seal crate-test inf-store test:tiered_room_need a_move_refused_room_reads_nothing_until_the_head_is_there the move waits for a head that nothing moves"
+  # ADR-0053 D1: the head follows the flush once the window is within a slice of the budget. Planted, it
+  # follows every flush, and a table far under its budget reads the disk for what it had in memory.
+  "inf_canary_release_at_flush crate-test inf-store test:tiered_residency a_flushed_record_stays_in_memory_while_the_budget_holds_it the head left records the budget holds"
+  "inf_canary_release_at_flush crate-test inf-server test:node_e2e a_record_the_budget_holds_is_read_from_memory a write read a record the budget holds from the disk"
   # ADR-0266 D2: what died in the region stands on the disk until it is given back. Planted, new keys
   # are asked by the net sum alone, and pass the line where rewrites stop.
   "inf_canary_net_alone crate-test inf-store test:tiered_disk_rooms new_keys_beside_the_regions_dead_bytes_stop_at_the_rewrites_line THE DISK'S OWN LINE"

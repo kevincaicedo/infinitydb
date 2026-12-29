@@ -480,6 +480,11 @@ redis-cli INF.NS SET sessions MAXMEMORY 0
   disappear); their `EVICTION`/`MAXMEMORY` refuse typed. **Tiered
   namespaces** budget memory with `MEM-BUDGET` (demotion to disk, not key
   death) and refuse these keys too — one budget authority per namespace.
+  The budget is each cell's, and a namespace fills it: a cell keeps up to
+  `MEM-BUDGET` + `MAINTAIN-SLICE` of its records in memory and lets the
+  oldest go past that. Neither `maxmemory` nor `used_memory` counts them, so
+  plan cells × (`MEM-BUDGET` + `MAINTAIN-SLICE`) for each tiered namespace
+  beside `maxmemory`; `INFO tiering` reports `tiering_committed_bytes`.
 - Like `maxmemory`, a per-namespace budget divides across cells.
 
 ## Connecting

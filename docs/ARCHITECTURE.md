@@ -1281,7 +1281,9 @@ read-only boundary is never changed; updating it writes a new copy at the
 tail. That rule is enforced by the API (a mutable view below the boundary is
 refused) because an in-place write there would silently diverge from a copy
 already on disk. RAM pages are released only below the flushed watermark,
-also enforced by the API. The RAM part is a fixed ring of reserved virtual
+also enforced by the API, and only once the RAM part comes within a slice of
+`MEM-BUDGET`, a write waits for room or the disk is pressed: a flushed record
+the budget still holds is read from RAM. The RAM part is a fixed ring of reserved virtual
 memory whose pages are committed and released as the watermarks move.
 
 The index has the same shape as the memory index; its 48-bit field holds a
