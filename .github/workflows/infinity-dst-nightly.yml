@@ -235,9 +235,10 @@ jobs:
       contents: read
       issues: write
     # The index commands while the fault points on their paths strike at random,
-    # 2,000 seeds of m45-ambient, every seed twice on four shards at once: under
-    # 0.4 s a life on one core of the dev box, so half an hour on a runner of
-    # 2 vCPUs at half its speed.
+    # 2,000 seeds of m45-ambient, every seed twice, in two shards at once, each
+    # large enough to judge a point under each of its commands: 0.5 s a life on
+    # one core of the dev box, so 35 minutes on a runner of 2 vCPUs at half its
+    # speed, beside the build.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
