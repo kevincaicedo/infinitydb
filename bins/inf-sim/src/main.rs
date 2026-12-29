@@ -999,9 +999,10 @@ fn main() {
                 "inf-sim: scenario m4-ns-lifetimes ({:?} leg) seed {seed:#x}: {} cells, {} \
                  commands, {} steps, {} CREATEs accepted, {} refused while a grant was Retiring, \
                  {} at the limit, at most {} ns directories holding open files under a shard ({} \
-                 under cell 0's at the limit), drops across held extent I/O {}, cold reads {}, \
-                 peer rounds {}, failed unlinks {} ({} while every attempt failed), drops with \
-                 jobs held {}, {} churn cycles, {} disconnects, refused leg \
+                 under cell 0's at the limit), drops across held extent I/O {}, {} cold reads \
+                 held across a drop, drops across held peer rounds {}, failed unlinks {} ({} \
+                 while every attempt failed), drops with jobs held {}, {} churn cycles, {} \
+                 disconnects, refused leg \
                  {}, tombstones {} settled and {} after the rollback, at most {} tier-file \
                  unlinks a step, {} dropped namespaces read at the window, {} retries judged, \
                  {} failed creates, {} disk-full refusals at the sim disk's bytes, windows of {} \
