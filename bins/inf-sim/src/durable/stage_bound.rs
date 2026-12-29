@@ -153,11 +153,10 @@ fn a_key_with_no_value_beside_it_stages_nothing() {
         let set: &[&[u8]] = &[b"MSET", b"{h}a", b"old", b"{h}b", &large(b'o')];
         assert_eq!(quiet.call(client, set, "MSET"), OK);
         let before = staged_total(quiet);
-        for name in [&b"MSET"[..], b"MSETNX"] {
-            let odd: &[&[u8]] = &[name, b"{h}a", b"x", b"{h}b"];
-            for refused in pipeline(quiet, client, &[odd, odd]) {
-                assert!(refused.starts_with(b"-ERR wrong number"), "it answered {refused:?}");
-            }
+        let mset: &[&[u8]] = &[b"MSET", b"{h}a", b"x", b"{h}b"];
+        let msetnx: &[&[u8]] = &[b"MSETNX", b"{h}a", b"x", b"{h}b"];
+        for refused in pipeline(quiet, client, &[mset, mset, msetnx, msetnx]) {
+            assert!(refused.starts_with(b"-ERR wrong number"), "it answered {refused:?}");
         }
         assert_eq!(staged_total(quiet), before, "a refused command staged a record");
         assert_eq!(quiet.call(client, &[b"STRLEN", b"{h}b"], "STRLEN"), b":3145728\r\n");
@@ -336,7 +335,9 @@ const MEMBERS: usize = 200;
 
 /// Every write row of the registry at its worst shapes over a long existing
 /// value, a run a line, the judged command last. `k`, `l` and `m` are keys of
-/// one cell, `far` one of another; `m` and `far` are absent.
+/// one cell, `far` one of another; `m` and `far` are absent. A line that begins
+/// with `!` is refused before it stages anything: a durable named namespace
+/// takes no `COPY`, no flush and no command over two cells.
 const SHAPES: &str = r#"
 SET k {V} EX 100 | SET k v
 SET k {V} EX 100 | SET k {A} EX 100
@@ -382,14 +383,14 @@ SET k {V} | GETEX k EX 100
 SET k {V} EX 100 | GETEX k
 SET k {V} EX 100 | SET l {V} EX 100 | RENAME k l
 SET k {V} EX 100 | RENAME k k
-SET k {V} EX 100 | RENAME k far
+!SET k {V} EX 100 | RENAME k far
 JSON.SET k $ {D} | EXPIRE k 100 | RENAME k l
 MSET k {V} l {V} | RENAMENX k l
 SET k {V} EX 100 | RENAMENX k m
-SET k {V} | SET far {V} | RENAMENX k far
-SET k {V} | COPY k l
-SET k {V} | FLUSHDB
-SET k {V} | FLUSHALL
+!SET k {V} | SET far {V} | RENAMENX k far
+!SET k {V} | COPY k l
+!SET k {V} | FLUSHDB
+!SET k {V} | FLUSHALL
 JSON.SET k $ {D}
 JSON.SET k $ {D} | EXPIRE k 100 | JSON.SET k $[*].s {J}
 JSON.SET k $ {D} | JSON.SET k $ 1 NX
@@ -413,8 +414,6 @@ JSON.SET k $ {D} | JSON.MERGE k $ {D}
 JSON.MERGE k $ {D}
 "#;
 
-/// Rows a durable named namespace refuses before it stages anything.
-const REFUSED: [&str; 3] = ["COPY", "FLUSHDB", "FLUSHALL"];
 /// Rows no client names, beside the command whose legs they are where its keys
 /// lie on two cells. A named namespace refuses it there, so no durable one
 /// reaches them; the run asserts that refusal.
@@ -449,8 +448,10 @@ fn argv_of(command: &str, tag: &str) -> Vec<Vec<u8>> {
     command.split(' ').map(argument).collect()
 }
 
-fn runs() -> Vec<&'static str> {
-    SHAPES.lines().filter(|line| !line.is_empty()).collect()
+/// Every run, and whether its last command is refused.
+fn runs() -> Vec<(&'static str, bool)> {
+    let line = |line: &'static str| (line.trim_start_matches('!'), line.starts_with('!'));
+    SHAPES.lines().filter(|line| !line.is_empty()).map(line).collect()
 }
 
 /// Runs the commands of `run` in turn under `tag`: the last one's reply. The
@@ -481,37 +482,34 @@ fn run_of(
 #[test]
 fn every_write_of_the_registry_stages_within_its_admission() {
     let runs = runs();
-    let judged = |run: &&str| run.rsplit(" | ").next().expect("a run has a command").to_string();
-    let named = |run: &str| judged(&run).split(' ').next().expect("a name").to_string();
+    let judged = |run: &str| run.rsplit(" | ").next().expect("a run has a command").to_string();
+    let named = |run: &str| judged(run).split(' ').next().expect("a name").to_string();
     for meta in COMMANDS.iter().filter(|meta| meta.flags.contains(CmdFlags::WRITE)) {
         let leg = LEGS.iter().find(|(row, _)| *row == meta.name);
         let placed = match leg {
-            Some((_, sender)) => runs.iter().any(|run| judged(run) == *sender),
-            None => runs.iter().any(|run| named(run) == meta.name),
+            Some((_, sender)) => runs.iter().any(|(run, _)| judged(run) == *sender),
+            None => runs.iter().any(|(run, _)| named(run) == meta.name),
         };
         assert!(placed, "{} is a write with no shape in SHAPES", meta.name);
     }
     on_both_routes(b"everysec", |quiet, client| {
         let mut staged = std::collections::BTreeSet::new();
-        for run in &runs {
+        for (run, refused) in &runs {
             for name in KEYS {
                 quiet.call(client, &[b"DEL", &key_of(name, "h")], "DEL");
             }
             let mut before = 0;
             let reply = run_of(quiet, client, (run, "h"), |quiet| before = staged_total(quiet));
             let wrote = staged_total(quiet) > before;
-            let two_cells = judged(run).split(' ').any(|word| word == "far");
-            if two_cells || REFUSED.contains(&named(run).as_str()) {
+            if *refused {
                 assert!(reply.starts_with(b"-") && !wrote, "{run} was not refused");
             }
             if wrote {
                 staged.insert(named(run));
             }
         }
-        for run in &runs {
-            let name = named(run);
-            let refused = REFUSED.contains(&name.as_str());
-            assert!(refused || staged.contains(&name), "VACUOUS {name}: no shape of it staged");
+        for name in runs.iter().filter(|(_, refused)| !refused).map(|(run, _)| named(run)) {
+            assert!(staged.contains(&name), "VACUOUS {name}: no shape of it staged");
         }
     });
 }
@@ -519,7 +517,7 @@ fn every_write_of_the_registry_stages_within_its_admission() {
 /// What a client reads of the keys of every run: type, deadline and value.
 fn read_back(quiet: &mut Quiet, client: &mut MiniClient) -> Vec<(String, [Vec<u8>; 3])> {
     let mut read = Vec::new();
-    for (n, run) in runs().iter().enumerate() {
+    for (n, (run, _)) in runs().iter().enumerate() {
         for name in KEYS {
             let key = key_of(name, &format!("r{n}"));
             let kind = quiet.call(client, &[b"TYPE", &key], "TYPE");
@@ -542,7 +540,7 @@ fn every_write_of_the_registry_recovers_what_it_left() {
     let scenario = scenario();
     let mut quiet = Quiet::boot_scenario(&scenario, 0);
     let mut client = client_of(&mut quiet, 0, b"always");
-    for (n, run) in runs().into_iter().enumerate() {
+    for (n, (run, _)) in runs().into_iter().enumerate() {
         run_of(&mut quiet, &mut client, (run, &format!("r{n}")), |_| {});
     }
     let left = read_back(&mut quiet, &mut client);

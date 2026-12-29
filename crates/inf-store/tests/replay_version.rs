@@ -209,6 +209,7 @@ impl Node {
                     Some((Value::String(image.value.to_vec()), image.expire_at_ms))
                 }
                 Some(LogFullImage::JsonDoc(decision)) => Some(full_of(decision)),
+                Some(LogFullImage::NotCarried) => unreachable!("no value was carried"),
                 None => None,
             };
             match owned {
