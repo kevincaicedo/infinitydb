@@ -391,8 +391,13 @@ mod tests {
             if x86_level_of(
                 std::arch::is_x86_feature_detected!("sse4.2"),
                 std::arch::is_x86_feature_detected!("pclmulqdq"),
-            ) == PROBE_STREAMS {
-                // SAFETY: both features were detected on the line above.
+            ) != PROBE_STREAMS {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    eprintln!("SKIPPED three_streams_match_one: this CPU joins no streams");
+                });
+            } else {
+                // SAFETY: both features were detected on the lines above.
                 let three = unsafe { crc32c_streams(crc, bytes) };
                 // SAFETY: as above.
                 let one = unsafe { crc32c_sse42(crc, bytes) };

@@ -448,6 +448,14 @@ impl Bar {
             Side::AtMost => -over,
         }
     }
+
+    /// `value`, worse by `distance` of its own unit.
+    fn worse(self, value: f64, distance: f64) -> f64 {
+        match self.side {
+            Side::AtLeast => value - distance,
+            Side::AtMost => value + distance,
+        }
+    }
 }
 
 /// A row's readings, taken after its last leg ended.

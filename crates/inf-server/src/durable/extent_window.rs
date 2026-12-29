@@ -163,9 +163,12 @@ impl ExtentWaiters {
         self.queue.open.replace(false)
     }
 
-    /// Whether writers wait here for the staged frame to seal.
-    pub(crate) fn closed(&self) -> bool {
-        !self.queue.open.get()
+    /// Whether a writer waits here for the staged frame to seal: the window
+    /// is closed until then, or a writer it had no unit for is parked beside
+    /// an open one, and only a seal or an empty buffer hands out the units
+    /// that flushes have freed since.
+    pub(crate) fn owes_a_turn(&self) -> bool {
+        !self.queue.open.get() || self.parked() > 0
     }
 
     /// The staged frame sealed, or nothing is staged: the window opens and
@@ -405,6 +408,25 @@ mod tests {
         assert!(woken[12..].iter().all(|&w| !w), "no wake past the free units");
         waiters.hand_out(4);
         assert_eq!(waiters.turns_out(), 12, "a unit is never handed out twice");
+    }
+
+    /// A frame is awaited here while the window is closed, and while a writer
+    /// is parked beside an open one: the 17th of its kind, whose unit the next
+    /// seal hands out.
+    #[test]
+    fn a_parked_writer_waits_for_a_seal_at_an_open_window_too() {
+        let mut waiters = window();
+        assert!(!waiters.owes_a_turn(), "nobody waits");
+        assert!(waiters.close(), "the window starts open");
+        assert!(waiters.owes_a_turn(), "a closed window opens at a seal");
+        let mut turn = parked(&mut waiters);
+        waiters.hand_out(16);
+        assert!(!poll_turn(&mut turn), "engagement: 16 entries leave no unit");
+        assert!(waiters.queue.open.get(), "engagement: the window is open");
+        assert!(waiters.owes_a_turn(), "a writer is parked at the open window");
+        waiters.hand_out(15);
+        assert!(poll_turn(&mut turn), "the next seal hands the freed unit out");
+        assert!(!waiters.owes_a_turn(), "nobody waits");
     }
 
     /// A turn that leaves settles its own count: a landed one gives its unit

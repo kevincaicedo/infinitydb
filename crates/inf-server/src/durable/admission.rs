@@ -7,6 +7,8 @@
 //! has a segment, and the geometry's row 5 leaves room for what already is
 //! and for that marker (`LogGeometry::new`).
 
+use core::cell::Cell;
+
 use super::*;
 
 /// Typed refusal while the log cannot make its next segment: the writer's
@@ -70,15 +72,49 @@ impl LogAdmission {
     }
 }
 
+/// What the last admission let in and is not staged yet. An estimate that
+/// does not bound what its command stages is a stop only where the buffer is
+/// nearly full; here it is one at the first command that passes it, so every
+/// test and every simulated seed judges every estimate it meets. Kept in debug
+/// and `test-support` builds alone: a product build reads and writes nothing.
+#[derive(Default)]
+pub(crate) struct Allowance {
+    left: Cell<usize>,
+}
+
+impl Allowance {
+    const KEPT: bool = cfg!(any(debug_assertions, feature = "test-support"));
+
+    /// A writer may stage `bytes`, whatever the one before it left.
+    pub(crate) fn let_in(&self, bytes: usize) {
+        if Self::KEPT {
+            self.left.set(bytes);
+        }
+    }
+
+    /// One effect is staged out of what its writer was let in for.
+    pub(super) fn take(&self, effect: &MutationEffect<'_>) {
+        if Self::KEPT {
+            let (bytes, left) = (effect.encoded_len(), self.left.get());
+            assert!(bytes <= left, "staged past its admission: {bytes} bytes, {left} let in");
+            self.left.set(left - bytes);
+        }
+    }
+}
+
 impl<F: SegmentFs> DurableCell<F> {
     /// The one admission of a durable write whose effects encode to at most
     /// `bytes`. On `Fits` the writer stages in this same poll, so nothing
-    /// admitted before the log ran out of space is staged after it. The one
-    /// estimate that is no such bound is `INCRBYFLOAT`'s (its stored text can
-    /// be longer than the arguments and the image): the row of `stage`'s
-    /// `expect` in `docs/release-assert-inventory.tsv` holds it.
+    /// admitted before the log ran out of space is staged after it. What it
+    /// stages past `bytes` ends a debug or test build ([`Allowance`]).
     pub fn admit(&self, bytes: usize) -> LogAdmission {
-        LogAdmission::judge(&self.staging, bytes, || !self.rotor.space_exhausted())
+        let answer = LogAdmission::judge(&self.staging, bytes, || !self.rotor.space_exhausted());
+        // The bytes are judged, not the space: a writer the ring takes and
+        // the space refuses stages nothing, unless a plant lets it.
+        if matches!(answer, LogAdmission::Fits | LogAdmission::NoSpace) {
+            self.allowance.let_in(bytes);
+        }
+        answer
     }
 
     /// The admission of a checkpoint's begin marker, `bytes` encoded. Past

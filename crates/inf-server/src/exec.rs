@@ -44,6 +44,13 @@ use crate::pubsub;
 pub(crate) struct DocLogAdmission {
     pub budget: usize,
     pub record_max: usize,
+    /// The estimate was above an empty staging buffer, so it bounds nothing:
+    /// an image is staged only once its own bytes pass the late check.
+    pub late: bool,
+    /// The bytes the late check passed, 0 while it has not run.
+    pub passed: usize,
+    /// The late check refused the image for what is staged already.
+    pub refused: bool,
 }
 
 /// The slots of [`NodeState::tier_flush`], one gauge each, in the order

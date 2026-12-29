@@ -354,7 +354,11 @@ surface (no durable log). Mainstream Redis clients do not auto-retry
 the remaining typed `-BUSY` emitters are the document exact late
 admission and the tiered cold-read queue cap, both counted
 (`log_admission_busy`) and expected ≈ 0 — a climbing rate is a finding,
-not designed behaviour. One more is a tiered command's: when other clients
+not designed behaviour. The first of them judges an edit in place too: a
+`JSON.NUMINCRBY`, `JSON.NUMMULTBY` or `JSON.TOGGLE` of a document whose image
+is within some 300 bytes of the staging bound below (1,500 under the longest
+key, and four more for each byte of its path) can answer it while other writes
+wait in the buffer. One more is a tiered command's: when other clients
 or compaction move its key's record inside every wait of it, past 32 restarts
 it answers `BUSY the key kept changing under this command's cold reads —
 retry`, with nothing of that key changed. More than 32 clients that rewrite
@@ -370,7 +374,8 @@ default `--log-staging-mib 4`** (2 MiB − 44 B under the measured
 `--frames-in-flight 3 --log-staging-mib 2` arm, ADR-0087 D1). It is judged per
 command, by a conservative estimate of all the command logs: a `SET` is refused
 from about 190 bytes plus twice the key under it, and an `MSET` by its pairs
-together, though each would fit (a document by its exact record). A tiered
+together, though each would fit (a document by its exact record and an expiry's,
+which it need not have). A tiered
 namespace judges pair by pair, each by its record and 40 bytes. The bound is below the
 16 MiB − 1 record-format cap memory namespaces honour in full; tiered
 namespaces route values at or above `BLOB-THRESHOLD` out of line, where the

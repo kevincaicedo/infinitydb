@@ -875,6 +875,10 @@ pub(crate) struct DurableCell<F: SegmentFs> {
     /// §8.4: a terminal log-I/O error freezes the cell's durable plane
     /// (checked before fail-stop so tests can observe the frozen state).
     pub failed: bool,
+    /// A document was refused, `-BUSY`, for the bytes of the staged frame.
+    pub frame_refused: bool,
+    /// What the last admission let in, of a test build.
+    pub allowance: admission::Allowance,
 }
 
 impl<F: SegmentFs> DurableCell<F> {
@@ -990,6 +994,8 @@ impl<F: SegmentFs> DurableCell<F> {
             fsyncs_last_sec: 0,
             acks_last_sec: 0,
             failed: false,
+            frame_refused: false,
+            allowance: admission::Allowance::default(),
         }
     }
 
@@ -1005,6 +1011,7 @@ impl<F: SegmentFs> DurableCell<F> {
     /// estimate, so refusal here is an invariant violation, not
     /// backpressure. Returns the record's durable seq.
     pub fn stage(&mut self, effect: &MutationEffect<'_>, class: FsyncClass) -> u64 {
+        self.allowance.take(effect);
         // Canary: an effect applied under a walk is staged past its footer.
         #[cfg(inf_canary_stage_past_footer)]
         {
@@ -1038,6 +1045,7 @@ impl<F: SegmentFs> DurableCell<F> {
         class: FsyncClass,
     ) -> u64 {
         assert!(!self.failed, "staging into a failed durable cell");
+        self.allowance.take(effect);
         let _at =
             table.stage_wal(&mut self.staging, effect).expect("admission pre-checked by admit");
         self.commit.note_staged(class);
@@ -1283,7 +1291,7 @@ impl<F: SegmentFs> DurableCell<F> {
                 }
             };
             // M4.5-S39a: the fill policy — the last hold, after every
-            // correctness hold above, on aligned segments only.
+            // correctness hold above, on either layout (ADR-0277).
             if self.fill_holds(cx, plan, frame_len, rotation_due) {
                 self.frame_waits_fill += u64::from(!self.frame_held);
                 self.frame_held = true;
@@ -1293,7 +1301,6 @@ impl<F: SegmentFs> DurableCell<F> {
             // fill (which never holds a barrier frame), on packed
             // segments only, off unless the arm is on.
             if self.group_holds(cx, plan, rotation_due) {
-                self.frame_waits_group += u64::from(!self.frame_held);
                 self.frame_held = true;
                 return;
             }
@@ -1336,7 +1343,6 @@ impl<F: SegmentFs> DurableCell<F> {
             // fdatasync for the plain frames at once — the same round the
             // linked-fsync frame waits for, so it waits by the same rule.
             if self.group_holds(cx, SealPlan::LinkedFsync, false) {
-                self.frame_waits_group += u64::from(!self.frame_held);
                 self.frame_held = true;
                 return;
             }
@@ -1472,21 +1478,25 @@ impl<F: SegmentFs> DurableCell<F> {
     /// Whether a client waits for the staged frame where its plan does not
     /// say so (ADR-0277 D3): an owed sync, whose barrier may wait for the
     /// flush that is out; a writer the staging buffer had no room for, which
-    /// waits until a frame has drained; or the window of the writers with
-    /// extents, which opens once this frame seals.
+    /// waits until a frame has drained; a document that was refused for the
+    /// frame's bytes, whose client is on no wait list and asks again; or a
+    /// writer of an extent, whose turn comes once this frame seals.
     fn frame_awaited(&self) -> bool {
         // Canaries: the hold does not ask for the one named.
         (self.commit.sync_due() && !cfg!(inf_canary_fill_holds_a_due_frame))
             || (!self.drained.is_idle() && !cfg!(inf_canary_fill_holds_a_full_buffer))
-            || (self.extent_waiters.closed() && !cfg!(inf_canary_fill_holds_an_extent_window))
+            || (self.frame_refused && !cfg!(inf_canary_fill_holds_a_refused_document))
+            || (self.extent_waiters.owes_a_turn() && !cfg!(inf_canary_fill_holds_an_extent_window))
     }
 
     /// M4.5-S43 (ADR-0092 D1): should the pending frame wait for the
     /// round it just acked? The pure decision is
     /// [`GroupHoldConfig::decide`]; this adds the episode and, at its first
     /// hold, arms the group owner so a parked loop wakes to seal. Asked
-    /// last — after the fill policy, which never holds a barrier-carrying
-    /// frame, so the two holds never compete for one frame.
+    /// last — after the fill policy, which holds no frame with a barrier. A
+    /// frame it held whose plan then takes one can be held here as well, for
+    /// at most this window more, so an episode is counted where it opens and
+    /// not by what held the frame first.
     fn group_holds(&mut self, cx: &mut LoopCx<'_>, plan: SealPlan, rotation_due: bool) -> bool {
         if !self.group.enabled() {
             return false;
@@ -1519,7 +1529,9 @@ impl<F: SegmentFs> DurableCell<F> {
                 #[cfg(inf_canary_hold_arms_nothing)]
                 let episode = self.timers.dead_group.map(|arm| HoldEpisode { since: cx.now, arm });
                 self.group_episode = episode;
-                self.group_episode.is_some()
+                let held = self.group_episode.is_some();
+                self.frame_waits_group += u64::from(held);
+                held
             }
         }
     }
@@ -1534,6 +1546,7 @@ impl<F: SegmentFs> DurableCell<F> {
         let end = slot.base().advance(slot.len());
         let covered = self.commit.watermark().map_or(0, |lsn| lsn.to_u64());
         let lease = self.staging.seal(slot.first_record_lsn(), covered, slot.layout());
+        self.frame_refused = false;
         debug_assert_eq!(lease.frame_len(), slot.len(), "sealed bytes match the reservation");
         // A pending ckpt-begin marker rides this frame: its LSN is now
         // real (ADR-0221 D9).

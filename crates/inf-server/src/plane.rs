@@ -69,9 +69,9 @@ use inf_store::{
     SlotRouter, TrimAllowance, WallAnchor,
 };
 use inf_wire::{
-    ArgvRef, CmdFlags, CommandId, ConnParser, ErrorPassthrough, OpenReply, OwnedReply, Parsed,
-    ParserLimits, Protocol, ReplyBuf, ReplyOutcome, ReplyStream, RespWriter, SuccessView,
-    ZeroByteReply, arity_ok, extract_keys, lookup,
+    ArgvRef, Carried, CmdFlags, CommandId, ConnParser, ErrorPassthrough, OpenReply, OwnedReply,
+    Parsed, ParserLimits, Protocol, ReplyBuf, ReplyOutcome, ReplyStream, RespWriter, SuccessView,
+    ValueSpec, ZeroByteReply, arity_ok, extract_keys, lookup,
 };
 
 mod beside;

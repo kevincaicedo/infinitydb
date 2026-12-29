@@ -12,8 +12,8 @@
 //! it by the store's expiry path after the closure returns.
 
 use inf_alloc::{Arena, ArenaAddr};
-use inf_doc::path::{EntryMeter, EvalError, EvalLimits, eval};
-use inf_doc::{MatchValue, PathProgram};
+use inf_doc::path::{EntryMeter, EvalError, EvalLimits};
+use inf_doc::{ClassedPath, MatchValue};
 use inf_foundation::KeyHasher;
 use inf_foundation::time::Nanos;
 
@@ -151,7 +151,7 @@ pub enum Resolved<'a> {
 pub struct IndexView<'a> {
     tree: &'a IndexTree,
     key_type: IndexKeyType,
-    program: &'a PathProgram,
+    program: &'a ClassedPath,
     arena: &'a Arena,
     index: &'a Index,
     docs: &'a DocStore,
@@ -168,7 +168,7 @@ pub struct IndexView<'a> {
 impl<'a> IndexView<'a> {
     #[allow(clippy::too_many_arguments, reason = "shape: the store's parts, borrowed apart")]
     pub(crate) fn new(
-        (tree, key_type, program): (&'a IndexTree, IndexKeyType, &'a PathProgram),
+        (tree, key_type, program): (&'a IndexTree, IndexKeyType, &'a ClassedPath),
         arena: &'a Arena,
         index: &'a Index,
         docs: &'a DocStore,
@@ -329,7 +329,7 @@ impl<'a> IndexView<'a> {
         meter: &mut EntryMeter,
     ) -> Result<bool, EvalError> {
         let limits = EvalLimits { max_matches: self.max_matches };
-        let evaluation = eval(self.program, root, &limits, meter)?;
+        let evaluation = self.program.eval(root, &limits, meter)?;
         let mut buf = IndexKeyBuf::new();
         for &value in evaluation.values() {
             if match_key(self.key_type, value, &mut buf, meter)?.is_ok() && buf.as_bytes() == key {

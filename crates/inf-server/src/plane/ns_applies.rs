@@ -177,6 +177,12 @@ impl NsApplies {
         self.origins[peer_index(self.cell, origin)].queue.is_empty()
     }
 
+    /// Whether `origin` has a lane of `number` open: one compare while it has
+    /// none at all.
+    pub(super) fn has_lane(&self, origin: CellId, number: LaneNumber) -> bool {
+        self.origins[peer_index(self.cell, origin)].lane_of(number).is_some()
+    }
+
     /// Applies of `origin` that wait for its pump or in a lane, or run.
     #[cfg(test)]
     pub(super) fn len_for(&self, origin: CellId) -> usize {

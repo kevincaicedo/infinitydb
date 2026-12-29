@@ -674,6 +674,9 @@ fn s27_write_repeat_row(
     let mut raw = String::new();
     let mut replies_total: u64 = 0;
     let mut busy_total: u64 = 0;
+    // Before each leg-set, never between its repeats: whether they decay is the row.
+    let idle_s = reference_idle_s(flags)?;
+    s35_idle(idle_s, "the s27 provoked set");
     {
         let (server, port) = s27_spawn(flags, infinityd, cells, data_root, Some(1))?;
         let before = scrape_cells(port, cells)?;
@@ -725,6 +728,7 @@ fn s27_write_repeat_row(
     let mut max_us_worst: u64 = 0;
     let mut first_rep_ops_per_sec = 0.0f64;
     let mut last_rep_ops_per_sec = 0.0f64;
+    s35_idle(idle_s, "the s27 D5 set");
     {
         let (server, port) = s27_spawn(flags, infinityd, cells, data_root, None)?;
         for rep in 0..S27_REPEATS {
@@ -770,7 +774,7 @@ fn s27_write_repeat_row(
 /// `--leg-idle-s` overrides; 0 for harness smoke.
 const S35_LEG_IDLE_S: u64 = 40;
 
-/// The idle before a drive leg of S29's row and of M2's: on the reference box
+/// The idle before a drive leg of S27's and S29's rows and of M2's: on the reference box
 /// `--leg-idle-s`, [`S35_LEG_IDLE_S`] where it is not given; elsewhere none.
 pub(crate) fn reference_idle_s(flags: &Flags) -> Result<u64, String> {
     let default = if flags.bool("reference-box") { S35_LEG_IDLE_S } else { 0 };

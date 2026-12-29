@@ -84,6 +84,8 @@ mod park;
 mod pool_wait;
 mod run;
 mod second_life;
+#[cfg(test)]
+mod stage_bound;
 mod stop_tick;
 mod tier_budget;
 mod timers;
@@ -746,12 +748,11 @@ impl DurableScenario {
             ckpt_overrun: None,
             reorder_oracle: false,
             ckpt_direct_refused_after: None,
-            // M4.5-S39a: seeds ≡ 3 (mod 4) — odd, so the `Direct` class
-            // whose aligned frames the policy holds (on packed segments
-            // it never engages) — run the fill policy at its design
-            // point (1 ms window, 16 KiB target); the m2 durability and
-            // log-quiescence oracles hold unchanged.
-            fill: if seed % 4 == 3 { m2_fill_config() } else { Default::default() },
+            // The fill hold at its design point, as a node ships it
+            // (ADR-0277 D2): every `Buffered` seed, half of them with the
+            // group hold below, and half of the `Direct` ones. Seeds ≡ 1
+            // (mod 4) keep a log that holds nothing in every sweep.
+            fill: if seed % 4 == 1 { Default::default() } else { m2_fill_config() },
             // M4.5-S43 (ADR-0092 D3): seeds ≡ 0 (mod 4) — `Buffered`, K = 1 —
             // run the FLUSH-class group hold at the measured arm's window.
             group: if seed.is_multiple_of(4) {

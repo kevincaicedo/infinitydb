@@ -197,3 +197,33 @@ fn a_frame_a_writer_waits_to_drain_is_not_held_for_fill() {
     a_write_past_the_room_left(SegmentIoMode::Direct);
     a_write_past_the_room_left(SegmentIoMode::Buffered);
 }
+
+/// A document that fits an empty staging buffer and not what a held frame leaves of it is
+/// refused, `-BUSY`, and its client is on no wait list. Oracle: the frame it was refused for is
+/// written at once, so the client's next try finds room (`refused-document-held`). Engagement:
+/// the first frame was held (`hold-unengaged`), and the document was refused for it.
+fn a_document_refused_for_a_held_frame(io_mode: SegmentIoMode) {
+    let mut quiet = boot(io_mode);
+    let mut tick = client(&mut quiet, b"tick", b"everysec", &[]);
+    let held = append(&mut quiet, &mut tick, 8 << 10);
+    assert_eq!(held.fill_hold_open, 1, "VACUOUS hold-unengaged: no everysec frame is held");
+    let len = usize::try_from(held.staging_capacity_bytes).expect("fits usize") - (4 << 10);
+    let text = [b"\"", &vec![b'd'; len][..], b"\""].concat();
+    let set: &[&[u8]] = &[b"JSON.SET", b"d", b"$", &text];
+    let refused = quiet.call(&mut tick, set, "JSON.SET");
+    assert!(refused.starts_with(b"-BUSY"), "VACUOUS document-unrefused: {refused:?}");
+    for _ in 0..SETTLE_STEPS {
+        quiet.step();
+    }
+    assert!(
+        stats(&quiet).frames_queued > held.frames_queued,
+        "refused-document-held: the frame a document was refused for is held for fill"
+    );
+    assert_eq!(quiet.call(&mut tick, set, "JSON.SET again"), b"+OK\r\n");
+}
+
+#[test]
+fn a_frame_a_document_was_refused_for_is_not_held_for_fill() {
+    a_document_refused_for_a_held_frame(SegmentIoMode::Direct);
+    a_document_refused_for_a_held_frame(SegmentIoMode::Buffered);
+}

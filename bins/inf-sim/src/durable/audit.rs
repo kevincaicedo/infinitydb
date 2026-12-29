@@ -754,19 +754,15 @@ pub(super) fn engagement_checks(
             );
         }
         let active = stats.log_frame_bytes >= 4 * u64::from(scenario.segment_bytes);
-        // M4.5-S39a: the fill policy holds aligned frames — an active
-        // `Direct` life must have held at least once (the reorder shape
+        // The fill policy holds a frame on either layout (ADR-0277): an
+        // active life must have held at least once (the reorder shape
         // asserts the same below with its own wording).
-        if scenario.fill.enabled()
-            && scenario.io_mode == SegmentIoMode::Direct
-            && active
-            && stats.frame_waits_fill == 0
-        {
+        if scenario.fill.enabled() && active && stats.frame_waits_fill == 0 {
             report.violations.push(
                 Clause::here(),
                 format!(
-                    "FILL ARM VACUOUS seed {seed:#x} cell {cell}: {} frame bytes on the aligned \
-                     class, the policy never held a frame",
+                    "FILL ARM VACUOUS seed {seed:#x} cell {cell}: {} frame bytes, the policy \
+                     never held a frame",
                     stats.log_frame_bytes
                 ),
             );

@@ -144,7 +144,8 @@ fn signal(server: &Server, signal: &str) {
 fn four_hundred_ready_requests_are_answered_in_a_few_submits() {
     const CLIENTS: usize = 400;
     const SUBMITS_MOST: u64 = 6;
-    /// The shortest request, so a turn's bytes are no bound here: 400 are 2,400 of 1,024 a turn.
+    /// The shortest request: a turn's 1,024 received bytes are 170 of these and 51 `GET`s, so 400
+    /// take three turns and not seven.
     const SHORT: &[u8] = b"PING\r\n";
     let (server, port) = spawn(1);
     let mut scrape = resp::connect("127.0.0.1", port).unwrap();

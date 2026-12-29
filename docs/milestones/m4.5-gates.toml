@@ -1150,7 +1150,7 @@ informational = true
 [[gate]]
 id = "idx_pair_ns_1"
 name = "Index write price: one entry out and one in, 1 index"
-threshold = 2000.0
+threshold = 1990.0
 comparator = "<="
 unit = "ns of a cell a pair, all in"
 tier = "linux-reference-box"
@@ -1174,7 +1174,8 @@ measured_by = "gate-run m4.5 --only-s17, median of replicates"
 # latency counts from the slot a request was due at. A leg runs twice a
 # replicate: the pair apart by more than its row's budget (a p50 3 %, a p99
 # 5 %, a rate 2 %, a page rate 0.5 %) voids the row, and a reading within that
-# budget of its bar decides nothing. What turns the point rows red, in every
+# budget of its bar decides nothing. The point query's p99 alone stands beside
+# such a pair where twice its distance would not carry it to its bar. What turns the point rows red, in every
 # session: equalities on a value 7.8 % of the documents hold, which answer a
 # page. What makes a page row vacuous: a leg with no write beside it, and a
 # node with fewer cells than the row's.

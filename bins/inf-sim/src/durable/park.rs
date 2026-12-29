@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use inf_foundation::rng::SplitMix64;
-use inf_foundation::time::{Nanos, VirtualClock};
+use inf_foundation::time::{Clock, Nanos, VirtualClock};
 use inf_server::{SimDisk, StallConfig};
 
 use super::{
@@ -92,11 +92,31 @@ impl Quiet {
         assert!(watched < scenario.cells, "the watched cell is on the node");
         let clock = Rc::new(VirtualClock::new(Nanos(1)));
         let disk = build_disk(scenario.seed, Some(&StallConfig::write_reorder()));
+        let rng = SplitMix64::new(scenario.seed);
+        Quiet::recovered(scenario, (disk, clock, rng), watched)
+    }
+
+    /// The power is cut, and the node boots from what the disk kept. The
+    /// connections are gone with the first one.
+    pub(super) fn cut_and_reboot(self, scenario: &DurableScenario) -> Quiet {
+        let Quiet { node, rng, clock, disk, watched, .. } = self;
+        drop(node);
+        disk.hold_barriers(None);
+        TraceObserver::default().power_cut(&disk, clock.now(), scenario.seed ^ 0x57A6_E001);
+        Quiet::recovered(scenario, (disk, clock, rng), watched)
+    }
+
+    /// The node of `scenario` over `disk`, once it answers.
+    fn recovered(
+        scenario: &DurableScenario,
+        (disk, clock, rng): (SimDisk, Rc<VirtualClock>, SplitMix64),
+        watched: u16,
+    ) -> Quiet {
         let observer = TraceObserver::default();
         let node = boot(scenario, PathBuf::from("node"), &disk, &clock, &observer).expect("boot");
         let mut quiet = Quiet {
             node,
-            rng: SplitMix64::new(scenario.seed),
+            rng,
             clock,
             disk,
             step_ns_max: scenario.step_ns_max,
