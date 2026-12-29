@@ -506,17 +506,26 @@ redis-cli INF.NS SET sessions MAXMEMORY 0
   death) and refuse these keys too — one budget authority per namespace.
   The budget is each cell's, and a namespace fills it: a cell keeps up to
   `MEM-BUDGET` + `MAINTAIN-SLICE` of its records in memory and lets the
-  oldest go past that. Neither `maxmemory` nor `used_memory` counts them, so
-  plan cells × (`MEM-BUDGET` + `MAINTAIN-SLICE`) for each tiered namespace
-  beside `maxmemory`; `INFO tiering` reports `tiering_committed_bytes`.
+  oldest go past that. A disk under pressure ends that: from 7/8 of
+  `DISK-BUDGET`, or while a write stands refused for want of disk, a cell
+  lets go of what it has flushed, so that compaction can take the files.
+  Neither `maxmemory` nor `used_memory` counts these records, so plan
+  cells × (`MEM-BUDGET` + `MAINTAIN-SLICE`) for each tiered namespace beside
+  `maxmemory`; `INFO tiering` reports `tiering_committed_bytes`, of the cell
+  that answers alone.
+  A lowered `MEM-BUDGET` is given back one `MAINTAIN-SLICE` a turn of the
+  cell's loop. A write that needs room meanwhile waits for it,
+  `TAIL-STALL-TIMEOUT` at most, and is then answered `-STALLED`: lower a
+  large budget in steps.
   `INFO memory` adds those budgets up (`tiering_budget_bytes`) beside the
   memory this process may take (`tiering_budget_memory_bytes`: the machine's,
-  or its cgroup's limit where that is less, read at boot; 0 is not known, as
-  on macOS). `tiering_budget_over_memory:1`, and one `WARNING` line in the
+  or its cgroup's limit where that is less, cgroup v2 alone, read at boot; 0
+  is not known, as on macOS). `tiering_budget_over_memory:1`, and one `WARNING` line in the
   log, say that the first is past the second; nothing is refused. The sum
   holds neither `maxmemory`, nor the tables' indexes, nor the buffers of the
   log and the connections: 0 is no promise that the node fits.
-- Like `maxmemory`, a per-namespace budget divides across cells.
+- Like `maxmemory`, a namespace's `MAXMEMORY` divides across cells; a tiered
+  namespace's `MEM-BUDGET` does not: each cell has all of it.
 
 ### Durable writes that outrun the disk
 
