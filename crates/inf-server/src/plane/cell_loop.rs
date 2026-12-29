@@ -1656,7 +1656,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                             // generation-exact.
                             store
                                 .idx_set_catalog_state(id, inf_store::IndexState::Ready)
-                                .expect("Backfilling → Ready is an ADR-0075 D3 edge");
+                                .expect("Backfilling → Ready is an ADR-0216 D2 edge");
                         }
                     }
                     // Cell 0 reports what is `Ready` here until the hint

@@ -589,7 +589,7 @@ impl Keyspace {
                     if self.idx_registry().cell_state(id) == Some(IndexState::Backfilling) {
                         self.idx_registry_mut()
                             .set_cell_state(id, IndexState::Ready)
-                            .expect("Backfilling → Ready is an ADR-0075 D3 edge");
+                            .expect("Backfilling → Ready is an ADR-0216 D2 edge");
                     }
                     stats.completed += 1;
                 }
@@ -772,7 +772,7 @@ impl Keyspace {
             if declared {
                 self.idx_registry_mut()
                     .set_cell_state(id, IndexState::Backfilling)
-                    .expect("Declared → Backfilling is an ADR-0075 D3 edge");
+                    .expect("Declared → Backfilling is an ADR-0216 D2 edge");
                 if self
                     .idx_registry()
                     .get_by_id(id)
@@ -780,7 +780,7 @@ impl Keyspace {
                 {
                     self.idx_registry_mut()
                         .set_catalog_state(id, IndexState::Backfilling)
-                        .expect("Declared → Backfilling is an ADR-0075 D3 edge");
+                        .expect("Declared → Backfilling is an ADR-0216 D2 edge");
                 }
             }
             self.backfill.push(BackfillJob {

@@ -652,6 +652,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_probe_exit_ignored)',
     'cfg(inf_canary_probe_label_wrong)',
     'cfg(inf_canary_probe_never_plateau)',
+    'cfg(inf_canary_program_passes_its_own)',
     'cfg(inf_canary_promoted_extent_inline)',
     'cfg(inf_canary_prospect_refused_on_replay)',
     'cfg(inf_canary_prospect_skip)',
