@@ -1107,6 +1107,7 @@ fn main() {
                 lines::end(1, format!("infinityd: boot refused: {refused}"), LINE_LATE);
             }
         };
+        control.set_machine_memory(inf_runtime::net::machine_memory_bytes().unwrap_or(0));
         // Device-model lifecycle (M4.5-S42, ADR-0091 D1): the file, the
         // device's identity, and — under `auto` — the probe, before any
         // cell starts. A malformed or foreign file is a refusal, never a

@@ -366,6 +366,9 @@ rows=(
   "inf_canary_fetch_uncharged crate-test inf-store test:index_alias a_write_set_of_aliases_is_charged_per_record_fetch"
   # D10: the death side shrinks without clearing (a no-op past the length).
   "inf_canary_death_scratch_kept crate-test inf-store lib death_scratch_is_released_after_a_large_death_and_a_large_backfill"
+  # The tiered budgets' sum against the machine's memory (ADR-0053 D1). Planted, each namespace's MAINTAIN-SLICE is
+  # left out, so budgets that pass the memory by it alone are said to fit.
+  "inf_canary_tier_budget_drops_slice crate-test inf-server lib the_tiered_budgets_are_held_against_the_machines_memory A SUM WITHOUT ITS SLICES"
   "inf_canary_write_set_split_cap crate-test inf-store lib write_set_table_retention_is_one_combined_bound"
   # D9: every walk budget is ignored.
   "inf_canary_walk_unbounded crate-test inf-store test:index_alias alias_group_of_eight_serves_and_of_nine_degrades"

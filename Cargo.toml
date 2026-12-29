@@ -1160,6 +1160,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_through_into_holes)',
     'cfg(inf_canary_through_takes_neighbour)',
     'cfg(inf_canary_tier_barrier_early)',
+    'cfg(inf_canary_tier_budget_drops_slice)',
     'cfg(inf_canary_tier_flush_wedges)',
     'cfg(inf_canary_tier_group_whole_round)',
     'cfg(inf_canary_tier_plan_every_namespace)',

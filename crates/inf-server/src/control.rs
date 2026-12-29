@@ -1508,6 +1508,8 @@ pub struct DdlGauges {
     idx_readiness_confirmed: AtomicU64,
     /// The retained namespace section's encoded size.
     catalog_ns_retained_bytes: AtomicU64,
+    /// What the tiered budgets may take, against what this machine has.
+    tier_budgets: budget::TierBudgets,
 }
 
 impl DdlGauges {
@@ -1529,6 +1531,7 @@ impl DdlGauges {
             idx_readiness_applied: AtomicU64::new(0),
             idx_readiness_confirmed: AtomicU64::new(0),
             catalog_ns_retained_bytes: AtomicU64::new(0),
+            tier_budgets: budget::TierBudgets::default(),
         }
     }
 
@@ -2283,6 +2286,7 @@ impl CatalogWriter {
         gauges.pending.store(u64::from(self.pending.is_some()), Ordering::Relaxed);
         let retained = u64::try_from(self.namespaces.encoded_bytes()).unwrap_or(u64::MAX);
         gauges.catalog_ns_retained_bytes.store(retained, Ordering::Relaxed);
+        self.judge_tier_budgets();
     }
 }
 
@@ -2640,6 +2644,7 @@ impl<J: SegmentFile + FinalClose> ControlParts<J> {
 
 mod boot;
 pub use boot::{load_catalog, load_catalog_from};
+mod budget;
 mod commit;
 mod index;
 use index::{ControlQueue, IndexCounters, IndexRequest};
