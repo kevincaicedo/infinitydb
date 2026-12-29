@@ -2951,6 +2951,14 @@ ordered_rows=(
   "inf_canary_probe_exit_ignored crate-test inf-bench test:gate_exit m2_only_always_probes_and_enforces_measured_dispositions WRONG_EXIT:"
   "inf_canary_probe_label_wrong crate-test inf-bench test:gate_exit m2_only_always_probes_and_enforces_measured_dispositions WRONG_LABEL:"
   "inf_canary_probe_never_plateau crate-test inf-bench test:gate_exit m2_only_always_probes_and_enforces_measured_dispositions runs read PLATEAU:"
+  # An owner runs a statement's legs, an index's or a namespace's change, a node setting and a checkpoint's
+  # request as it reads them, so each waits at its origin for its connection's own commands in a durable
+  # namespace (ADR-0278 D1). Planted, none waits: it passes the write, or the read, that its owner's pump holds.
+  "inf_canary_program_passes_its_own crate-test inf-sim lib a_config_set_waits_for_its_connections_parked_write program-passed-its-own"
+  "inf_canary_program_passes_its_own crate-test inf-sim lib a_drop_waits_for_its_connections_blob_write program-passed-its-own"
+  "inf_canary_program_passes_its_own crate-test inf-sim lib a_point_statement_shows_its_connections_parked_write program-passed-its-own"
+  "inf_canary_program_passes_its_own crate-test inf-sim lib a_statement_shows_no_older_value_than_the_read_before_it older-than-the-read"
+  "inf_canary_program_passes_its_own crate-test inf-sim lib every_other_program_waits_for_its_connections_parked_write program-passed-its-own"
   # Every admit's refusal is counted once on the live lane, none in a replay (ADR-0227 D8, D19).
   # Planted, the add sits on the replay's arm: the live refusals read 0, the replay's 1.
   "inf_canary_prospect_refused_on_replay crate-test inf-store test:index_prospect every_admit_refusal_is_counted_once unequal to the refused admits"

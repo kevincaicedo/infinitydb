@@ -507,6 +507,11 @@ pub struct NodeState {
     /// (cell scope).
     #[cfg(feature = "test-support")]
     pub send_waits: Cell<u64>,
+    /// The times this cell's pumps held a statement, an index's or a
+    /// namespace's change, a node setting or a checkpoint's request behind
+    /// their connection's own commands in a durable namespace (cell scope).
+    #[cfg(feature = "test-support")]
+    pub program_holds: Cell<u64>,
     /// The receives this cell's connections disarmed at a queue's high water
     /// (ADR-0229 D7; cell scope, `# Tripwires`).
     pub conn_recv_disarms: Cell<u64>,
