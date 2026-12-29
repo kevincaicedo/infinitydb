@@ -64,7 +64,7 @@ fn a_durable_mset_is_admitted_by_every_key() {
         assert_eq!(quiet.call(always, &[b"SET", b"{h}", b"v"], "SET"), b"+OK\r\n");
         let wrote = |cell: &usize| stats(&quiet, *cell).records_appended > before[*cell];
         let owner = (0..2).find(wrote).expect("VACUOUS owner-unknown");
-        owners.push(owner == usize::from(home));
+        owners.push(owner == home);
 
         quiet.disk.hold_barriers(Some(|_| true));
         always.send(&mut quiet.node, &[b"SET", b"{h}", b"v"]);
