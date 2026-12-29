@@ -3102,10 +3102,15 @@ fn a_durable_key_named_twice_recovers_the_last_value_applied() {
 
     let node = Node::start_durable(1, &dir);
     let mut c = connect_use(&node, b"pay");
-    c.write_all(&cmd(&[b"GET", b"many"])).expect("write");
-    read_exactly(&mut c, &[&b"$8300\r\n"[..], &last, b"\r\n"].concat());
-    c.write_all(&cmd(&[b"GET", b"twice"])).expect("write");
-    read_exactly(&mut c, b"$2\r\naa\r\n");
+    for (key, value) in [(&b"many"[..], &last[..]), (b"twice", b"aa")] {
+        // Its length first, a line: a lost value is a shorter reply than the one below waits for.
+        c.write_all(&cmd(&[b"STRLEN", key])).expect("write");
+        let (length, key_text) = (read_line(&mut c), String::from_utf8_lossy(key));
+        assert_eq!(length, format!(":{}\r\n", value.len()).into_bytes(), "{key_text} came back");
+        c.write_all(&cmd(&[b"GET", key])).expect("write");
+        let head = format!("${}\r\n", value.len());
+        read_exactly(&mut c, &[head.as_bytes(), value, b"\r\n"].concat());
+    }
     drop(c);
     node.stop();
     std::fs::remove_dir_all(&dir).ok();
