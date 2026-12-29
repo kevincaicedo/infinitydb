@@ -7,7 +7,9 @@
 //! each match's **value**; a mutation's walk also keeps its **location
 //! path** — entry-ordinal steps from the root — the form-agnostic identity
 //! that makes document-order sorting, dedup and the overlap of an ancestor
-//! with its descendant pure integer work (D3). Both are one `run` (D5).
+//! with its descendant pure integer work (D3). Both are one `run` (D5); a
+//! read of a path of one value takes its hops instead ([`SinglePath::read`])
+//! and is held to that walk by test.
 //!
 //! Bounded everything (L9/L5): every entry a selection passes is charged to
 //! the command's [`EntryMeter`], whose end is a typed refusal (ADR-0217
@@ -1079,8 +1081,8 @@ pub struct VisitOutcome {
 /// being recorded as a location path — the predicate VM tests values
 /// existentially and never materializes the match set (no `Evaluation`, no
 /// step trail).
-/// Selector semantics and charges are [`advance`], the same core [`eval`]
-/// drives, so this cannot diverge from the frozen order/dedup rules
+/// Selector semantics and charges are [`advance`], the same core the
+/// recorded walks drive, so this cannot diverge from the frozen order/dedup rules
 /// (ADR-0217 D4) — this loop differs only in match
 /// delivery and storage discipline; plain `Child`/`Index` chains take
 /// the established ADR-0043 D1 simple lane ([`visit_simple`]) with
