@@ -3407,6 +3407,9 @@ ordered_rows=(
   # the neighbours' bytes in its first and last page.
   "inf_canary_release_pages_none crate-test inf-alloc lib whole_pages_go_back_and_no_neighbours_byte_moves pages-kept:"
   "inf_canary_release_pages_outward crate-test inf-alloc lib whole_pages_go_back_and_no_neighbours_byte_moves neighbour-moved:"
+  # ADR-0053 D1: the head follows slice by slice, and the cell does not park between two. Planted, an
+  # idle cell on a pressed disk lets go of a slice a park, ten a second.
+  "inf_canary_release_waits_out_a_park crate-test inf-sim lib a_head_far_behind_the_flush_meets_a_checkpoint_a_cut_and_a_pressed_disk HEAD-WAITS-OUT-A-PARK"
   # ADR-0266 D6: a write that all the dead bytes, given back, would not let in asks for nothing.
   # Planted, it is remembered, and has file after file copied.
   "inf_canary_remembers_what_nothing_lets_in crate-test inf-store lib a_write_that_no_dead_byte_would_let_in_is_not_remembered REMEMBERED"

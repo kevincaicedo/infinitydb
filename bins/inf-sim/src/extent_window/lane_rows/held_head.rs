@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 
 use inf_foundation::rng::Entropy;
+use inf_runtime::CellPlane;
 
 use super::walk_room::{key, table};
 use super::*;
@@ -21,6 +22,8 @@ const COMMANDS: usize = 256;
 const ROUNDS: u64 = 16;
 /// What stands behind the flush at least, for a life to count as one that holds.
 const HELD: u64 = 2 << 20;
+/// The default `MAINTAIN-SLICE`, one step of the head.
+const SLICE: u64 = 1 << 20;
 
 type Model = BTreeMap<u64, Vec<u8>>;
 
@@ -33,6 +36,10 @@ pub(super) fn select(rig: &mut Rig) -> usize {
 /// The bytes that are on the disk and in memory still.
 fn held(rig: &Rig) -> u64 {
     table(rig, |table| table.space().flushed().to_raw() - table.space().head().to_raw())
+}
+
+fn pressed(rig: &Rig) -> bool {
+    table(rig, |table| table.disk_pressure(table.disk_admission_used()))
 }
 
 fn resolved_cold(rig: &Rig) -> u64 {
@@ -102,7 +109,7 @@ fn checkpoint(rig: &mut Rig, user: usize) {
 /// own in each, or in none; then a disk pressed by what the head held back.
 #[test]
 fn a_head_far_behind_the_flush_meets_a_checkpoint_a_cut_and_a_pressed_disk() {
-    let (mut lives_held, mut named, mut promoted, mut cold) = (0, 0, 0, 0);
+    let (mut lives_held, mut named, mut promoted, mut cold, mut followed) = (0, 0, 0, 0, 0);
     for seed in 0..8 {
         let leg = ExtentWindowLeg::Burst;
         let shape = BootShape { mesh: leg.mesh(), ..BootShape::default() };
@@ -160,7 +167,24 @@ fn a_head_far_behind_the_flush_meets_a_checkpoint_a_cut_and_a_pressed_disk() {
         let (before, stood, behind) = (slices(&rig), head(&rig), held(&rig));
         assert!(behind > 0, "VACUOUS: nothing is held back");
         let press: [&[u8]; 5] = [b"INF.NS", b"SET", NS, b"DISK-BUDGET", b"4mb"];
-        assert_eq!(rig.call(user, &press), OK);
+        rig.send(user, &press);
+        let mut slices_on = 0;
+        for _ in 0..STALL_STEPS {
+            let was = head(&rig);
+            rig.step();
+            let more = held(&rig) >= SLICE && pressed(&rig);
+            if head(&rig) == was + SLICE && more {
+                let node = rig.node.as_mut().expect("a life");
+                assert!(node.plane_mut(OWNER).before_park(), "HEAD-WAITS-OUT-A-PARK");
+                slices_on += 1;
+            }
+            if head(&rig) > stood && !more {
+                break;
+            }
+        }
+        followed += slices_on;
+        rig.drain();
+        assert_eq!(rig.replies(user), [OK]);
         // Where one open file holds the dead bytes, a refused write asks for its seal.
         let refused = rig.call(user, &[b"SET", b"new", &[b'n'; 1024]]);
         assert!(refused.starts_with(b"-DISKFULL"), "VACUOUS: the disk is not pressed");
@@ -168,17 +192,18 @@ fn a_head_far_behind_the_flush_meets_a_checkpoint_a_cut_and_a_pressed_disk() {
         // nothing of the head.
         rig.until("the head's step on a pressed disk", |rig| head(rig) > stood);
         rig.until("a file taken under pressure", |rig| slices(rig) > before);
-        rig.until("the pressure's end", |rig| {
-            table(rig, |table| !table.disk_pressure(table.disk_admission_used()))
-        });
+        rig.until("the pressure's end", |rig| !pressed(rig));
         audit(&mut rig, user, &model, "behind a pressed disk");
         rig.cut_and_boot();
         user = select(&mut rig);
         audit(&mut rig, user, &model, "after the last cut");
         rig.finish();
     }
-    let met = format!("{lives_held} lives held, {named} named, {cold} cold, {promoted} promoted");
+    let met = format!(
+        "{lives_held} lives held, {named} named, {cold} cold, {promoted} promoted, \
+         {followed} slices behind which the cell did not park"
+    );
     println!("HELD {met}");
     assert!(lives_held >= 8 && named >= 8, "VACUOUS: {met}");
-    assert!(cold >= 1_000 && promoted >= 300, "VACUOUS: {met}");
+    assert!(cold >= 1_000 && promoted >= 300 && followed >= 8, "VACUOUS: {met}");
 }
