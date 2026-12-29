@@ -121,6 +121,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         frame_waits_pace: 0,
         write_stall_max_us: 0,
         reopened_packed_tails: 0,
+        packed_ends_aligned: 0,
         segments_recycled: 0,
         recycle_misses: 0,
         throughs_unmapped: 0,
@@ -491,7 +492,14 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             && scenario.io_mode == SegmentIoMode::Direct
             && lift_ns.is_none()
         {
-            match crate::lift::plant_torn_tail(&disk, Path::new("node"), scenario.cells, torn_ns) {
+            let aligned = scenario.prelude.and_then(|prelude| prelude.aligned_cell);
+            match crate::lift::plant_torn_tail(
+                &disk,
+                Path::new("node"),
+                scenario.cells,
+                torn_ns,
+                aligned,
+            ) {
                 Ok(cells) => report.torn_plants += cells.len() as u64,
                 Err(what) => {
                     fail(&mut report, Clause::here(), format!("torn-tail plant: {what}"));
@@ -499,7 +507,22 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 }
             }
         }
-        node = match boot(scenario, PathBuf::from("node"), &disk, &clock, &observer) {
+        // What the FLUSH → FUA boot owes, read off the image it is about to
+        // read: where each cell's packed log ends.
+        let mut ends = Vec::new();
+        if first_life.io_mode == SegmentIoMode::Buffered
+            && scenario.io_mode == SegmentIoMode::Direct
+        {
+            match crate::lift::log_ends(&disk, Path::new("node"), scenario.cells) {
+                Ok(read) => ends = read,
+                Err(what) => {
+                    fail(&mut report, Clause::here(), format!("transition image: {what}"));
+                    return finish(report, &observer, &clock);
+                }
+            }
+        }
+        let life = if cfg!(inf_canary_transition_class_kept) { &first_life } else { scenario };
+        node = match boot(life, PathBuf::from("node"), &disk, &clock, &observer) {
             Ok(node) => node,
             Err(err) => {
                 fail(&mut report, Clause::here(), format!("transition boot refused: {err}"));
@@ -528,32 +551,24 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 return finish(report, &observer, &clock);
             }
         }
-        // The transition's observable: packed tails reopened packed
-        // (FLUSH → FUA); FUA → FLUSH reopens at an aligned v3 end.
-        for cell in 0..usize::from(scenario.cells) {
-            if let Some(stats) = node.plane(cell).durable_stats() {
-                report.reopened_packed_tails += stats.reopened_packed_tails;
+        // The transition's observable: the packed tails reopened packed, on
+        // the plain half the torn prelude tail and on the lift half the
+        // plant's life-2 segment. FUA → FLUSH reopens at an aligned v3 end.
+        let reopened: Vec<u64> = (0..usize::from(scenario.cells))
+            .map(|cell| node.plane(cell).durable_stats().map_or(0, |s| s.reopened_packed_tails))
+            .collect();
+        report.reopened_packed_tails += reopened.iter().sum::<u64>();
+        if !ends.is_empty() {
+            let aligned = ends.iter().filter(|&&end| !transition::ends_unaligned(end)).count();
+            report.packed_ends_aligned += aligned as u64;
+            for fault in transition::tail_faults(&ends, &reopened) {
+                let (seed, k) = (scenario.seed, scenario.frames_in_flight);
+                fail(
+                    &mut report,
+                    Clause::here(),
+                    format!("{fault}, seed {seed:#x}, FLUSH → FUA (K = {k})"),
+                );
             }
-        }
-        // Engagement (batch 34, widened in batch 35): every FLUSH → FUA
-        // transition boot reopens one packed tail per cell — the torn
-        // prelude tail on the plain half, the lift plant's life-2
-        // segment on the lift half (ADR-0086 D4 as amended: ≥ 1 per cell
-        // with a v2 tail).
-        let reopened = report.reopened_packed_tails;
-        if first_life.io_mode == SegmentIoMode::Buffered
-            && scenario.io_mode == SegmentIoMode::Direct
-            && reopened < u64::from(scenario.cells)
-        {
-            fail(
-                &mut report,
-                Clause::here(),
-                format!(
-                    "TRANSITION ARM VACUOUS seed {:#x}: FLUSH → FUA (K = {}) reopened {reopened} \
-                     packed tails on {} cells",
-                    scenario.seed, scenario.frames_in_flight, scenario.cells
-                ),
-            );
         }
         // The lift plant is the arm: a regime whose plant skipped every
         // cell asserts nothing (the skips were only narrated before).

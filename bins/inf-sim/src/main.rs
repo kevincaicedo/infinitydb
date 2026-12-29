@@ -2359,6 +2359,7 @@ struct DurableFold {
     // Transition coverage (ADR-0086 D4 as amended): packed tails reopened
     // under a `Direct` rotor at the `m2-mode-transition` restart.
     reopened_packed_tails: u64,
+    packed_ends_aligned: u64,
     // Recycling coverage (ADR-0090 D5): segments recycled, pool misses +
     // fallbacks, rotations, and residue the reboots proved.
     recycled: u64,
@@ -2458,6 +2459,7 @@ impl DurableFold {
         self.waits_pace += report.frame_waits_pace;
         self.stall_max_us = self.stall_max_us.max(report.write_stall_max_us);
         self.reopened_packed_tails += report.reopened_packed_tails;
+        self.packed_ends_aligned += report.packed_ends_aligned;
     }
 
     /// Recycling, the pool wait and the lift regime.
@@ -2514,6 +2516,7 @@ impl DurableFold {
             waits_pace,
             stall_max_us,
             reopened_packed_tails,
+            packed_ends_aligned,
             ckpt_downgrades,
             bound_splits,
             waits_fill,
@@ -2536,7 +2539,8 @@ impl DurableFold {
              deferrals:{budget_deferrals} unattainable:{budget_unattainable} \
              ckpt_block_wait_ns_max:{block_wait_ns_max} waits_pace:{waits_pace} \
              write_stall_max_us:{stall_max_us}], \
-             reopened_packed_tails:{reopened_packed_tails} ckpt_downgrades:{ckpt_downgrades} \
+             reopened_packed_tails:{reopened_packed_tails} \
+             packed_ends_aligned:{packed_ends_aligned} ckpt_downgrades:{ckpt_downgrades} \
              bound_splits:{bound_splits} waits_fill:{waits_fill} waits_group:{waits_group}, log \
              oracles \
              [idle_tick_violations:{idle_tick_violations} \
@@ -2607,6 +2611,7 @@ impl DurableFold {
             waits_pace,
             stall_max_us,
             reopened_packed_tails,
+            packed_ends_aligned,
             ckpt_downgrades,
             bound_splits,
             waits_fill,
@@ -2629,7 +2634,8 @@ impl DurableFold {
              budget_deferrals={budget_deferrals} budget_unattainable={budget_unattainable} \
              ckpt_block_wait_ns_max={block_wait_ns_max} \
              waits_pace={waits_pace} write_stall_max_us={stall_max_us} \
-             reopened_packed_tails={reopened_packed_tails} ckpt_downgrades={ckpt_downgrades} \
+             reopened_packed_tails={reopened_packed_tails} \
+             packed_ends_aligned={packed_ends_aligned} ckpt_downgrades={ckpt_downgrades} \
              ckpt_bound_splits={bound_splits} waits_fill={waits_fill} waits_group={waits_group} \
              idle_tick_violations={idle_tick_violations} frames_awaiting_max={frames_awaiting_max} \
              fsync_entries_max={fsync_entries_max} \
