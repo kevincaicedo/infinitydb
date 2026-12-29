@@ -4030,6 +4030,9 @@ ordered_rows=(
   # A ring holds the data directory from before its first request (ADR-0222 D3). Planted, it
   # registers nothing and is still given a pin.
   "inf_canary_ring_unpinned crate-test inf-runtime/uring test:owner_hold the_lock_outlives_the_holds_descriptor_in_the_ring_and_ends_with_it the ring alone holds the directory"
+  # Who waits for the staging's room is woken before the turn's seal (ADR-0083 D1). Planted, after it too: every
+  # waiter takes the empty buffer first, and a write that reads its cold record again meets a full one each time.
+  "inf_canary_room_wakes_after_seal crate-test inf-sim lib a_write_that_reads_again_after_a_wait_for_room_ends read-again-without-end"
   # A frame's checksum is carried from one build slice to the next (ADR-0225 D2). Planted,
   # each slice starts its sum over: a frame built in two slices seals another checksum.
   "inf_canary_root_build_sum_restarts crate-test inf-log test:root_vectors root_frame_vectors WRITES ANOTHER FRAME"
