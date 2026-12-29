@@ -1330,6 +1330,9 @@ ordered_rows=(
   "inf_canary_apply_subscriptions_kept crate-test inf-server lib an_apply_s_context_holds_no_box an apply's context holds a box"
   # An op's arguments are a view of its frame: every length is read before the view exists.
   "inf_canary_args_unchecked_tail crate-test inf-fabric lib a_frame_cut_in_any_argument_is_refused args cut at"
+  # A SET with NX or XX stays on its pump while its cold record is read (ADR-0278 D9). Planted, it leaves
+  # for a lane as a plain one does.
+  "inf_canary_asking_set_leaves crate-test inf-sim lib a_set_with_a_condition_stays_on_its_pump condition-left-its-pump"
   # A call on an index state its edge does not leave asserts in a debug build and is counted in a
   # release one, which the simulator is: every cell's count and cell 0's `INFO` line read 0.
   # Planted, each attach table's first install makes one such call: both read 1.
@@ -4030,6 +4033,9 @@ ordered_rows=(
   # A ring holds the data directory from before its first request (ADR-0222 D3). Planted, it
   # registers nothing and is still given a pin.
   "inf_canary_ring_unpinned crate-test inf-runtime/uring test:owner_hold the_lock_outlives_the_holds_descriptor_in_the_ring_and_ends_with_it the ring alone holds the directory"
+  # Who waits for the staging's room is woken before the turn's seal (ADR-0083 D1). Planted, after it too: every
+  # waiter takes the empty buffer first, and a write that reads its cold record again meets a full one each time.
+  "inf_canary_room_wakes_after_seal crate-test inf-sim lib a_write_that_reads_again_after_a_wait_for_room_ends read-again-without-end"
   # A frame's checksum is carried from one build slice to the next (ADR-0225 D2). Planted,
   # each slice starts its sum over: a frame built in two slices seals another checksum.
   "inf_canary_root_build_sum_restarts crate-test inf-log test:root_vectors root_frame_vectors WRITES ANOTHER FRAME"
