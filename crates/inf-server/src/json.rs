@@ -155,8 +155,10 @@ fn capture_delta(cx: &ConnCx, program: &PathProgram, op: &ApplyOp<'_>, match_cou
 /// the semantic planner first: one operand replicated over many matches.
 /// It runs before store commit, so refusal leaves state/version/cadence
 /// untouched. The expiry record is reserved conservatively even when the
-/// current document has no TTL. A refusal is returned, not written: the
-/// caller's reply rolls back before the line is answered (ADR-0099 A1).
+/// current document has no TTL, so it is part of what an empty buffer must
+/// hold: refused `-BUSY` for it, a document would be refused at every retry.
+/// A refusal is returned, not written: the caller's reply rolls back before
+/// the line is answered (ADR-0099 A1).
 fn durable_full_fits(cx: &ConnCx, key: &[u8], idoc: &[u8]) -> Result<(), ReplyError<'static>> {
     let Some(admission) = cx.node.doc_log_admission.get() else {
         return Ok(());
@@ -173,18 +175,18 @@ fn durable_full_fits(cx: &ConnCx, key: &[u8], idoc: &[u8]) -> Result<(), ReplyEr
     }
     .encoded_len();
     let expiry = inf_log::RecordView::ExpireAt { ns, at_unix_ms: u64::MAX, key }.encoded_len();
-    if full > admission.record_max {
+    let whole = full.saturating_add(expiry);
+    if whole > admission.record_max {
         return Err(ReplyError::Line("ERR document too large for durable log staging"));
     }
-    if full.saturating_add(expiry) > admission.budget {
+    if whole > admission.budget {
         // Counted with the owner-side admission refusals
         // (`log_admission_busy`): same typed reply, same
         // invisible-to-staging pre-check shape.
         cx.node.log_admission_busy.set(cx.node.log_admission_busy.get() + 1);
         return Err(ReplyError::Line(crate::durable::STAGING_BUSY_ERROR));
     }
-    let passed = full.saturating_add(expiry);
-    cx.node.doc_log_admission.set(Some(DocLogAdmission { passed, ..admission }));
+    cx.node.doc_log_admission.set(Some(DocLogAdmission { passed: whole, ..admission }));
     Ok(())
 }
 
