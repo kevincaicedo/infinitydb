@@ -12044,6 +12044,10 @@ mod ql_stream_cancel;
 #[path = "node_e2e/everysec_age.rs"]
 mod everysec_age;
 
+/// What a write reads of the cold record it displaces, in a file of its own.
+#[path = "node_e2e/cold_head_reads.rs"]
+mod cold_head_reads;
+
 /// Clients that write their pipeline before they read, in a file of its own.
 #[path = "node_e2e/slow_reader.rs"]
 mod slow_reader;

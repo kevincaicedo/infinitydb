@@ -30,14 +30,14 @@ pub(super) enum PumpState {
 /// command runs on, which says so meanwhile.
 pub(super) async fn staging_room<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
-    pump: Option<CellId>,
+    pump: Option<OnPump>,
 ) {
     // Canary: the pump does not say what it waits for.
     let pump = pump.filter(|_| !cfg!(inf_canary_pump_room_unsaid));
     let wait = shared.durable.borrow().as_ref().map(|cell| cell.drained.wait(()));
     let say = |state| {
-        if let Some(CellId(origin)) = pump {
-            shared.ns_pumps.borrow_mut()[usize::from(origin)] = state;
+        if let Some(pump) = pump {
+            shared.ns_pumps.borrow_mut()[usize::from(pump.origin().0)] = state;
         }
     };
     if let Some(wait) = wait {
@@ -76,7 +76,7 @@ pub(super) async fn ns_apply_pump<O: PlaneObserver + 'static, F: SegmentFs + Clo
             park().await;
             continue;
         };
-        match apply_parked(&shared, from, &taken.item, OnPump(from)).await {
+        match apply_parked(&shared, from, &taken.item, OnPump::serving(from)).await {
             Ok(()) => answered(&shared, from, taken),
             Err(by) => leave_pump(&shared, from, taken, by),
         }
@@ -225,7 +225,7 @@ async fn apply_parked<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
     let ns = match tiered {
         Some(ns) if !read.meta().is_some_and(|meta| keyspace_level(meta, &argv)) => ns,
         _ => {
-            apply_flat_one(shared, from, item, &argv, read).await;
+            apply_flat_one(shared, from, item, &argv, read, seat.pump()).await;
             return Ok(());
         }
     };
@@ -264,7 +264,8 @@ async fn apply_parked<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
 }
 
 /// One fabric-origin flat-namespace apply on the pump (M4.5-S27,
-/// ADR-0083 D1): admission parks on `drained` — pacing, the same shape
+/// ADR-0083 D1), or in a lane, whose wait is said of no `pump`: admission
+/// parks on `drained` — pacing, the same shape
 /// the local pump has always had — and on admission success execution
 /// and staging run with no await between, so apply order is the pump's
 /// FIFO. A gated `always` verdict goes to the `gated` task, exactly like
@@ -276,8 +277,12 @@ async fn apply_flat_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
     item: &NsApply,
     argv: &[&[u8]],
     read: NsApplyRead,
+    pump: Option<OnPump>,
 ) {
     let (ns, proto, token, program) = (item.ns, item.proto, item.token, item.program);
+    // Canary: a wait in a lane is said of its origin's pump.
+    #[cfg(inf_canary_lane_speaks_for_pump)]
+    let pump = pump.or(Some(OnPump::serving(from)));
     loop {
         let gate = ApplyGate::on_watermark(read);
         let mut reply = OpenReply::new(shared.take_reply_buf());
@@ -297,7 +302,7 @@ async fn apply_flat_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
                 // namespace's id is never reused (ADR-0015 D2) and its class
                 // is fixed at its creation, so on resume the reading is
                 // still this namespace's, never a successor's under its id.
-                staging_room(shared, Some(from)).await;
+                staging_room(shared, pump).await;
             }
             NsApplyOutcome::Reply => {
                 let outcome = wire_reply(reply.bytes(), reply.outcome());

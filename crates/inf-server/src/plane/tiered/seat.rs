@@ -11,9 +11,22 @@ use super::*;
 #[derive(Copy, Clone)]
 pub(in crate::plane) struct MayWait(());
 
-/// The apply pump of this origin: a queue its other connections stand in.
+/// The apply pump of this origin: a queue its other connections stand in. The
+/// pump alone makes one, and what is said of a pump's state asks for it, so no
+/// command that runs elsewhere speaks for its origin's pump.
 #[derive(Copy, Clone)]
-pub(in crate::plane) struct OnPump(pub(in crate::plane) CellId);
+pub(in crate::plane) struct OnPump(CellId);
+
+impl OnPump {
+    /// For the pump that serves `origin`.
+    pub(in crate::plane) const fn serving(origin: CellId) -> OnPump {
+        OnPump(origin)
+    }
+
+    pub(in crate::plane) const fn origin(self) -> CellId {
+        self.0
+    }
+}
 
 /// Why a command left its pump.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -44,8 +57,8 @@ pub(in crate::plane) trait Seat: Copy {
     const WAITS: bool;
     /// The word to wait here, or the leave.
     fn stay(self, by: LeftBy) -> Result<MayWait, Self::Leave>;
-    /// The origin whose pump the seat is.
-    fn pump(self) -> Option<CellId>;
+    /// The pump, where the seat is one.
+    fn pump(self) -> Option<OnPump>;
 }
 
 impl MayWait {
@@ -63,7 +76,7 @@ impl Seat for MayWait {
         Ok(self)
     }
 
-    fn pump(self) -> Option<CellId> {
+    fn pump(self) -> Option<OnPump> {
         None
     }
 }
@@ -80,8 +93,8 @@ impl Seat for OnPump {
         Err(by)
     }
 
-    fn pump(self) -> Option<CellId> {
-        Some(self.0)
+    fn pump(self) -> Option<OnPump> {
+        Some(self)
     }
 }
 

@@ -198,12 +198,19 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     /// The divert, ADR-0083 D1's one statement: an apply from `from` in `ns`
     /// joins `from`'s FIFO pump instead of running inline when `ns` is tiered
     /// (it can suspend on a cold read, M4-S26), or durable while the pump is
-    /// applying or holds `from`'s work: one connection's commands take effect
-    /// in the order it sent them (ADR-0255 D1). A connection's open lane is not
-    /// asked: only a tiered namespace opens one, and a connection changes its
-    /// namespace once it is owed no reply.
-    pub(super) fn diverts_to_pump(&self, from: CellId, ns: NsId) -> bool {
+    /// applying or holds `from`'s work, or while `lane` has a lane open: one
+    /// connection's commands take effect in the order it sent them (ADR-0255
+    /// D1). A connection has no lane of its own here, since it changes its
+    /// namespace once it is owed no reply; past 2^15 connections a cell its
+    /// number may be another's, whose lane then holds what it sent before.
+    pub(super) fn diverts_to_pump(&self, (from, lane): (CellId, LaneNumber), ns: NsId) -> bool {
         let store = self.store.borrow();
+        if store.is_tiered(ns) {
+            return true;
+        }
+        if store.ns_fsync_class(ns).is_none() {
+            return false;
+        }
         // The origin's pump holds its order while it is not idle.
         #[cfg(not(inf_canary_divert_queue_only))]
         let behind = self.ns_pumps.borrow()[usize::from(from.0)] != PumpState::Idle
@@ -212,7 +219,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         // inline while its origin's pump holds an apply on a cold read.
         #[cfg(inf_canary_divert_queue_only)]
         let behind = !self.ns_applies.borrow().is_empty_for(from);
-        store.is_tiered(ns) || (store.ns_fsync_class(ns).is_some() && behind)
+        // Canary: a lane of its number is not asked for.
+        behind
+            || (!cfg!(inf_canary_divert_passes_the_lane)
+                && self.ns_applies.borrow().has_lane(from, lane))
     }
 
     /// The cell's stall clock (ADR-0249 D9), one count in its keyspace, whose
