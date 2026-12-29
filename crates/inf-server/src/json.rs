@@ -2734,11 +2734,11 @@ mod tests {
     }
 
     /// ADR-0246 I2 at a command's path list: unless a filter path repeats,
-    /// `CommandPaths` allocates one list, the one a command's paths always
-    /// took (`JSON.GET k` is the whole path's), and every argument reads its
-    /// own path. The count is this thread's, from the counting allocator the
-    /// crate's test binary installs, proven live first; a slot list made up
-    /// front counts two, red. Paths compile before the count, as `get_build`
+    /// `CommandPaths`, which a `JSON.GET` of several paths alone makes,
+    /// allocates one list, its paths', and every argument reads its own path.
+    /// The count is this thread's, from the counting allocator the crate's
+    /// test binary installs, proven live first; a slot list made up front
+    /// counts two, red. Paths compile before the count, as `get_many`
     /// compiles them through the cache.
     #[test]
     fn a_command_path_list_allocates_once_until_a_filter_repeats() {
@@ -2749,9 +2749,7 @@ mod tests {
         drop(std::hint::black_box(Vec::<u8>::with_capacity(1)));
         assert_eq!(counter.thread_allocations() - before, 1, "the counter is live");
         let filter = b"$.a[?(@.p > 1)]".as_slice();
-        let cases: [(&[&[u8]], Option<u64>); 6] = [
-            (&[WHOLE_PATH], Some(1)),
-            (&[b"$.a"], Some(1)),
+        let cases: [(&[&[u8]], Option<u64>); 4] = [
             (&[b"$.a", b"$.b", b"$.a"], Some(1)),
             (&[filter, b"$.a"], None),
             (&[filter, filter, b"$.a"], None),
