@@ -488,7 +488,7 @@ rows=(
   # between the two completions, which one seed in six has: a change of the
   # tier's timing moves it (`canary-lane.py --reseed` finds the next). Its
   # row in the ordered part holds the order itself, at any timing.
-  "inf_canary_tier_barrier_early m4-tier-budget footer --tier-leg eight-1mb --seed 0xC11E0C"
+  "inf_canary_tier_barrier_early m4-tier-budget footer --tier-leg eight-1mb --seed 0xC11E11"
   # Every idle namespace with work plans in the same turn: the eight
   # namespaces' per-iteration plan count reads two or more.
   "inf_canary_tier_plan_every_namespace m4-tier-budget TIER-PLAN --tier-leg eight-1mb"
