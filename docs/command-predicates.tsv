@@ -132,7 +132,7 @@ S5	1	crates/inf-server/src/plane/dispatch.rs	is_ns_ddl_sub
 S5	1	crates/inf-server/src/plane/dispatch.rs	is_scatter
 S5	1	crates/inf-server/src/plane/dispatch.rs	scatter_fan_legs
 S5	5	crates/inf-server/src/plane/fabric.rs	handle_apply
-S5	1	crates/inf-server/src/plane/fabric.rs	handle_apply_ns
+S5	1	crates/inf-server/src/plane/fabric.rs	handle_fabric_leaf
 S5	1	crates/inf-server/src/plane/ns_ddl.rs	program_ns_ddl
 S5	1	crates/inf-server/src/plane/pumps.rs	apply_parked
 S5	2	crates/inf-server/src/plane/shared.rs	Shared::apply_counted
@@ -181,7 +181,7 @@ S6	1	crates/inf-server/src/json.rs	tests::run
 S6	1	crates/inf-server/src/plane.rs	ServerPlane::needs_fabric
 S6	1	crates/inf-server/src/plane/cell_loop.rs	ServerPlane::run_parsed
 S6	1	crates/inf-server/src/plane/dispatch.rs	is_conn_state
-S6	1	crates/inf-server/src/plane/fabric.rs	handle_apply_ns
+S6	1	crates/inf-server/src/plane/fabric.rs	handle_fabric_leaf
 S6	1	crates/inf-server/src/plane/scatter.rs	ns_run_local
 S6	1	crates/inf-server/src/plane/shared.rs	NsApplyRead::of
 S6	1	crates/inf-server/src/plane/shared.rs	Shared::execute_owned_into

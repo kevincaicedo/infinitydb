@@ -1097,7 +1097,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         &self,
         from: CellId,
         argv: &[&[u8]],
-        first: Option<HashedKey<'_>>,
         read: NsApplyRead,
         gate: ApplyGate<Watermark>,
         proto: Protocol,
@@ -1155,7 +1154,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         self.execute_owned_into(
             ExecOrigin::Fabric(from),
             argv,
-            first,
+            None,
             proto,
             0,
             0,
