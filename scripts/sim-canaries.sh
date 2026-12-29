@@ -2365,7 +2365,7 @@ ordered_rows=(
   "inf_canary_lock_waits_ignored crate-test infinityd test:node_lock the_writers_deadline_frees_what_it_took ASK_WAITED_THE_DEFAULT:"
   # The exact check of a document's record comes before the store has it (ADR-0221 D3 (b)).
   # Planted, one the buffer has no room for goes on: the store has it, the log does not.
-  "inf_canary_log_doc_late_check_ignored crate-test inf-sim lib an_edit_900_bytes_under_the_buffers_size_recovers_behind_another_write write-not-recovered"
+  "inf_canary_log_doc_late_check_ignored crate-test inf-sim lib an_edit_100_bytes_under_the_buffers_size_recovers_behind_another_write write-not-recovered"
   # A document above the ring's estimate asks the space ahead of its exact check (ADR-0221
   # D3). Planted, it reads none and is staged past the exhaustion.
   "inf_canary_log_doc_skips_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_every_writer_and_its_swap_reopens_it over the ring's estimate at the exhaustion answered +OK"
