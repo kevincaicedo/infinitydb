@@ -1150,7 +1150,7 @@ informational = true
 [[gate]]
 id = "idx_pair_ns_1"
 name = "Index write price: one entry out and one in, 1 index"
-threshold = 2000.0
+threshold = 1990.0
 comparator = "<="
 unit = "ns of a cell a pair, all in"
 tier = "linux-reference-box"
