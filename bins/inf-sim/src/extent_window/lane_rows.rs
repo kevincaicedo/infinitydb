@@ -20,6 +20,7 @@ mod account;
 mod full_device;
 mod full_in_place;
 mod origin;
+mod pump_state;
 mod settings;
 mod thin_copy;
 mod walk;

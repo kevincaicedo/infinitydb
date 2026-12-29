@@ -316,6 +316,9 @@ rows=(
   # residue for this life's frames — an honest power-cut image of a
   # recycling log then refuses boot (RECYCLED RESIDUE REFUSED).
   "inf_canary_foreign_segment m2-recycle RESIDUE --sweep 64 --out target/canary-out"
+  # A command that waits for staging room in a lane says nothing of its origin's pump. Planted, it says
+  # that the pump runs, which had parked idle: nothing wakes it for the origin's next command.
+  "inf_canary_lane_speaks_for_pump crate-test inf-sim lib a_wait_for_room_in_a_lane_leaves_its_origins_pump_alone pump-never-woken"
   # F-L19-04: GET answers the stored value with one byte appended. The
   # shared-store replay cannot see it (both sides run the same code); the
   # shadow model (bins/inf-sim/src/harness/shadow.rs) must.

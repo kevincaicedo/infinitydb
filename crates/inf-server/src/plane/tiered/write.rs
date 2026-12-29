@@ -782,7 +782,7 @@ struct Attempts {
     /// until its blob write publishes, or dropped when it leaves.
     turn: Option<ExtentTurn>,
     /// The pump the write runs on, if it runs on one.
-    pump: Option<CellId>,
+    pump: Option<OnPump>,
 }
 
 impl Attempts {
