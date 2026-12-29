@@ -107,7 +107,7 @@ enum Pick {
     Take(CompactCursor),
     /// Dead bytes stand that no copy may give back now, or may stand uncounted:
     /// they come with a checkpoint's landing, a shadow ticket's end, room on the
-    /// device or the measure of their file.
+    /// device, the measure of their file or the head's way past it.
     Waits,
     /// No file that a copy or a landing could empty holds a dead byte within
     /// the pressure's [`Reach`].
@@ -618,13 +618,14 @@ impl TieredTable {
         let reach = self.reach(pressure);
         // The index and the catalog are asked last, of a file that passes all
         // the rest.
-        let candidate = |f: &FileLiveSet| {
+        let wanted = |f: &FileLiveSet| {
             (worth(f) || reach.holds(f))
                 && !(f.kept || f.is_dead())
-                && f.base + f.data_len <= head
                 && self.left_for(f).is_none()
                 && is_sealed(flush, f.id)
         };
+        let below_head = |f: &FileLiveSet| f.base + f.data_len <= head;
+        let candidate = |f: &FileLiveSet| below_head(f) && wanted(f);
         // Worth a copy, lowest base first (files are address-ordered); then,
         // under pressure, the highest dead ratio, the lowest base of two alike.
         let ahead = |f: &FileLiveSet, of: &FileLiveSet| match (worth(f), worth(of)) {
@@ -632,23 +633,25 @@ impl TieredTable {
             (_, of) => !of,
         };
         let projected = self.disk_projected();
-        // The planted canary takes the first candidate whatever its copy adds.
-        let fits = |f: &FileLiveSet| {
-            let with = |used: u64| used.saturating_add(f.copy_bytes());
-            cfg!(inf_canary_pick_ignores_budget)
-                || projected.is_none_or(|used| with(used) <= self.disk_budget_bytes)
-        };
 
         // One pass over the files: what waits, whether one is a candidate, and
         // the first whose copy fits.
         let mut waits = Waits::default();
         let (mut any, mut fitting) = (false, None::<&FileLiveSet>);
+        // One that would be taken ends above the head, which follows the flush while
+        // the disk is pressed (ADR-0053 D1) and so comes past it.
+        let mut in_memory = false;
         for f in self.live.files() {
             waits.note(f, || is_sealed(flush, f.id), || self.left_for(f));
-            if candidate(f) {
-                any = true;
-                if fits(f) && fitting.is_none_or(|of| ahead(f, of)) {
-                    fitting = Some(f);
+            if wanted(f) {
+                if below_head(f) {
+                    any = true;
+                    if self.copy_fits(f, projected) && fitting.is_none_or(|of| ahead(f, of)) {
+                        fitting = Some(f);
+                    }
+                } else {
+                    // The planted canary calls a file that the budget holds in memory nothing.
+                    in_memory |= !cfg!(inf_canary_file_in_memory_called_nothing);
                 }
             }
         }
@@ -676,7 +679,7 @@ impl TieredTable {
         // A commit seals the open file that a walk's reference may name, and none
         // names a byte above the walk's watermark (ADR-0247 D3): one that begins
         // there no landing brings within reach. The planted canary asks for one.
-        let short = pressure && taken.is_none();
+        let short = pressure && taken.is_none() && !in_memory;
         let open = if short { self.open_with_dead(flush, reach) } else { None };
         let flushed = self.space.flushed().to_raw();
         let unclaimed =
@@ -686,7 +689,7 @@ impl TieredTable {
         let pick = match taken {
             Some(f) => Pick::Take(CompactCursor::of(f)),
             None if any || waiting || landing || unclaimed.is_some() => Pick::Waits,
-            None if waits.ticket || waits.low => Pick::Waits,
+            None if waits.ticket || waits.low || in_memory => Pick::Waits,
             None => self.pick_region(pressure),
         };
         // Its end is what a refused write needs, once no landing gives it bytes:
@@ -700,6 +703,14 @@ impl TieredTable {
         }
         self.note_waits(waits, landing);
         pick
+    }
+
+    /// Whether the disk budget holds what a copy of `f` adds to `projected`. The
+    /// planted canary takes the first candidate whatever its copy adds.
+    fn copy_fits(&self, f: &FileLiveSet, projected: Option<u64>) -> bool {
+        cfg!(inf_canary_pick_ignores_budget)
+            || projected
+                .is_none_or(|used| used.saturating_add(f.copy_bytes()) <= self.disk_budget_bytes)
     }
 
     /// The picker's answer where no file and no landing gives a byte. An extent's

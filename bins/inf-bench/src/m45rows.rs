@@ -216,6 +216,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     let root_fstype =
         crate::gaterun::admit_device_root(flags, std::path::Path::new(&data_root), reference_box)?;
     let mut m = Measurements::owing(&readers(flags)?);
+    m.drive = Some(crate::drive::Drive::of(flags)?);
     if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");
     }
@@ -470,6 +471,8 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
         // this row would have compared the default against itself).
         extra.extend(crate::m2rows::pipeline_args(flags));
         let extra_refs: Vec<&str> = extra.iter().map(String::as_str).collect();
+        m.await_drive(&dir, &format!("s29 rep{rep}"))?;
+        crate::m2rows::copy_probe_file(flags, std::path::Path::new(&dir))?;
         let server = spawn_infinityd(infinityd, cells, &extra_refs)?;
         let port = server.port;
 
@@ -511,6 +514,8 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
                 ));
             }
         }
+
+        m.tell_node(&format!("s29 rep{rep}"), true, &scrape_cells(port, cells)?);
 
         for (ns, conns) in [
             ("s29tiered", CONNS_LOW),
@@ -678,8 +683,10 @@ fn s27_write_repeat_row(
     let idle_s = reference_idle_s(flags)?;
     s35_idle(idle_s, "the s27 provoked set");
     {
+        m.await_drive(&s27_dir(data_root), "s27 provoked")?;
         let (server, port) = s27_spawn(flags, infinityd, cells, data_root, Some(1))?;
         let before = scrape_cells(port, cells)?;
+        m.tell_node("s27 provoked", false, &before);
         for rep in 0..S27_REPEATS {
             let report = s27_leg(port, "s27press", 4, duration)?;
             check_non_busy(&report, &format!("s27 provoked rep{rep}"))?;
@@ -731,8 +738,10 @@ fn s27_write_repeat_row(
     let mut last_rep_ops_per_sec = 0.0f64;
     s35_idle(idle_s, "the s27 D5 set");
     {
+        m.await_drive(&s27_dir(data_root), "s27 D5")?;
         let (server, port) = s27_spawn(flags, infinityd, cells, data_root, None)?;
         let before = scrape_cells(port, cells)?;
+        m.tell_node("s27 D5", false, &before);
         for rep in 0..S27_REPEATS {
             let report = s27_leg(port, "s27press", 1, duration)?;
             check_non_busy(&report, &format!("s27 d5 rep{rep}"))?;
@@ -1273,7 +1282,9 @@ fn s36_device_budget_row(
     // offered-rate max leg.
     let dir = format!("{data_root}/s36-device");
     s35_idle(idle_s, &format!("s36 device leg ({cells} cells)"));
+    m.await_drive(&dir, "s36 device")?;
     let (server, port) = s36_spawn(flags, infinityd, cells, &dir, None)?;
+    m.tell_node("s36 device", false, &scrape_cells(port, cells)?);
     let device = s36_write_leg(&server, port, cells, 2 * duration, None)?;
     raw.push_str(&format!(
         "device closed-loop c32 everysec ops/s={:<8.0} p99_us={:<7.0} max_us={:<8.0} \
@@ -1633,6 +1644,11 @@ fn s35_write_leg(
     })
 }
 
+/// Where both of the S27 row's nodes keep their data, one after the other.
+fn s27_dir(data_root: &str) -> String {
+    format!("{data_root}/s27")
+}
+
 /// Spawns the S27 row's server (fresh data dir per spawn; optional
 /// shrunk staging = the provoked regime) and creates + fans both
 /// namespaces.
@@ -1643,9 +1659,10 @@ fn s27_spawn(
     data_root: &str,
     staging_mib: Option<u32>,
 ) -> Result<(crate::gaterun::ServerGuard, u16), String> {
-    let dir = format!("{data_root}/s27");
+    let dir = s27_dir(data_root);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{dir}: {e}"))?;
+    crate::m2rows::copy_probe_file(flags, std::path::Path::new(&dir))?;
     let mut extra: Vec<String> = vec!["--data-dir".into(), dir];
     if let Some(mib) = staging_mib {
         extra.push("--log-staging-mib".into());

@@ -210,7 +210,13 @@ fn spawn_durable_loaded(
     extra: &[&str],
     label: &str,
 ) -> Result<ServerGuard, String> {
+    let dir = extra.iter().position(|&arg| arg == "--data-dir").and_then(|at| extra.get(at + 1));
     for attempt in 0..2 {
+        if let Some(dir) = dir {
+            m.await_drive(dir, label)?;
+            // The model that the S35 row carries, for every arm of these rows.
+            m.give_model(dir)?;
+        }
         let server = spawn_infinityd(infinityd, cells, extra)?;
         match wait_loaded(server.port, cells) {
             Ok(()) => {
@@ -351,6 +357,7 @@ fn pressure_leg(
         setup: use_press.clone(),
         ..Default::default()
     })?;
+    m.tell_node(&format!("pressure {label}"), true, &scrape_cells(server.port, cells)?);
 
     // VmRSS + live ckpt-buffer sampler (100 ms) across the whole mix.
     let stop = AtomicBool::new(false);
@@ -465,6 +472,7 @@ fn always_row(
 
     let (conns, pipeline) = if canary { (1, 1) } else { (64, 16) };
     let before = scrape_cells(server.port, cells)?;
+    m.tell_node("always row", false, &before);
     let (frames_0, iters_0) =
         (sum_field(&before, "log_frames_queued"), sum_field(&before, "raw_iterations"));
     let spec = LoadSpec {
@@ -576,14 +584,6 @@ fn everysec_row(
     println!("\n== row: everysec penalty vs memory-mode ns (interleaved ABBA × {replicates}) ==");
     let guard =
         DataDirGuard::create(data_root.join(format!("inf-m2-esec-{}", std::process::id())))?;
-    // M4.5-S34 (2026-08-25): the barrier-class A/B rides this row — a
-    // `--barrier-class fua` arm carries the device model the S35 row
-    // carries (`<data-root>/io-properties.toml`), `--model-absent`
-    // withholds it.
-    let probe_present = copy_probe_file(flags, guard.path())?;
-    if probe_present {
-        m.note("everysec row: io-properties.toml copied into the row's data dir");
-    }
     let dir_s = guard.path().to_string_lossy().into_owned();
     let seg_s = PRESSURE_SEGMENT_BYTES.to_string();
     let mut extra: Vec<&str> = server_extra.to_vec();
@@ -625,6 +625,7 @@ fn everysec_row(
             ..Default::default()
         })?;
     }
+    m.tell_node("everysec row", true, &scrape_cells(server.port, cells)?);
 
     let spec_for = |ns: &[u8]| LoadSpec {
         port: server.port,
@@ -744,6 +745,7 @@ fn attribution_row(
         ..Default::default()
     })?;
     let infos = scrape_cells(server.port, cells)?;
+    m.tell_node("attribution row", true, &infos);
     let domains = attributed_bytes(&infos);
     let doc_domains = sum_field(&infos, "doc_resident_bytes")
         + sum_field(&infos, "doc_scratch_bytes")
@@ -968,6 +970,7 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
     let root_fstype = crate::gaterun::admit_device_root(flags, &data_root, reference_box)?;
     sweep_stale_row_dirs(&data_root);
     let mut m = Measurements::owing(&readers(flags));
+    m.drive = Some(crate::drive::Drive::of(flags)?);
     m.note("generator scope: deterministic attribution fills measure memory, not capacity");
     if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");
@@ -1256,15 +1259,26 @@ pub(crate) fn seal_pace_args(flags: &Flags, probe_present: bool) -> Vec<String> 
 /// fresh). Returns whether a file was copied. `--model-absent` skips it
 /// — the unbudgeted baseline arm, disclosed in the report.
 pub(crate) fn copy_probe_file(flags: &Flags, dir: &std::path::Path) -> Result<bool, String> {
-    if flags.bool("model-absent") {
-        return Ok(false);
-    }
+    lay_probe_file(probe_file(flags).as_deref(), dir)
+}
+
+const IO_PROPERTIES: &str = "io-properties.toml";
+
+/// The campaign root's model, or `None` where it has none or
+/// `--model-absent` withholds it.
+pub(crate) fn probe_file(flags: &Flags) -> Option<std::path::PathBuf> {
     let root = flags.str_or("data-root", ".artifacts/m4.5/s29-gate-data");
-    let probe = std::path::Path::new(&root).join("io-properties.toml");
-    if !probe.exists() {
-        return Ok(false);
-    }
-    std::fs::copy(&probe, dir.join("io-properties.toml"))
+    let probe = std::path::Path::new(&root).join(IO_PROPERTIES);
+    (!flags.bool("model-absent") && probe.exists()).then_some(probe)
+}
+
+/// [`copy_probe_file`] of a [`probe_file`] already looked up.
+pub(crate) fn lay_probe_file(
+    probe: Option<&std::path::Path>,
+    dir: &std::path::Path,
+) -> Result<bool, String> {
+    let Some(probe) = probe else { return Ok(false) };
+    std::fs::copy(probe, dir.join(IO_PROPERTIES))
         .map_err(|e| format!("copy {}: {e}", probe.display()))?;
     Ok(true)
 }

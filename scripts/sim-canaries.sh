@@ -488,7 +488,7 @@ rows=(
   # between the two completions, which one seed in six has: a change of the
   # tier's timing moves it (`canary-lane.py --reseed` finds the next). Its
   # row in the ordered part holds the order itself, at any timing.
-  "inf_canary_tier_barrier_early m4-tier-budget footer --tier-leg eight-1mb --seed 0xC11E0C"
+  "inf_canary_tier_barrier_early m4-tier-budget footer --tier-leg eight-1mb --seed 0xC11E11"
   # Every idle namespace with work plans in the same turn: the eight
   # namespaces' per-iteration plan count reads two or more.
   "inf_canary_tier_plan_every_namespace m4-tier-budget TIER-PLAN --tier-leg eight-1mb"
@@ -2016,6 +2016,10 @@ ordered_rows=(
   # A fetch reads one record (ADR-0237 D8.5): its reply's reader refuses a page whose frontier
   # or item is at another position than the record it named. Planted, such a page passes.
   "inf_canary_fetch_reply_off_record crate-test inf-fabric lib a_fetch_reply_is_one_record_at_its_position_under_a_closed_end right: Err(FetchOffRecord)"
+  # ADR-0063 D3: a refused write is remembered while a file holds the bytes it needs. Planted, a file
+  # above the head, which the budget holds in memory (ADR-0053 D1), counts as none: the refusal is
+  # forgotten, the head rests, and the owner is told that nothing is left to give.
+  "inf_canary_file_in_memory_called_nothing crate-test inf-store test:tiered_residency a_refused_write_has_the_head_pass_the_file_that_holds_its_bytes FORGOTTEN"
   # A frame that a client waits for is written at once, also where its plan says nothing of it
   # (ADR-0277 D3). Planted, the fill hold does not ask: for a sync that waits for the flush
   # that is out, and an `always` write waits for fill; for a writer the staging buffer had no
@@ -2166,6 +2170,16 @@ ordered_rows=(
   "inf_canary_heap_merge_keeps_tag crate-test inf-store lib a_block_that_merged_backward_is_not_freed_again a merged block was freed again"
   "inf_canary_heap_merge_skipped crate-test inf-store lib freed_neighbours_are_one_block two freed neighbours serve a request of their sum"
   "inf_canary_heap_never_splits crate-test inf-store lib a_draw_is_its_requests_size a draw leaves the rest of the block it was cut from"
+  # ADR-0053 D1: two more reasons the head follows the flush. Planted, the budget alone moves it: a
+  # disk past its line keeps the dead bytes of every file the budget holds (ADR-0059 D1), and a long
+  # write waits for good (ADR-0257 D4).
+  "inf_canary_held_head_deaf_to_disk crate-test inf-store test:tiered_residency a_pressed_disk_takes_the_files_the_budget_would_hold the head stands on a pressed disk"
+  "inf_canary_held_head_deaf_to_disk crate-test inf-sim lib a_head_far_behind_the_flush_meets_a_checkpoint_a_cut_and_a_pressed_disk the head's step on a pressed disk"
+  "inf_canary_held_head_deaf_to_need crate-test inf-store test:tiered_residency a_long_write_finds_room_under_a_budget_that_is_not_full rests below"
+  # ADR-0053 D1: what the budget holds behind the flush is on the disk, so a writer has its room
+  # whatever the device does. Planted, the head waits for the flush round in flight, which on a
+  # device that answers no barrier does not end.
+  "inf_canary_held_head_waits_for_the_round crate-test inf-sim lib a_device_that_stands_still_refuses_no_write_for_what_the_budget_holds HELD-FROM-A-WAITING-WRITER"
   # The hold a boot mints is the description of the directory it locked, so its rings keep the
   # lock (ADR-0222 D1, D3). Planted, the hold is another open of the directory, with no lock on
   # it: the fourth ring of a killed node keeps nothing.
@@ -3394,6 +3408,10 @@ ordered_rows=(
   # precedes the close's 1→0 in one task. Planted, the removal runs at Closed, before the drain,
   # and the owner keeps counting the closed client.
   "inf_canary_registry_dropped_at_closed m0-capacity sub-count-after-close --close-leg subscribe-reset"
+  # ADR-0053 D1: the head follows the flush once the window is within a slice of the budget. Planted, it
+  # follows every flush, and a table far under its budget reads the disk for what it had in memory.
+  "inf_canary_release_at_flush crate-test inf-store test:tiered_residency a_flushed_record_stays_in_memory_while_the_budget_holds_it the head left records the budget holds"
+  "inf_canary_release_at_flush crate-test inf-server test:node_e2e a_record_the_budget_holds_is_read_from_memory a write read a record the budget holds from the disk"
   # A clean stop gives the hold back over no file write or sync (ADR-0222 D4). Planted, the
   # driver does not see the write the kernel still has.
   "inf_canary_release_early crate-test inf-runtime/uring test:owner_hold a_loop_released_over_a_file_write_keeps_the_directory_until_its_ring_ends the kernel still has a write of this ring"
@@ -3409,6 +3427,9 @@ ordered_rows=(
   # the neighbours' bytes in its first and last page.
   "inf_canary_release_pages_none crate-test inf-alloc lib whole_pages_go_back_and_no_neighbours_byte_moves pages-kept:"
   "inf_canary_release_pages_outward crate-test inf-alloc lib whole_pages_go_back_and_no_neighbours_byte_moves neighbour-moved:"
+  # ADR-0053 D1: the head follows slice by slice, and the cell does not park between two. Planted, an
+  # idle cell on a pressed disk lets go of a slice a park, ten a second.
+  "inf_canary_release_waits_out_a_park crate-test inf-sim lib a_head_far_behind_the_flush_meets_a_checkpoint_a_cut_and_a_pressed_disk HEAD-WAITS-OUT-A-PARK"
   # ADR-0266 D6: a write that all the dead bytes, given back, would not let in asks for nothing.
   # Planted, it is remembered, and has file after file copied.
   "inf_canary_remembers_what_nothing_lets_in crate-test inf-store lib a_write_that_no_dead_byte_would_let_in_is_not_remembered REMEMBERED"
@@ -4496,6 +4517,9 @@ ordered_rows=(
   # nothing beside it. Planted, it takes the file's other volatile writes with it.
   "inf_canary_through_takes_neighbour crate-test inf-log test:direct_segments sim_write_through_covers_no_write_beside_it a write-through took its neighbour"
   "inf_canary_tier_barrier_early crate-test inf-server lib a_rounds_barriers_wait_for_its_last_write a barrier is offered with a write of its round in flight"
+  # The tiered budgets' sum against the machine's memory (ADR-0053 D1). Planted, each namespace's
+  # MAINTAIN-SLICE is left out, so budgets that pass the memory by it alone are said to fit.
+  "inf_canary_tier_budget_drops_slice crate-test inf-server lib the_tiered_budgets_are_held_against_the_machines_memory A SUM WITHOUT ITS SLICES"
   # A tier flush that wedges ends the R3-exit legs (ADR-0240 A1.4): at the first -STALLED where every
   # round is bounded, at one hang bound for the leg where none is. Planted, a cell plans one
   # round and no other.

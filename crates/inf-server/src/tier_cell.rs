@@ -541,6 +541,8 @@ pub(crate) struct TierCell<F: SegmentFs> {
     /// progress rule for a paced namespace). A pass that paces none leaves
     /// it; a dropped one hands the start to the first id above it.
     compact_paced: Option<NsId>,
+    /// The last MAINTAIN pass moved a head by a whole slice, so more may be due.
+    releasing: bool,
     shadow_paced: Option<NsId>,
     /// The cell's cap census: each namespace's reclaim marks register
     /// their row on it.
@@ -1219,6 +1221,7 @@ impl<F: SegmentFs + Clone> TierCell<F> {
             flush_stats: TierFlushStats::default(),
             turn: TierTurn::default(),
             compact_paced: None,
+            releasing: false,
             shadow_paced: None,
             census,
             nodes,
@@ -1452,7 +1455,13 @@ impl<F: SegmentFs + Clone> TierCell<F> {
         // turn's, after every namespace was visited.
         let sealed = if table.demote_due() { table.seal_slice() } else { 0 };
         let advanced = advance_round(table, t, stats, now_us);
-        let released = table.release_slice();
+        // Canary: the head waits for the round in flight, so on a device that stands still it
+        // stays below what the budget holds back.
+        let waits = cfg!(inf_canary_held_head_waits_for_the_round) && t.flush.round_active();
+        let released = if waits { 0 } else { table.release_if_due(t.tier_file_bytes().used) };
+        // Canary: an idle cell parks between two slices.
+        self.releasing |=
+            released >= table.demotion().slice_bytes && !cfg!(inf_canary_release_waits_out_a_park);
         if (sealed | released) > 0 {
             units += 1 + ((sealed + released) / 4096) as u32;
         }
@@ -1521,6 +1530,7 @@ impl<F: SegmentFs + Clone> TierCell<F> {
         let n = self.live.len();
         let start = self.compact_paced.map_or(0, |id| self.rotation_at(id));
         let mut pass = TierPass { units: 0, reads: Vec::new(), fatal: None };
+        self.releasing = false;
         let mut first_paced = None;
         for i in 0..n {
             let at = (start + i) % n;
@@ -1859,6 +1869,12 @@ impl<F: SegmentFs + Clone> TierCell<F> {
         self.owners().map(|t| &t.flush).fold((0, 0), |(capacity, written), flush| {
             (capacity + flush.window_capacity_bytes(), written + flush.window_written_bytes())
         })
+    }
+
+    /// Whether a head follows its flush slice by slice (ADR-0053 D1): the cell does not
+    /// park between two, or an idle one lets go of ten slices a second.
+    pub(crate) fn releases_on(&self) -> bool {
+        self.releasing && !self.live.is_empty()
     }
 
     /// Reactor-drive flush rounds currently in flight, Live and Draining

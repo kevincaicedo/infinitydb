@@ -538,6 +538,9 @@ pub(crate) struct Measurements {
     sidecars: Vec<(String, String)>,
     failures: Vec<String>,
     generator_probes: Vec<saturation::GeneratorProbe>,
+    /// Asked before each durable node of the drive's rows boots; a run that
+    /// has such rows names it.
+    pub(crate) drive: Option<crate::drive::Drive>,
 }
 
 impl Measurements {
@@ -552,6 +555,7 @@ impl Measurements {
             sidecars: Vec::new(),
             failures: Vec::new(),
             generator_probes: Vec::new(),
+            drive: None,
         }
     }
 
@@ -604,6 +608,32 @@ impl Measurements {
 
     pub(crate) fn note(&mut self, text: impl Into<String>) {
         self.notes.push(text.into());
+    }
+
+    /// [`Drive::awake`](crate::drive::Drive::awake) under a node's own data
+    /// directory `dir`, each try in the terminal's log and in the report.
+    pub(crate) fn await_drive(&mut self, dir: &str, node: &str) -> Result<(), String> {
+        let dir = std::path::Path::new(dir);
+        let drive = self.drive.as_mut().ok_or("this run named no drive to ask")?;
+        for line in drive.awake(dir.parent().unwrap_or(dir), node)? {
+            println!("  {line}");
+            self.notes.push(line);
+        }
+        Ok(())
+    }
+
+    /// [`Drive::give_model`](crate::drive::Drive::give_model), into a node's
+    /// own data directory.
+    pub(crate) fn give_model(&self, dir: &str) -> Result<bool, String> {
+        let drive = self.drive.as_ref().ok_or("this run named no drive to ask")?;
+        drive.give_model(std::path::Path::new(dir))
+    }
+
+    /// [`node_line`](crate::drive::node_line), in both places as well.
+    pub(crate) fn tell_node(&mut self, node: &str, fill: bool, infos: &[BTreeMap<String, String>]) {
+        let line = crate::drive::node_line(node, fill, infos);
+        println!("  {line}");
+        self.notes.push(line);
     }
 
     pub(crate) fn fail(&mut self, reason: impl Into<String>) {
@@ -954,6 +984,9 @@ pub(crate) const GATE_RUN_FLAGS: (&[&str], &[&str]) = (
         // M4.5-S35 row: seconds idled before every durable leg (the S34
         // drive-state rule; default 40, 0 for harness smoke).
         "leg-idle-s",
+        // How often the drive's rows may rest it once more before a node
+        // boots, all nodes of the run together (default 5).
+        "drive-rests",
         // M4.5-S36 row (ADR-0088 D7): the offered rate of the S27 D5
         // `max` leg (comparator-matched, disclosed), the tmpfs control
         // root (the 0.85× denominator — the one memory-fs root the

@@ -1469,6 +1469,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         if cold.is_some_and(|cold| cold.holds_ready_work()) {
             return true;
         }
+        // Nor over flushed bytes that a budget or a pressed disk wants back.
+        if tier.as_ref().is_some_and(crate::tier_cell::TierCell::releases_on) {
+            return true;
+        }
         drop(tier);
         let Some(flags) = &self.park_flags else { return false };
         let me = usize::from(self.shared.cell.0);

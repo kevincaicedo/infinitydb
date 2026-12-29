@@ -239,6 +239,14 @@ fn memory_section(
     let retained =
         node.ddl_gauges.borrow().as_deref().map_or(0, |writer| writer.catalog_ns_retained_bytes());
     push(text, &format!("used_memory_catalog_ns_retained:{retained}"));
+    // Tiered records are in no figure above: what their budgets let them take on
+    // the node, against what this process may take (0: not known).
+    let gauges = node.ddl_gauges.borrow();
+    let (budgets, memory, over) =
+        gauges.as_deref().map_or((0, 0, false), crate::control::DdlGauges::tier_budgets);
+    push(text, &format!("tiering_budget_bytes:{budgets}"));
+    push(text, &format!("tiering_budget_memory_bytes:{memory}"));
+    push(text, &format!("tiering_budget_over_memory:{}", u8::from(over)));
     text.push_str("\r\n");
 }
 

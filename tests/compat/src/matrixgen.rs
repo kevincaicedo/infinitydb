@@ -178,7 +178,8 @@ pub static DECLARED: &[Declared] = &[
         "sections + field vocabulary present; every name appears once per reply — `# Memory` and \
              `# Keyspace` are the node fold (`memory_scope`/`keyspace_scope`, the attribution \
              family under `used_memory_*`, `used_memory_pool` = the figure `maxmemory` compares \
-             against (ADR-0068 A2), the process-wide `process_rss`; `# Keyspace` lags a peer's \
+             against (ADR-0068 A2), the process-wide `process_rss`, the tiered budgets' sum \
+             against this process's memory under `tiering_budget_*`; `# Keyspace` lags a peer's \
              publish by ≤ one period, `DBSIZE` is exact), `# Stats` carries `expiry_debt_ms` (the \
              worst wheel debt across every store) and two pub/sub sums, the same fold under \
              `pubsub_sums_scope`, and the node's `stderr_lines_unwritten` (lines said and not \

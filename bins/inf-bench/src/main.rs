@@ -40,6 +40,7 @@ mod carriers;
 mod cli;
 mod contention;
 mod doc_corpus;
+mod drive;
 mod envcheck;
 mod finehist;
 mod forkcost;

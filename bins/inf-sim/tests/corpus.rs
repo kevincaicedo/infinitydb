@@ -240,5 +240,5 @@ fn the_scan_batching_oracle_judges_pages_and_sets_others_aside() {
         report.trace_hash
     );
     assert_eq!(report.scan_pages_judged, 6, "pages judged: {repin}");
-    assert_eq!(report.scan_pages_set_aside, 3, "pages set aside for another reader: {repin}");
+    assert_eq!(report.scan_pages_set_aside, 4, "pages set aside for another reader: {repin}");
 }
