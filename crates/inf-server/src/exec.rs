@@ -1225,7 +1225,7 @@ pub trait Argv {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    /// The first key with its hash, if whoever runs the command made it.
+    /// The first key with its hash, if the batch these came in made it.
     fn hashed_key(&self) -> Option<HashedKey<'_>> {
         None
     }
@@ -1811,7 +1811,8 @@ pub fn execute_slices(
     execute_keyed_slices(argv, None, ks, cx, now, out);
 }
 
-/// [`execute_slices`], with the first key's hash if the caller has it.
+/// [`execute_slices`], with the first key's hash if the caller's batch computed
+/// it.
 #[inline]
 pub(crate) fn execute_keyed_slices(
     argv: &[&[u8]],
@@ -1825,11 +1826,11 @@ pub(crate) fn execute_keyed_slices(
     execute(&KeyedSlices { argv, first }, ks, cx, now, out);
 }
 
-/// A command's first key with its hash: the caller's pair, or one made here.
+/// A command's first key with its hash: the batch's pair, or one made here.
 #[inline]
 fn first_key<'k>(argv: &'k (impl Argv + ?Sized), store: &StoreMut<'_>) -> HashedKey<'k> {
     let (key, first) = (argv.arg(1), argv.hashed_key());
-    debug_assert!(first.is_none_or(|first| first.key() == key), "the pair's key is another's");
+    debug_assert!(first.is_none_or(|first| first.key() == key), "the batch's key is another's");
     first.unwrap_or_else(|| store.hashed(key))
 }
 

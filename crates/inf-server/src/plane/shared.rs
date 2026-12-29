@@ -272,7 +272,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     /// connection to close after its reply (`QUIT`) — the pump's client
     /// sites hand it to [`close_after_reply`]; fabric callers never see
     /// `QUIT` (it addresses no key). `first` is the first key with its hash,
-    /// if the caller has it: its batch's, or [`Self::durable_first`]'s.
+    /// if the caller's batch made it.
     #[allow(clippy::too_many_arguments)] // internal execution funnel
     pub(super) fn execute_owned_into(
         &self,
@@ -874,18 +874,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         last
     }
 
-    /// A durable `SET`'s key with its hash, for the execution's lookup and the
-    /// post-image's after it. None for every other write, whose execution
-    /// takes no pair and would leave this hash one more than it needs, and
-    /// where nothing is staged.
+    /// The first argument of a durable write with its hash: made once, for the
+    /// execution's lookup and the post-image's after it. None where nothing
+    /// is staged, whose one lookup makes its own.
     pub(super) fn durable_first<'k>(
         &self,
-        meta: Option<&inf_wire::CommandMeta>,
-        staged: bool,
+        durable_write: bool,
         argv: &[&'k [u8]],
     ) -> Option<HashedKey<'k>> {
-        let takes_pair = staged && meta.is_some_and(|meta| meta.id == CommandId::Set);
-        let key = argv.get(1).filter(|_| takes_pair)?;
+        let key = argv.get(1).filter(|_| durable_write)?;
         Some(self.hasher.hashed(key))
     }
 
@@ -1101,7 +1098,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
                 return NsApplyOutcome::Reply;
             }
         };
-        let first = self.durable_first(meta, gate.class().is_some(), argv);
+        let first = self.durable_first(is_write && gate.class().is_some(), argv);
         self.execute_owned_into(
             ExecOrigin::Fabric(from),
             argv,

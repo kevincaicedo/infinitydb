@@ -49,8 +49,6 @@ pub use device::{DeviceIdentity, IdentityVerdict};
 pub use dir_fd::DirFd;
 pub use file_offset::{FileOffset, FileOffsetRefused};
 pub use footprint::rc_allocation_bytes;
-#[cfg(feature = "collision-oracle")]
-pub use hash::keys_hashed;
 pub use hash::{
     BuildIntHasher, COLLISION_KEY_PREFIX, COLLISION_ORACLE, HashedKey, IntHasher, KeyHash,
     KeyHashId, KeyHasher, hash64, siphash13,

@@ -262,19 +262,6 @@ impl core::fmt::Display for KeyHashId {
     }
 }
 
-#[cfg(feature = "collision-oracle")]
-std::thread_local! {
-    static KEYS_HASHED: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
-}
-
-/// The keys this thread has hashed, a debug build's checks apart: a test
-/// counts what a command hashes.
-#[cfg(feature = "collision-oracle")]
-#[must_use]
-pub fn keys_hashed() -> u64 {
-    KEYS_HASHED.get()
-}
-
 impl KeyHasher {
     /// A hasher over the 128-bit secret `(k0, k1)`.
     #[must_use]
@@ -306,14 +293,6 @@ impl KeyHasher {
     #[must_use]
     pub fn hash(&self, key: &[u8]) -> u64 {
         #[cfg(feature = "collision-oracle")]
-        KEYS_HASHED.set(KEYS_HASHED.get() + 1);
-        self.place(key)
-    }
-
-    /// [`hash`](Self::hash), which a debug build's checks take uncounted.
-    #[inline]
-    fn place(&self, key: &[u8]) -> u64 {
-        #[cfg(feature = "collision-oracle")]
         if key.len() == 48 && key[..16] == *COLLISION_KEY_PREFIX {
             return siphash13(self.k0, self.k1, &key[..32]);
         }
@@ -327,22 +306,14 @@ impl KeyHasher {
         HashedKey { key, hash: KeyHash(self.hash(key)) }
     }
 
-    /// Whether `pair` is of this secret: for a debug build's checks.
-    #[inline]
-    #[must_use]
-    pub fn made(&self, pair: HashedKey<'_>) -> bool {
-        self.place(pair.key) == pair.hash.0
-    }
-
     /// `key` with the hash kept of the same bytes elsewhere: a batch copies its
     /// keys, and their hashes stay where it computed them. The caller owns that
     /// the two are a pair; a debug build hashes the bytes to check it.
     #[inline]
     #[must_use]
     pub fn rejoin<'k>(&self, key: &'k [u8], hash: KeyHash) -> HashedKey<'k> {
-        let pair = HashedKey { key, hash };
-        debug_assert!(self.made(pair), "a kept hash is joined to another key");
-        pair
+        debug_assert_eq!(self.hash(key), hash.0, "a kept hash is joined to another key");
+        HashedKey { key, hash }
     }
 
     /// A key for one table, derived from this secret under `domain`

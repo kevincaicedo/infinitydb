@@ -455,7 +455,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
         }
         begun => begun.and_then(Result::ok),
     };
-    let first = shared.durable_first(Some(meta), class.is_some(), argv);
+    let first = shared.durable_first(is_write && class.is_some(), argv);
     let (reply, close) = execute_ns_local(shared, origin, (argv, first), proto, id, db, ns);
     if close {
         close_after_reply(shared, key);

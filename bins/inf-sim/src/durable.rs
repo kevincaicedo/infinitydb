@@ -90,8 +90,6 @@ mod timers;
 #[cfg(test)]
 mod watermark;
 mod wedge_class;
-#[cfg(test)]
-mod write_hash;
 pub(crate) use client::{MiniClient, RoundTrip};
 pub use late_write::{STAGING_PARK, StagingParkFold, StagingParks};
 pub use ledger_wedge::{LedgerWedgeLeg, LedgerWedgeReport};
