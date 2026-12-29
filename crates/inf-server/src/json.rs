@@ -2315,19 +2315,8 @@ mod tests {
     }
 
     fn run(argv: &[&[u8]], store: &mut StoreMut<'_>, cx: &ConnCx, now: Nanos) -> Vec<u8> {
-        run_over(Vec::new(), argv, store, cx, now)
-    }
-
-    /// [`run`] whose reply is written over `buf`.
-    fn run_over(
-        buf: Vec<u8>,
-        argv: &[&[u8]],
-        store: &mut StoreMut<'_>,
-        cx: &ConnCx,
-        now: Nanos,
-    ) -> Vec<u8> {
         let meta = inf_wire::lookup(argv[0]).expect("a registered JSON command");
-        let mut out = inf_wire::ReplyStream::new(buf);
+        let mut out = inf_wire::ReplyStream::new(Vec::new());
         {
             let mut writer = RespWriter::new(out.open(), Protocol::Resp2);
             execute_json(meta.id, argv, store, cx, now, &mut writer);
@@ -2647,12 +2636,34 @@ mod tests {
         assert_eq!(counts(), (hits + 1, misses + 2), "one lookup a distinct filter text");
     }
 
+    /// Several paths answer an object of every one, in their order, whichever
+    /// of them name nothing; the first legacy path that names nothing refuses
+    /// the command, before what any path after it would meet.
+    #[test]
+    fn several_paths_each_answer_and_the_first_missing_legacy_path_refuses() {
+        let (mut keyspace, cx) = limited_stores(&[Some(16)], r#"{"a":[1,2,3,4,5,6,7,8],"n":7}"#);
+        let mut store = keyspace.ns_store_mut(inf_store::NsId(16)).expect("store");
+        let mut get = |paths: [&str; 2]| {
+            let argv = [b"JSON.GET", b"d".as_slice(), paths[0].as_bytes(), paths[1].as_bytes()];
+            let reply = run(&argv, &mut store, &cx, Nanos::from_millis(3));
+            String::from_utf8(reply).expect("text")
+        };
+        assert_eq!(get(["$.none", "$.n"]), "$23\r\n{\"$.none\":[],\"$.n\":[7]}\r\n");
+        assert_eq!(get([".n", "$.none"]), "$20\r\n{\".n\":7,\"$.none\":[]}\r\n");
+        let missing = "-ERR Path '.none' does not exist\r\n";
+        assert_eq!(get([".none", "$.n"]), missing);
+        assert_eq!(get(["$.n", ".none"]), missing);
+        assert_eq!(get(["$.n", "$..*"]).as_bytes(), SPENT, "the walk that meets the limit");
+        assert_eq!(get([".none", "$..*"]), missing, "the first path's refusal stands");
+    }
+
     /// A read of one value keeps nothing on the heap: once its path is
     /// cached, `JSON.GET` and `JSON.MGET` allocate for no list, frame or reply
-    /// tree, so all they allocate is the store's own read of the document (a
-    /// debug build's re-check of the tape). The count is this thread's, from
-    /// the counting allocator the crate's test binary installs, proven live by
-    /// the reads that do keep a list: several paths, and a path that may name
+    /// tree. All they allocate is the reply's own buffer, as the same bytes
+    /// written bare do, and the store's own read of the document (a debug
+    /// build's re-check of the tape). The count is this thread's, from the
+    /// counting allocator the crate's test binary installs, proven live by the
+    /// reads that do keep a list: several paths, and a path that may name
     /// several values.
     #[test]
     fn a_read_of_one_value_allocates_nothing() {
@@ -2660,30 +2671,44 @@ mod tests {
         let mut store = keyspace.ns_store_mut(inf_store::NsId(16)).expect("store");
         let now = Nanos::from_millis(3);
         let counter = inf_alloc::CountingAllocator::new();
-        let before = counter.thread_allocations();
-        assert!(store.json_get(b"d", now).expect("a document").is_some());
-        let store_read = counter.thread_allocations() - before;
-        let mut added = |argv: &[&[u8]], want: &str| {
-            assert_eq!(String::from_utf8_lossy(&run(argv, &mut store, &cx, now)), want);
-            let buf = Vec::with_capacity(256);
+        let counted = |read: &mut dyn FnMut()| {
             let before = counter.thread_allocations();
-            run_over(buf, argv, &mut store, &cx, now);
-            counter.thread_allocations() - before - store_read
+            read();
+            counter.thread_allocations() - before
         };
-        for (path, reply) in [
-            ("$.a[0].p", "$5\r\n[\"x\"]\r\n"),
-            ("$.a[0]", "$11\r\n[{\"p\":\"x\"}]\r\n"),
-            (".a[-1]", "$1\r\n2\r\n"),
-            ("$.none", "$2\r\n[]\r\n"),
+        let store_read =
+            counted(&mut || assert!(store.json_get(b"d", now).is_ok_and(|read| read.is_some())));
+        // What the command `name` keeps to answer `text` for `paths`.
+        let mut kept = |name: &str, paths: &[&str], text: &str| {
+            let mut argv = vec![name.as_bytes(), b"d"];
+            argv.extend(paths.iter().map(|path| path.as_bytes()));
+            let mut bare = Vec::new();
+            let written = counted(&mut || {
+                let mut out = inf_wire::ReplyStream::new(Vec::new());
+                let mut writer = RespWriter::new(out.open(), Protocol::Resp2);
+                if name == "JSON.MGET" {
+                    writer.array_header(1);
+                }
+                writer.bulk_patched(|out| out.extend_from_slice(text.as_bytes()));
+                bare = out.into_vec();
+            });
+            // The first run compiles the path into the cache.
+            assert_eq!(run(&argv, &mut store, &cx, now), bare, "{name} {paths:?}");
+            let run = counted(&mut || drop(run(&argv, &mut store, &cx, now)));
+            run - written - store_read
+        };
+        for (path, text) in [
+            ("$.a[0].p", r#"["x"]"#),
+            ("$.a[0]", r#"[{"p":"x"}]"#),
+            (".a[-1]", "2"),
+            ("$.none", "[]"),
         ] {
-            let at = path.as_bytes();
-            assert_eq!(added(&[b"JSON.GET", b"d", at], reply), 0, "JSON.GET {path}");
-            let many = format!("*1\r\n{reply}");
-            assert_eq!(added(&[b"JSON.MGET", b"d", at], &many), 0, "JSON.MGET {path}");
+            for name in ["JSON.GET", "JSON.MGET"] {
+                assert_eq!(kept(name, &[path], text), 0, "{name} {path}");
+            }
         }
-        let two: [&[u8]; 4] = [b"JSON.GET", b"d", b"$.n", b"$.none"];
-        assert!(added(&two, "$23\r\n{\"$.n\":[7],\"$.none\":[]}\r\n") > 0, "several paths");
-        assert!(added(&[b"JSON.GET", b"d", b"$.*.p"], "$2\r\n[]\r\n") > 0, "a wildcard");
+        assert!(kept("JSON.GET", &["$.n", "$.none"], r#"{"$.n":[7],"$.none":[]}"#) > 0);
+        assert!(kept("JSON.GET", &["$.*.p"], "[]") > 0, "a wildcard");
     }
 
     /// ADR-0246 I2 at a command's path list: unless a filter path repeats,
