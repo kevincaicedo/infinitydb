@@ -737,35 +737,15 @@ async fn old_record<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, 
     let current = |displaced, value| OldRecord { displaced, value, guard: WriteGuard::Current };
     let failed = |line| Ended::Reply(error_bytes(shared, proto, line));
     if !reads {
-        return match locate(shared, ns, key, hash, PromoteOnCold::Never).await {
-            Located::Miss => Ok(current(None, None)),
-            Located::Ram(inline) => {
-                let ks = shared.store.borrow();
-                let parts =
-                    ks.tiered_store(ns).expect("resolved on this table").record(inline.addr());
-                Ok(current(Some((inline.addr(), parts.encoded_len, parts.version)), None))
-            }
-            // Canary: the old extent is read, whole, by a write that needs none of it.
-            #[cfg(inf_canary_write_reads_old_extent)]
-            Located::Reference { addr, ext, version, encoded_len } => {
-                let read = fetch_extent(shared, ns, ext, MayWait::own_task()).await;
-                let displaced = Some((addr, encoded_len, version));
-                read.map_err(failed).map(|_| OldRecord {
-                    displaced,
-                    value: None,
-                    guard: WriteGuard::Reverify,
-                })
-            }
-            #[cfg(not(inf_canary_write_reads_old_extent))]
-            Located::Reference { addr, version, encoded_len, .. } => {
-                Ok(current(Some((addr, encoded_len, version)), None))
-            }
-            Located::Cold { addr, image } => {
-                let parts = TieredTable::decode_record(&image);
-                Ok(current(Some((addr, parts.encoded_len, parts.version)), None))
-            }
-            Located::Fail(line) => Err(failed(line)),
-        };
+        // Canary: the old extent is read, whole, by a write that needs none of it.
+        #[cfg(inf_canary_write_reads_old_extent)]
+        if let Located::Reference { ext, .. } =
+            locate(shared, ns, key, hash, PromoteOnCold::Never).await
+        {
+            fetch_extent(shared, ns, ext, MayWait::own_task()).await.map_err(failed)?;
+        }
+        let place = displaced(shared, ns, key, hash).await.map_err(failed)?;
+        return Ok(current(place, None));
     }
     let (seat, left_by) = (terms.seat, terms.at_resolve);
     let resolved = resolve(shared, ns, key, hash, PromoteOnCold::Never, seat, left_by).await;
@@ -1571,22 +1551,9 @@ async fn resolve_delete_target<
 ) -> Result<Option<DeleteTarget>, Ended<S::Leave>> {
     // A delete that answers no value displaces a reference unread.
     if !want_value {
-        return match locate(shared, ns, key, hash, PromoteOnCold::Never).await {
-            Located::Miss => Ok(None),
-            Located::Ram(inline) => {
-                let ks = shared.store.borrow();
-                let parts =
-                    ks.tiered_store(ns).expect("resolved on this table").record(inline.addr());
-                Ok(Some(DeleteTarget::unread(inline.addr(), parts.encoded_len)))
-            }
-            Located::Cold { addr, image } => {
-                let parts = TieredTable::decode_record(&image);
-                Ok(Some(DeleteTarget::unread(addr, parts.encoded_len)))
-            }
-            Located::Reference { addr, encoded_len, .. } => {
-                Ok(Some(DeleteTarget::unread(addr, encoded_len)))
-            }
-            Located::Fail(line) => Err(Ended::Reply(error_bytes(shared, proto, line))),
+        return match displaced(shared, ns, key, hash).await {
+            Ok(place) => Ok(place.map(|(addr, len, _)| DeleteTarget::unread(addr, len))),
+            Err(line) => Err(Ended::Reply(error_bytes(shared, proto, line))),
         };
     }
     let resolved = resolve(shared, ns, key, hash, PromoteOnCold::Never, seat, LeftBy::Extent).await;
