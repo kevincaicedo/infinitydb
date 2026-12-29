@@ -1,6 +1,6 @@
 //! The catalog writer's index book at the detached control inbox, under a
 //! power cut at each step of each acceptance (ADR-0216 D2, D4, D20;
-//! ADR-0215 D3). Each trace is one of ADR-0075 A1's races: a declaration
+//! ADR-0215 D3). Each trace is one of D2's and D20's races: a declaration
 //! delta, cell 0's readiness delta, and a namespace request whose export
 //! comes from a cell whose registry has not applied the deltas yet.
 //!

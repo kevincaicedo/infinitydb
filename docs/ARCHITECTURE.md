@@ -636,6 +636,13 @@ wait on durability and their admission may pause), pub/sub, namespace
 changes, checkpoint requests, and, on a node with more than one cell,
 whole-keyspace commands such as `SCAN` and `DBSIZE`.
 
+An owner runs its part of a statement, of an index or namespace change, of a
+node setting and of a checkpoint request as it reads it, ahead of the commands
+its apply pump or a lane still holds. So the pump dispatches one of these only
+when every command its connection sent to another cell in a durable namespace is
+answered: it never passes one of them. Commands in a memory namespace or a
+numbered database wait nowhere at their owner, and hold nothing back.
+
 ### A durable SET
 
 Take `SET k v` on a connection bound to a namespace created with

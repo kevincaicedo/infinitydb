@@ -21,6 +21,7 @@ mod full_device;
 mod full_in_place;
 mod lane_numbers;
 mod origin;
+mod own_order;
 mod pump_state;
 mod settings;
 mod thin_copy;

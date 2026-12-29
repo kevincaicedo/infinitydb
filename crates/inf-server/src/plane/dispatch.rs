@@ -106,6 +106,9 @@ impl<'u> PendingReply<'u> {
 #[allow(clippy::disallowed_types, reason = "container: A")]
 pub(super) struct Window<'u> {
     owed: VecDeque<(PendingReply<'u>, ReplyGrant)>,
+    /// The durable namespace whose commands of the connection may still be
+    /// out: set as one is dispatched, cleared where none is found out.
+    durable: Option<NsId>,
     /// The grant of the command being dispatched, which its reply takes with
     /// it into the window, or its confirm step.
     grant: Option<ReplyGrant>,
@@ -120,7 +123,7 @@ const _: () = assert!(
 impl<'u> Window<'u> {
     #[allow(clippy::disallowed_types, reason = "container: A")]
     fn new() -> Window<'u> {
-        Window { owed: VecDeque::new(), grant: None }
+        Window { owed: VecDeque::new(), durable: None, grant: None }
     }
 
     /// A window with a dispatched command's grant, over no connection.
@@ -222,6 +225,53 @@ impl<'u> Window<'u> {
         self.any_unreplied(fabric, None)
     }
 
+    /// The dispatched command is one of the durable namespace `ns`: an owner's
+    /// pump or a lane may keep it waiting before its effect.
+    pub(super) fn note_durable(&mut self, ns: NsId) {
+        self.durable = Some(ns);
+    }
+
+    /// The receipt that no op of the connection in a durable namespace is
+    /// un-replied at a peer, where it may still wait for room or for a cold
+    /// record; `None` while one is. An effect comes before its reply, so an
+    /// answered command waits at no owner (ADR-0278 D1). A connection with
+    /// none dispatched since is asked nothing more.
+    #[inline]
+    fn own_done<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        &mut self,
+        shared: &Shared<O, F>,
+        ns: Option<NsId>,
+    ) -> Option<OwnDone> {
+        let out = self.durable.is_some() && self.durable_out(shared, ns);
+        (!out).then_some(OwnDone(()))
+    }
+
+    /// Whether an op of the connection in a durable namespace is out; where
+    /// none is, the next question ends at the mark.
+    ///
+    /// `ns` is the connection's namespace. Its switch is behind the barrier,
+    /// over an empty window, so every op the window has out was sent in `ns`,
+    /// and one of a memory namespace or a numbered database, which nothing
+    /// parks, holds no program.
+    #[inline(never)]
+    fn durable_out<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        &mut self,
+        shared: &Shared<O, F>,
+        ns: Option<NsId>,
+    ) -> bool {
+        // Canary: nothing is out, whatever is.
+        let out = !cfg!(inf_canary_program_passes_its_own)
+            && self.durable == ns
+            && self.unreplied(&shared.fabric.borrow());
+        if out {
+            #[cfg(feature = "test-support")]
+            shared.node.program_holds.set(shared.node.program_holds.get() + 1);
+        } else {
+            self.durable = None;
+        }
+        out
+    }
+
     fn any_unreplied(&self, fabric: &PlaneFabric, at: Option<CellId>) -> bool {
         let out = |waiter: &GateWait<'u, OwnedOutcome>| {
             let sent_to = waiter.key().and_then(|key| fabric.unreplied_peer(FabricToken(key)));
@@ -279,6 +329,22 @@ impl Dispatched {
     /// A command that ran, on a slot that is still `live` or not.
     pub(super) fn ran(live: bool) -> Dispatched {
         if live { Dispatched::Done } else { Dispatched::Vacant }
+    }
+}
+
+/// What a program takes whose legs an owner runs as it reads them, ahead of
+/// its apply pump and its lanes: a statement, an index's or a namespace's DDL,
+/// a node setting, a checkpoint's request. Its connection's earlier commands
+/// took effect, so no leg passes one (ADR-0278 D1). [`Window::own_done`] alone
+/// makes one.
+#[must_use = "a program takes it, and is held without one"]
+pub(super) struct OwnDone(());
+
+#[cfg(test)]
+impl OwnDone {
+    /// The receipt of a connection that sent nothing.
+    pub(super) fn for_test() -> OwnDone {
+        OwnDone(())
     }
 }
 
@@ -2028,7 +2094,8 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
                 && meta.id == CommandId::InfNs
                 && is_ns_ddl_sub(argv.get(1).copied()) =>
         {
-            let reply = program_ns_ddl(shared, units, origin, proto, id, db, argv).await;
+            let Some(own) = pending.own_done(shared, conn_ns) else { return Dispatched::Held };
+            let reply = program_ns_ddl(shared, units, own, proto, argv).await;
             pending.push_back(PendingReply::Done(reply));
         }
         // Checkpoint operator surface (M2-S20, ADR-0021 D6).
@@ -2039,7 +2106,8 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
                     CommandId::InfCkpt | CommandId::Bgsave | CommandId::Lastsave
                 ) =>
         {
-            let reply = program_ckpt(shared, proto, meta.id, argv).await;
+            let Some(own) = pending.own_done(shared, conn_ns) else { return Dispatched::Held };
+            let reply = program_ckpt(shared, own, proto, meta.id, argv).await;
             pending.push_back(PendingReply::Done(reply));
         }
         // Named-namespace commands (ADR-0015 D1): single-owner shape — local
@@ -2072,9 +2140,13 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
                 && shared.cells > 1
                 && !shared.route_local_only =>
         {
+            // From a named namespace a node setting comes here, or a refused
+            // `FLUSHALL`.
+            let Some(own) = pending.own_done(shared, conn_ns) else { return Dispatched::Held };
             let caller = (&mut *pending, key);
             let answered =
-                dispatch_scatter(shared, units, caller, meta.id, origin, proto, id, db, argv).await;
+                dispatch_scatter(shared, units, own, caller, meta.id, origin, proto, id, db, argv)
+                    .await;
             return pending.join(answered);
         }
         Some(meta)
@@ -2156,9 +2228,10 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
                     shared, key, named, argv, origin, proto, id, db, conn_ns, pending,
                 ));
             };
+            let Some(own) = pending.own_done(shared, conn_ns) else { return Dispatched::Held };
             let caller = (&mut *pending, key);
             let Some(answered) =
-                super::table_lane::dispatch_table(shared, units, caller, row, argv).await
+                super::table_lane::dispatch_table(shared, units, own, caller, row, argv).await
             else {
                 return Dispatched::Vacant;
             };
@@ -2199,6 +2272,7 @@ pub(super) async fn dispatch_scatter<
 >(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
+    _own: OwnDone,
     (window, key): (&mut Window<'u>, ConnKey),
     cmd: CommandId,
     origin: ExecOrigin,
