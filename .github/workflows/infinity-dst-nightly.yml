@@ -2,8 +2,9 @@
 #
 # Every night: (1) 12k m2-durable + 4k m2-combined seeds sweep on the
 # stall device (device-stall service time makes the group-commit / everysec
-# pathologies sim-visible), and m2-durable's 12k seeds run m45-ddl-cut (the
-# INF.IDX programs' power cuts), (2) the curated seed corpus replays at full size,
+# pathologies sim-visible), 3k of m2-durable's seeds on a device whose log
+# barrier outlasts a turn (m2-slow-barrier), and m2-durable's 12k seeds run
+# m45-ddl-cut (the INF.IDX programs' power cuts), (2) the curated seed corpus replays at full size,
 # (3) a fleet of fresh m0/m1/boot-storm seeds (derived from the run id —
 # recorded in the log, replayable verbatim) runs with determinism
 # verification, (4) seeded 48 h virtual-time expiry campaigns push the
@@ -305,7 +306,7 @@ jobs:
           # wider sharding offsets it. Determinism-verified per seed: a sweep
           # runs each seed twice, and a seed whose runs differ in trace hash,
           # state hash, verdict or readings is a violation its manifest counts,
-          # so the manifest check below reads it red. Each of the four sweeps
+          # so the manifest check below reads it red. Each sweep of this job
           # twins the same way. Any failing seed replays via --seed.
           for i in 0 1 2 3 4 5 6 7; do
             ./target/release/inf-sim --scenario m2-durable --sweep 12000 --seed "$base" \
@@ -320,7 +321,21 @@ jobs:
               fail=1
             }
           done
-          # The same seeds then run m45-ddl-cut, as `just durable-sweep` does:
+          # The first 3,000 of them on the slow barrier, as `just durable-sweep`
+          # runs it.
+          for i in 0 1 2 3 4 5 6 7; do
+            ./target/release/inf-sim --scenario m2-slow-barrier --sweep 3000 --seed "$base" \
+              --shard "$i/8" --out /tmp/slow-barrier-sweep >> /tmp/fleet.log 2>&1 &
+          done
+          wait
+          for i in 0 1 2 3 4 5 6 7; do
+            grep -q " violations=0 " /tmp/slow-barrier-sweep/manifest-shard-$i.txt || {
+              echo "slow-barrier sweep shard $i has violations" | tee -a /tmp/fleet.log
+              grep VIOLATION /tmp/slow-barrier-sweep/results-shard-$i.txt | head -5 >> /tmp/failures.txt || true
+              fail=1
+            }
+          done
+          # m2-durable's seeds then run m45-ddl-cut, as `just durable-sweep` does:
           # INF.IDX's programs cut at a stage each seed draws, the boot judged
           # by a lifecycle model (ADR-0216 D3 to D8). Its manifest discloses
           # where each drawn cut landed; a shard whose point never landed in

@@ -108,6 +108,10 @@ rows=(
   "m0-capacity --close-leg queue-small-pool --verify-determinism"
   "m1-cache"
   "m2-durable"
+  # The barrier each seed's log class sends is the slow one: an even seed's flush, an odd
+  # one's write-through.
+  "m2-slow-barrier"
+  "m2-slow-barrier --seed 0x1"
   "m2-clean-stop"
   "m2-device-budget"
   "m2-mode-transition"

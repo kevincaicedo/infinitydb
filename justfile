@@ -198,11 +198,14 @@ sim-canaries:
 # each waited on by pid, each manifest required to carry ` violations=0 `
 # — the old inline bodies ended in a bare `wait`, whose status is 0
 # whatever the shards did (review 2026-08-30 follow-up). Usage:
-#   just durable-sweep [seeds] [base]
-# The same seeds then run m45-ddl-cut: INF.IDX's programs cut at a stage each
+#   just durable-sweep [seeds] [base] [slow]
+# m2-slow-barrier then runs `slow` seeds: the same lives on a device whose log
+# barrier outlasts a turn, where frames land behind a sync that is out.
+# m2-durable's seeds then run m45-ddl-cut: INF.IDX's programs cut at a stage each
 # seed draws, the boot judged by a lifecycle model (ADR-0216 D3 to D8).
-durable-sweep seeds="10000" base="0xD5EE0000":
+durable-sweep seeds="10000" base="0xD5EE0000" slow="3000":
     ./scripts/run-sweep.sh m2-durable {{seeds}} {{base}}
+    ./scripts/run-sweep.sh m2-slow-barrier {{slow}} {{base}}
     ./scripts/run-sweep.sh m45-ddl-cut {{seeds}} {{base}}
 
 # INF.QL's DST swept: each seed's life draws 2, 4 or 8 cells, and a shard is

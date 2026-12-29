@@ -37,7 +37,8 @@
 //! - ---|---
 //! - `m2-*`, `m3-document`, `m2-combined`, `m4-tiered`, `m2-ns-create-window`,
 //!   `m2-ns-drop-window`, `m2-ns-ddl-race` —
-//!   the m2 reference stall device (`durable::m2_stall_config`, writes 8 µs + tail)
+//!   the m2 reference stall device (`durable::m2_stall_config`, writes 8 µs + tail); on
+//!   `m2-slow-barrier` the barrier of the seed's log class takes 3 ms
 //! - `m45-backfill`, `m45-sidecar`, `boot-storm` — `StallConfig::write_reorder()` — writes off the
 //!   timeline, fsyncs instant
 //! - `m4-steel`, `m4-cold`, `m4-pressure`, `m4-diskfull`, `m4-recovery` — **order-preserving by
@@ -164,6 +165,7 @@ pub const SCENARIOS: &[ScenarioRow] = &[
     ScenarioRow::single("m0-capacity").with_default_leg(LegValue::Close(CloseLeg::Tasks)),
     ScenarioRow::single("m1-cache"),
     ScenarioRow::sweeps("m2-durable"),
+    ScenarioRow::sweeps("m2-slow-barrier"),
     ScenarioRow::sweeps("m2-clean-stop"),
     ScenarioRow::sweeps("m2-device-budget"),
     ScenarioRow::sweeps("m2-mode-transition"),

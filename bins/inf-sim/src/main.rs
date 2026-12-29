@@ -1406,6 +1406,7 @@ impl DurableKind {
                 return Some(DurableKind::EpochMarks(leg));
             }
             ("m2-durable", None) => DurableScenario::m2_durable,
+            ("m2-slow-barrier", None) => DurableScenario::m2_slow_barrier,
             ("m2-clean-stop", None) => DurableScenario::m2_clean_stop,
             ("m2-device-budget", None) => DurableScenario::m2_device_budget,
             ("m2-mode-transition", None) => DurableScenario::m2_mode_transition,
