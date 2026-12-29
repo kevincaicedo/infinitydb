@@ -553,21 +553,33 @@ redis-cli INF.NS SET sessions MAXMEMORY 0
 
 When compaction moves a record of a tiered namespace, the node keeps 127 to 174
 bytes of memory for it, whatever the record's size. It does the same for a record
-that repeated reads bring back from the disk. An entry goes when its record is
-written again or deleted, or when a checkpoint that began after the move is
-complete.
+that repeated reads bring back from the disk. A start after a crash can add
+entries too. An entry goes when its record is written again or deleted, or when a
+checkpoint that began after the move is complete.
 
 - **This memory is outside the namespace's `MEM-BUDGET`, and no field of `INFO`
   shows it yet.** Its only bound is one entry for each record of the namespace.
-  A namespace of 1.3 million records of 512 bytes, with a `MEM-BUDGET` of 64 MB,
-  held about 100 MB of it on 2026-12-29, after 0.9 million records had moved.
-- **Leave room for it.** Allow 174 bytes for each record that may move between two
-  checkpoints: 174 MB for a million records. To estimate how many moved, take the
-  growth of `tiering_compaction_bytes` in `INFO tiering` since the last checkpoint,
-  which is one cell's. Multiply it by the number of cells, and divide by the size
-  of a record.
-- **`INF.CKPT WAIT` clears the entries** of all records moved before it began. The
-  node then uses that memory again, but it may not give it back to the system.
+  On 2026-12-29 a node with four cells took 48 MB for 378,000 moved records, and
+  99 MB for 734,000.
+- **Leave room for it.** Allow 225 bytes for each record that may move between two
+  checkpoints: 225 MB for a million records. An entry takes 174 at most, and some
+  221 for the moment in which a cell's table doubles. To estimate how many moved,
+  take the growth of `tiering_compaction_bytes` and `tiering_promoted_bytes` in
+  `INFO tiering` since the last checkpoint, added together. Both are one cell's:
+  multiply by the number of cells, and divide by the size of a record.
+- **`INF.CKPT WAIT` clears the entries** of all records moved before it began. In
+  the same test it cleared all 378,000, and about as many moves again then took no
+  further memory. The node may give none of it back to the system. A part is a
+  table that keeps its largest size, for later entries, until a restart.
+- **A node that mostly reads begins no checkpoint by itself,** unless a
+  `DISK-BUDGET` is nearly full: checkpoints follow the growth of the log. There the
+  entries stay until you send `INF.CKPT WAIT`, so send it at regular times.
+- **Send it often, and not once late.** Each cell clears its entries in one go and
+  serves nobody meanwhile. On 2026-12-29 that took 14 ms for 95,000 entries in one
+  cell, and 69 to 91 ms for 350,000 to 430,000. An automatic checkpoint does the
+  same at its end.
+- On a full device no checkpoint completes, and the command does not return until
+  there is room.
 
 ### Durable writes that outrun the disk
 
