@@ -670,14 +670,12 @@ impl CellStore {
     }
 
     /// The hash of a key that came with it. A store probes with hashes of its
-    /// own secret alone (ADR-0232): a debug build hashes the key again here,
-    /// whoever made the pair, by the hasher itself, so the tests' count of a
-    /// write's hashes is a release build's.
+    /// own secret alone (ADR-0232): a debug build checks it here, whoever made
+    /// the pair.
     #[inline]
     pub(crate) fn pair_hash(&self, key: HashedKey<'_>) -> u64 {
-        let hash = key.hash().get();
-        debug_assert_eq!(hash, self.cfg.hasher.hash(key.key()), "a pair of another key or secret");
-        hash
+        debug_assert!(self.cfg.hasher.made(key), "a pair of another key or secret");
+        key.hash().get()
     }
 
     /// This store's key hasher (the plane copies it at construction).
