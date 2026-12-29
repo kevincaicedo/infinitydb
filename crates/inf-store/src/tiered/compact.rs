@@ -633,12 +633,6 @@ impl TieredTable {
             (_, of) => !of,
         };
         let projected = self.disk_projected();
-        // The planted canary takes the first candidate whatever its copy adds.
-        let fits = |f: &FileLiveSet| {
-            let with = |used: u64| used.saturating_add(f.copy_bytes());
-            cfg!(inf_canary_pick_ignores_budget)
-                || projected.is_none_or(|used| with(used) <= self.disk_budget_bytes)
-        };
 
         // One pass over the files: what waits, whether one is a candidate, and
         // the first whose copy fits.
@@ -649,15 +643,17 @@ impl TieredTable {
         let mut in_memory = false;
         for f in self.live.files() {
             waits.note(f, || is_sealed(flush, f.id), || self.left_for(f));
-            if candidate(f) {
-                any = true;
-                if fits(f) && fitting.is_none_or(|of| ahead(f, of)) {
-                    fitting = Some(f);
+            if wanted(f) {
+                if below_head(f) {
+                    any = true;
+                    if self.copy_fits(f, projected) && fitting.is_none_or(|of| ahead(f, of)) {
+                        fitting = Some(f);
+                    }
+                } else {
+                    // The planted canary calls a file that the budget holds in memory nothing.
+                    in_memory |= !cfg!(inf_canary_file_in_memory_called_nothing);
                 }
             }
-            // The planted canary calls a file that the budget holds in memory nothing.
-            in_memory |=
-                !below_head(f) && wanted(f) && !cfg!(inf_canary_file_in_memory_called_nothing);
         }
 
         let waiting = waits.emptied > 0 || self.disk_admit.unlinking() > 0;
@@ -707,6 +703,14 @@ impl TieredTable {
         }
         self.note_waits(waits, landing);
         pick
+    }
+
+    /// Whether the disk budget holds what a copy of `f` adds to `projected`. The
+    /// planted canary takes the first candidate whatever its copy adds.
+    fn copy_fits(&self, f: &FileLiveSet, projected: Option<u64>) -> bool {
+        cfg!(inf_canary_pick_ignores_budget)
+            || projected
+                .is_none_or(|used| used.saturating_add(f.copy_bytes()) <= self.disk_budget_bytes)
     }
 
     /// The picker's answer where no file and no landing gives a byte. An extent's
