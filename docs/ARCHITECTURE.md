@@ -1049,8 +1049,9 @@ When staging is full, durable writes wait for space instead of failing
 never fit one staging buffer, less the frame header and trailer, is refused
 up front with the non-retryable `ERR write exceeds durable log staging
 capacity`. Admission uses a conservative estimate of the record's size; a
-JSON write is checked against its exact encoded size when it executes, and
-gets `ERR document too large for durable log staging`.
+JSON write is checked against its exact encoded size when it executes, with
+the record of an expiry it need not have, and gets `ERR document too large for
+durable log staging`.
 
 ### Group commit and the durable watermark
 
