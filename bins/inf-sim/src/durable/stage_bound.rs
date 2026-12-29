@@ -269,6 +269,43 @@ fn near_capacity_text() -> Vec<u8> {
     text(most - (image(most) - most))
 }
 
+/// A document's record and its expiry's are reserved together, expiry or not.
+/// One byte past an empty buffer no retry can pass, so the refusal says so,
+/// and `-BUSY` is not answered for ever.
+#[test]
+fn a_document_that_leaves_no_room_for_its_expiry_is_too_large() {
+    let (ns, key) = (inf_log::NsId(16), &b"{h}d"[..]);
+    let most = inf_log::DEFAULT_STAGING_BYTES as usize - FRAMING;
+    let text = |pad: usize| [br#"{"n":1,"p":""#, &vec![b'x'; pad][..], br#""}"#].concat();
+    let record = |pad: usize| {
+        let document = JsonParser::new().parse(&text(pad)).expect("a document");
+        let (lineage, idoc) = (inf_log::DocLineage::FIRST, &document[..]);
+        inf_log::MutationEffect::DocFull { ns, key, lineage, version: 0, idoc }.encoded_len()
+    };
+    let at = u64::MAX;
+    let expiry = inf_log::MutationEffect::ExpireAt { ns, at_unix_ms: at, key }.encoded_len();
+    let overhead = record(most) - most;
+    let of_record = |bytes: usize| {
+        let pad = bytes - overhead;
+        assert_eq!(record(pad), bytes, "the document's record is of another length");
+        text(pad)
+    };
+    let mut quiet = Quiet::boot_scenario(&scenario(), 0);
+    let mut client = client_of(&mut quiet, 0, b"everysec");
+    for (what, bytes) in [("alone", most), ("one byte over", most - expiry + 1)] {
+        let text = of_record(bytes);
+        let refused = quiet.call(&mut client, &[b"JSON.SET", key, b"$", &text], "JSON.SET");
+        let line = String::from_utf8_lossy(&refused);
+        assert_eq!(line, "-ERR document too large for durable log staging\r\n", "{what}");
+        assert_eq!(quiet.call(&mut client, &[b"EXISTS", key], "EXISTS"), b":0\r\n", "{what}");
+    }
+    step_until(&mut quiet, "buffer-not-empty", |quiet| {
+        (0..2).all(|cell| stats(quiet, cell).records_staged == 0)
+    });
+    let text = of_record(most - expiry);
+    assert_eq!(quiet.call(&mut client, &[b"JSON.SET", key, b"$", &text], "JSON.SET"), OK);
+}
+
 /// `JSON.DEL` of the root stages the key's `Delete` and meets no late check.
 #[test]
 fn a_document_near_the_buffers_size_is_deleted_within_its_charge() {

@@ -374,7 +374,8 @@ default `--log-staging-mib 4`** (2 MiB − 44 B under the measured
 `--frames-in-flight 3 --log-staging-mib 2` arm, ADR-0087 D1). It is judged per
 command, by a conservative estimate of all the command logs: a `SET` is refused
 from about 190 bytes plus twice the key under it, and an `MSET` by its pairs
-together, though each would fit (a document by its exact record). A tiered
+together, though each would fit (a document by its exact record and an expiry's,
+which it need not have). A tiered
 namespace judges pair by pair, each by its record and 40 bytes. The bound is below the
 16 MiB − 1 record-format cap memory namespaces honour in full; tiered
 namespaces route values at or above `BLOB-THRESHOLD` out of line, where the
