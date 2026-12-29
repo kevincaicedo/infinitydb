@@ -163,6 +163,11 @@ impl ExtentWaiters {
         self.queue.open.replace(false)
     }
 
+    /// Whether writers wait here for the staged frame to seal.
+    pub(crate) fn closed(&self) -> bool {
+        !self.queue.open.get()
+    }
+
     /// The staged frame sealed, or nothing is staged: the window opens and
     /// hands out `min(16 − len − w, q)` turns from the queue's head, at most
     /// the window's units whatever the number parked. `len` is the

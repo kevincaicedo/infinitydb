@@ -132,11 +132,9 @@ pub struct DurableConfig {
     /// probed device model and the frame-seal pace. `Default` = absent
     /// model = unbudgeted, unpaced — the pre-S36 behaviour byte-for-byte.
     pub device: DeviceConfig,
-    /// M4.5-S39a (ADR-0089): the frame-fill policy on aligned segments.
-    /// `Default` = off — one seal per LOG step, the pre-S39a cadence
-    /// byte-for-byte; the product default is [`FillConfig::DESIGN_POINT`]
-    /// (`infinityd --fill-window-us 1000`), accepted on the reference box
-    /// 2026-08-22.
+    /// The frame-fill policy (ADR-0277). `Default` = off, one seal a LOG
+    /// step; the product default is [`FillConfig::DESIGN_POINT`]
+    /// (`infinityd --fill-window-us 1000`).
     pub fill: FillConfig,
     /// M4.5-S43 (ADR-0092): the FLUSH-class group hold — a measured arm,
     /// `Default` = off (`infinityd --flush-group-window-us 0`); a due
@@ -148,36 +146,40 @@ pub struct DurableConfig {
     pub ack_wakes_per_turn: NonZeroU32,
 }
 
-/// The frame-fill policy (M4.5-S39a). On an aligned (`Direct`, v3)
-/// segment every frame pads to the next 4 KiB, and a LOG step that seals
-/// whatever arrived emits ~2.4 KiB payloads into 4 KiB blocks at small
-/// groups — 32–42 % of log bytes as padding (ADR-0088 amendment,
-/// 2026-08-21). A **barrier-less** pending frame (plan `Plain`: no sync
-/// due, no ack waiting on it) is held until it reaches `target_bytes`
+/// The frame-fill policy (ADR-0277). A LOG step that seals whatever
+/// arrived makes a frame a turn: on an aligned (`Direct`, v3) segment its
+/// last block is mostly padding, and on a packed (v2) one each frame is a
+/// write of its own, whose cost is not its bytes'. So a frame that
+/// **nothing waits for** is held until it reaches its layout's target
 /// on-device or `window` elapses since the LOG step first saw it; the
-/// window is timer-armed so an idle park never outlives it. A frame
-/// whose plan carries a barrier is **never** held — an `always` ack
-/// waits on it, the E4.7 rejection of a batch window on the barrier
-/// path stands, and the measured arm that held such frames behind
-/// in-flight ones (ADR-0089 D2, "arm B") read p50 ÷ barrier 1.84–1.89
-/// against the 1.3 gate and was `Rejected` with its flag. Packed (v2)
-/// segments have no padding and keep the per-step cadence.
+/// window is timer-armed, so an idle park never outlives it. A frame with
+/// a barrier is never held: an `always` ack waits on it, and the arm that
+/// held such frames was measured and `Rejected` (ADR-0089 D2).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct FillConfig {
     /// Hold bound since the first LOG step that saw the pending frame.
     /// `Nanos(0)` = policy off.
     pub window: Nanos,
-    /// The on-device frame length (padded) at which a held frame seals.
-    pub target_bytes: u32,
+    /// The on-device frame length (padded) at which a held frame seals on an
+    /// aligned segment.
+    pub aligned_target_bytes: u32,
+    /// The same on a packed segment.
+    pub packed_target_bytes: u32,
 }
 
 impl FillConfig {
-    /// The accepted default (ADR-0089 D6, reference box 2026-08-22): a
-    /// 1 ms window and a 16 KiB target — padding 24–30 % → 12.5 % and
-    /// +17–38 % `everysec` throughput on the S36 row, the `always` row
-    /// untouched.
-    pub const DESIGN_POINT: FillConfig =
-        FillConfig { window: Nanos::from_micros(1_000), target_bytes: 16 << 10 };
+    /// The accepted default (ADR-0277 D2).
+    pub const DESIGN_POINT: FillConfig = FillConfig {
+        window: Nanos::from_micros(1_000),
+        aligned_target_bytes: 64 << 10,
+        packed_target_bytes: 256 << 10,
+    };
+
+    /// One target on both layouts (`--fill-target-kib`).
+    #[must_use]
+    pub const fn at(window: Nanos, target_bytes: u32) -> FillConfig {
+        FillConfig { window, aligned_target_bytes: target_bytes, packed_target_bytes: target_bytes }
+    }
 
     /// The policy is engaged.
     #[must_use]
@@ -185,28 +187,36 @@ impl FillConfig {
         self.window.0 > 0
     }
 
+    /// The target of frames laid out as `layout`.
+    #[must_use]
+    pub const fn target_bytes(&self, layout: inf_log::FrameLayout) -> u32 {
+        match layout {
+            inf_log::FrameLayout::Aligned => self.aligned_target_bytes,
+            inf_log::FrameLayout::Packed => self.packed_target_bytes,
+        }
+    }
+
     /// The pure decision (unit-pinned; the LOG step adds the timer):
-    /// hold the pending frame when the policy is on, the frame lands on
-    /// an aligned segment, its plan is `Plain` (no barrier to carry), no
-    /// sync is due over it (`due`: a due that waits for the flush that is
-    /// out plans `Plain` too), it is below `target_bytes` on-device, and —
-    /// once the episode's clock `since` is running — the window has not
-    /// elapsed. `since == None` is the episode's first sight: the hold
-    /// starts now.
+    /// hold the pending frame when the policy is on, its plan is `Plain`
+    /// (no barrier to carry), nothing waits for it (`awaited`: a due that
+    /// waits for the flush that is out plans `Plain` too), it is below its
+    /// layout's target on-device, and — once the episode's clock `since` is
+    /// running — the window has not elapsed. `since == None` is the
+    /// episode's first sight: the hold starts now.
     #[must_use]
     pub fn decide(
         &self,
         plan: SealPlan,
-        due: bool,
+        awaited: bool,
         layout: inf_log::FrameLayout,
         frame_len: u32,
         since: Option<Nanos>,
         now: Nanos,
     ) -> FillDecision {
-        if !self.enabled() || layout != inf_log::FrameLayout::Aligned {
+        if !self.enabled() || awaited || plan != SealPlan::Plain {
             return FillDecision::Seal;
         }
-        if due || plan != SealPlan::Plain || layout.padded_len(frame_len) >= self.target_bytes {
+        if layout.padded_len(frame_len) >= self.target_bytes(layout) {
             return FillDecision::Seal;
         }
         match since {
@@ -1442,10 +1452,8 @@ impl<F: SegmentFs> DurableCell<F> {
         let layout =
             if rotation_due { self.rotor.next_layout() } else { self.rotor.active_layout() };
         let since = self.fill_episode.map(|episode| episode.since);
-        // Canary: the hold reads the plan alone, so a frame whose sync waits
-        // for the flush that is out waits for fill as well.
-        let due = self.commit.sync_due() && !cfg!(inf_canary_fill_holds_a_due_frame);
-        match self.fill.decide(plan, due, layout, frame_len, since, cx.now) {
+        let awaited = self.frame_awaited();
+        match self.fill.decide(plan, awaited, layout, frame_len, since, cx.now) {
             FillDecision::Seal => false,
             FillDecision::Hold if self.fill_episode.is_some() => true,
             FillDecision::Hold => {
@@ -1459,6 +1467,16 @@ impl<F: SegmentFs> DurableCell<F> {
                 self.fill_episode.is_some()
             }
         }
+    }
+
+    /// Whether a client waits for the staged frame where its plan does not
+    /// say so (ADR-0277 D3): an owed sync, whose barrier may wait for the
+    /// flush that is out, or the window of the writers with extents, which
+    /// opens once this frame seals.
+    fn frame_awaited(&self) -> bool {
+        // Canaries: the hold does not ask for the one named.
+        (self.commit.sync_due() && !cfg!(inf_canary_fill_holds_a_due_frame))
+            || (self.extent_waiters.closed() && !cfg!(inf_canary_fill_holds_an_extent_window))
     }
 
     /// M4.5-S43 (ADR-0092 D1): should the pending frame wait for the
@@ -1975,7 +1993,7 @@ impl<F: SegmentFs> DurableCell<F> {
             extent_turns_out: self.extent_waiters.turns_out() as u64,
             frame_waits_fill: self.frame_waits_fill,
             fill_window_us: self.fill.window.as_micros(),
-            fill_target_bytes: u64::from(self.fill.target_bytes),
+            fill_target_bytes: u64::from(self.fill.target_bytes(self.rotor.active_layout())),
             frame_waits_group: self.frame_waits_group,
             flush_group_window_us: self.group.window.as_micros(),
             frame_records_last: u64::from(self.last_frame_records),
@@ -2326,12 +2344,12 @@ mod fill_tests {
     use super::*;
     use inf_log::FrameLayout;
 
-    /// ADR-0089 D1: a barrier-less frame below the target holds inside
-    /// the window and seals at the target, at the window, off the
-    /// policy, and on a packed segment.
+    /// ADR-0277 D1, D2: a frame that nothing waits for holds below its
+    /// layout's target inside the window, and seals at the target, at the
+    /// window and off the policy. A packed frame has no padding.
     #[test]
     fn barrier_less_frame_holds_until_target_or_window() {
-        let fill = FillConfig::DESIGN_POINT;
+        let fill = FillConfig { aligned_target_bytes: 16 << 10, ..FillConfig::DESIGN_POINT };
         let t0 = Nanos::from_micros(10);
         let d = |frame_len: u32, since: Option<Nanos>, now: Nanos| {
             fill.decide(SealPlan::Plain, false, FrameLayout::Aligned, frame_len, since, now)
@@ -2355,31 +2373,35 @@ mod fill_tests {
             FillDecision::Seal,
             "policy off"
         );
-        assert_eq!(
-            fill.decide(SealPlan::Plain, false, FrameLayout::Packed, 100, None, t0),
-            FillDecision::Seal,
-            "no padding on a packed segment — nothing to fill against"
-        );
+        let packed = |frame_len: u32, since: Option<Nanos>, now: Nanos| {
+            fill.decide(SealPlan::Plain, false, FrameLayout::Packed, frame_len, since, now)
+        };
+        assert_eq!(packed((256 << 10) - 1, None, t0), FillDecision::Hold, "a byte below");
+        assert_eq!(packed(256 << 10, None, t0), FillDecision::Seal, "at the packed target");
+        let end = t0 + Nanos::from_micros(1_000);
+        assert_eq!(packed(100, Some(t0), end), FillDecision::Seal, "at the window");
     }
 
-    /// A frame whose plan carries a barrier is never held (ADR-0089 D1;
-    /// the arm that held them was measured and `Rejected`), nor one whose
-    /// due waits for the flush that is out and which so plans `Plain`. A
-    /// waiting frame never reaches the policy: it takes a sealable plan.
+    /// A frame whose plan carries a barrier is never held on either layout
+    /// (ADR-0277 D1), nor one that a client waits for and whose plan is
+    /// `Plain`. A waiting frame never reaches the policy: it takes a
+    /// sealable plan.
     #[test]
-    fn barrier_carrying_and_due_frames_are_never_held() {
+    fn barrier_carrying_and_awaited_frames_are_never_held() {
         let t0 = Nanos::from_micros(10);
-        for (plan, due) in [
+        for (plan, awaited) in [
             (SealPlan::WriteThrough, true),
             (SealPlan::LinkedFsync, true),
             (SealPlan::LinkedFsync, false),
             (SealPlan::Plain, true),
         ] {
-            assert_eq!(
-                FillConfig::DESIGN_POINT.decide(plan, due, FrameLayout::Aligned, 100, None, t0),
-                FillDecision::Seal,
-                "{plan:?}, due {due}"
-            );
+            for layout in [FrameLayout::Aligned, FrameLayout::Packed] {
+                assert_eq!(
+                    FillConfig::DESIGN_POINT.decide(plan, awaited, layout, 100, None, t0),
+                    FillDecision::Seal,
+                    "{plan:?}, awaited {awaited}, {layout:?}"
+                );
+            }
         }
     }
 }

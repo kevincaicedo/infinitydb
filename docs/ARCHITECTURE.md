@@ -1097,10 +1097,11 @@ probes again. With `--device-probe off` and no file, the node uses the FLUSH
 class and runs without a device model. `inf probe-device` runs the same probe
 by hand.
 
-Two further policies trade a very small delay for much bigger batches. On
-an `O_DIRECT` segment, a frame with no barrier due may stay open for up to
-1 ms or until it holds 16 KiB (`--fill-window-us`, `--fill-target-kib`);
-this never delays an `always` acknowledgment. And on the FLUSH class, a
+Two further policies trade a very small delay for much bigger batches. A
+frame that no client waits for may stay open for up to 1 ms, or until it
+holds 64 KiB on an `O_DIRECT` segment and 256 KiB on a buffered one
+(`--fill-window-us`, `--fill-target-kib`); this never delays an `always`
+acknowledgment. And on the FLUSH class, a
 frame with a barrier due may wait up to 250 µs for the next round of writes
 from the clients it just acknowledged (`--flush-group-window-us`), so one
 barrier covers more of them.

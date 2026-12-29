@@ -997,8 +997,7 @@ impl DurableScenario {
         scenario.io_mode = SegmentIoMode::Direct;
         scenario.frames_in_flight = 1 + ((seed / 2) % 4) as u8;
         scenario.segment_bytes = 256 << 10;
-        scenario.fill =
-            inf_server::FillConfig { window: Nanos::from_millis(50), target_bytes: 64 << 10 };
+        scenario.fill = inf_server::FillConfig::at(Nanos::from_millis(50), 64 << 10);
         scenario
     }
 
@@ -1363,7 +1362,7 @@ impl DurableScenario {
     }
 }
 
-/// The S39a fill policy at its accepted design point (ADR-0089).
+/// The fill policy at its accepted design point (ADR-0277 D2).
 pub(crate) fn m2_fill_config() -> inf_server::FillConfig {
     inf_server::FillConfig::DESIGN_POINT
 }

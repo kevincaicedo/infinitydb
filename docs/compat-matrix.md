@@ -408,13 +408,12 @@ second, a write can stay unsafe for several seconds. A write that may not be
 lost belongs in an `FSYNC always` namespace.
 
 A killed process loses the `everysec` records that are still in its memory, the
-**process-crash** exposure. Under the frame-fill policy (M4.5-S39a, ADR-0089;
-on by default at `--fill-window-us 1000` since the third amendment of
-2026-08-22 — the rerun at the shipping K = 1 / 4 MiB; 0 turns it off) a
-barrier-less frame on an aligned segment may hold un-sealed for up to the
-window before it reaches the device, so the exposure is about 1 ms of writes
-per cell and the log write in flight, where Redis's AOF buffer reaches the page
-cache every event loop. It is longer while a frame waits for something else:
+**process-crash** exposure. Under the frame-fill policy (ADR-0277; on by default
+at `--fill-window-us 1000`, 0 turns it off) a frame that nothing waits for may
+hold un-sealed for up to the window before it is written, on either barrier
+class, so the exposure is about 1 ms of writes per cell and the log write in
+flight, where Redis's AOF buffer reaches the page cache every event loop. It is
+longer while a frame waits for something else:
 for the log writes in flight before a flush or a new segment, or for the
 flushes of large values written beside it, which on a slow disk can take
 seconds. The fill window adds at most its own length to the power-loss window;

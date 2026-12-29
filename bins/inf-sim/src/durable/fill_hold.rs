@@ -1,6 +1,7 @@
-//! The fill hold beside an `always` write (ADR-0089 D1): a frame an owed
-//! sync needs is written at once, also where that sync must wait for the
-//! flush that is out and the frame's own plan carries no barrier.
+//! The fill hold beside a client that waits for the frame (ADR-0277 D3), on
+//! both segment layouts: an `always` write whose sync must wait for the flush
+//! that is out, so that the frame's own plan carries no barrier; and a writer
+//! of a large value, let in once the frame has sealed.
 
 use inf_foundation::time::Nanos;
 use inf_log::SegmentIoMode;
@@ -10,10 +11,10 @@ use super::{DurableScenario, MiniClient};
 
 /// The window is far longer than the test, so a frame the hold takes is not written in it.
 const FILL: inf_server::FillConfig =
-    inf_server::FillConfig { window: Nanos::from_millis(100_000), target_bytes: 16 << 10 };
+    inf_server::FillConfig::at(Nanos::from_millis(100_000), 16 << 10);
 
-/// A value whose padded frame is at the target, so it is written at once.
-const FULL: usize = 13 << 10;
+/// A value whose frame is past the target on either layout, so it is written at once.
+const FULL: usize = 16 << 10;
 
 /// Steps a cell runs after an append, for the LOG step that follows it.
 const SETTLE_STEPS: u32 = 16;
@@ -22,11 +23,27 @@ fn stats(quiet: &Quiet) -> inf_server::DurableStats {
     quiet.node.plane(0).durable_stats().expect("the cell's durable plane")
 }
 
-/// A client on the namespace `name`, created at the fsync class `class`.
-fn client(quiet: &mut Quiet, name: &[u8], class: &[u8]) -> MiniClient {
+/// One cell on segments of `io_mode`, its frames held by `FILL`.
+fn boot(io_mode: SegmentIoMode) -> Quiet {
+    let scenario = DurableScenario {
+        cells: 1,
+        io_mode,
+        frames_in_flight: 1,
+        segment_bytes: 256 << 10,
+        ckpt_interval_bytes: 0,
+        ckpt_section_bound: None,
+        fill: FILL,
+        group: Default::default(),
+        ..DurableScenario::m2_durable(1)
+    };
+    Quiet::boot_scenario(&scenario, 0)
+}
+
+/// A client on the namespace `name`, created at the fsync class `class` and with `options`.
+fn client(quiet: &mut Quiet, name: &[u8], class: &[u8], options: &[&[u8]]) -> MiniClient {
     let mut client = MiniClient::connect(&mut quiet.node, 0);
     let create: &[&[u8]] = &[b"INF.NS", b"CREATE", name, b"MODE", b"durable", b"FSYNC", class];
-    assert_eq!(quiet.call(&mut client, create, "CREATE"), b"+OK\r\n");
+    assert_eq!(quiet.call(&mut client, &[create, options].concat(), "CREATE"), b"+OK\r\n");
     assert_eq!(quiet.call(&mut client, &[b"INF.NS", b"USE", name], "USE"), b"+OK\r\n");
     client
 }
@@ -65,22 +82,10 @@ fn append(quiet: &mut Quiet, client: &mut MiniClient, len: usize) -> inf_server:
 /// line: the hold took an `everysec` frame that nothing waits for (`hold-unengaged`), the
 /// tick's flush is out with no write beside it (`flush-not-out`), and the frame behind it
 /// is written (`frame-unwritten`).
-#[test]
-fn a_frame_an_always_write_waits_for_is_not_held_for_fill() {
-    let scenario = DurableScenario {
-        cells: 1,
-        io_mode: SegmentIoMode::Direct,
-        frames_in_flight: 1,
-        segment_bytes: 256 << 10,
-        ckpt_interval_bytes: 0,
-        ckpt_section_bound: None,
-        fill: FILL,
-        group: Default::default(),
-        ..DurableScenario::m2_durable(1)
-    };
-    let mut quiet = Quiet::boot_scenario(&scenario, 0);
-    let mut acked = client(&mut quiet, b"acks", b"always");
-    let mut tick = client(&mut quiet, b"tick", b"everysec");
+fn an_always_write_behind_a_flush(io_mode: SegmentIoMode) {
+    let mut quiet = boot(io_mode);
+    let mut acked = client(&mut quiet, b"acks", b"always", &[]);
+    let mut tick = client(&mut quiet, b"tick", b"everysec", &[]);
     let held = append(&mut quiet, &mut tick, 1);
     assert_eq!(held.fill_hold_open, 1, "VACUOUS hold-unengaged: no everysec frame is held");
     append(&mut quiet, &mut tick, FULL);
@@ -114,4 +119,47 @@ fn a_frame_an_always_write_waits_for_is_not_held_for_fill() {
         quiet.step();
     }
     panic!("the write was not acknowledged once the flush ended");
+}
+
+#[test]
+fn a_frame_an_always_write_waits_for_is_not_held_for_fill() {
+    an_always_write_behind_a_flush(SegmentIoMode::Direct);
+    an_always_write_behind_a_flush(SegmentIoMode::Buffered);
+}
+
+/// A value with an extent of its own is written, and the extent's flush is held, so the frame
+/// that names it waits and the window of such writers is closed. Oracle: once the flush ends
+/// the frame is written, and is not held for fill in its turn (`extent-window-held`).
+/// Engagement: the frame waited for the extent and for nothing else (`extent-unwaited`).
+fn a_large_value_beside_the_hold(io_mode: SegmentIoMode) {
+    let mut quiet = boot(io_mode);
+    let tiered: &[&[u8]] =
+        &[b"MEM-BUDGET", b"3mb", b"BLOB-THRESHOLD", b"4kb", b"TIER-IO-MODE", b"buffered"];
+    let mut blobs = client(&mut quiet, b"blob", b"everysec", tiered);
+    let before = stats(&quiet);
+    quiet.disk.hold_barriers(Some(|_| true));
+    blobs.send(&mut quiet.node, &[b"SET", b"k", &vec![b'v'; 8 << 10]]);
+    let waits = step_until(&mut quiet, "extent-unwaited", |_, now| {
+        now.frame_waits_extent > before.frame_waits_extent
+    });
+    assert_eq!(waits.frame_waits_fill, before.frame_waits_fill, "VACUOUS extent-unwaited");
+    quiet.disk.hold_barriers(None);
+    for _ in 0..STEPS_MAX {
+        quiet.step();
+        let now = stats(&quiet);
+        assert_eq!(
+            now.frame_waits_fill, before.frame_waits_fill,
+            "extent-window-held: the frame that opens the window is held for fill"
+        );
+        if now.frames_queued > waits.frames_queued {
+            return;
+        }
+    }
+    panic!("the frame was not written in {STEPS_MAX} steps after the extent's flush");
+}
+
+#[test]
+fn a_frame_large_values_wait_for_is_not_held_for_fill() {
+    a_large_value_beside_the_hold(SegmentIoMode::Direct);
+    a_large_value_beside_the_hold(SegmentIoMode::Buffered);
 }
