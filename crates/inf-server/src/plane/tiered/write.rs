@@ -744,7 +744,9 @@ async fn old_record<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, 
         {
             fetch_extent(shared, ns, ext, MayWait::own_task()).await.map_err(failed)?;
         }
-        let place = displaced(shared, ns, key, hash).await.map_err(failed)?;
+        let leaves = terms.plain_set.then_some(terms.seat);
+        let place = displaced(shared, ns, key, hash, leaves).await.map_err(Ended::Leave)?;
+        let place = place.map_err(failed)?;
         return Ok(current(place, None));
     }
     let (seat, left_by) = (terms.seat, terms.at_resolve);
@@ -770,6 +772,23 @@ async fn old_record<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, 
         }
         Resolved::Fail(line) => Err(failed(line)),
     }
+}
+
+/// `displaced` where a write may keep it over a wait and ask only that it still
+/// stands: the place of a cold record, which nothing rewrites. One in RAM may be
+/// rewritten in place under the same address.
+fn cold_place<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    ns: NsId,
+    displaced: Displaced,
+) -> Displaced {
+    // Canary: the record is read again after each wait.
+    if cfg!(inf_canary_cold_place_forgotten) {
+        return None;
+    }
+    let ks = shared.store.borrow();
+    let table = ks.tiered_store(ns)?;
+    displaced.filter(|&(addr, ..)| table.space().resolve(addr) == inf_store::AddrClass::Cold)
 }
 
 /// What a write keeps across its attempts.
@@ -948,6 +967,7 @@ pub(super) async fn set_cmd<O: PlaneObserver + 'static, F: SegmentFs + Clone + '
     // Conditional SETs resolve first; the write helper re-resolves per
     // attempt, so the condition is re-evaluated with it.
     let asks = Asks { nx, xx, get: get_old };
+    let terms = Terms { plain_set: asks == Asks::default(), ..terms };
     let outcome = write_conditional(shared, ns, terms, proto, asks, &argv[1..3]).await;
     let mut reply = OpenReply::new(shared.take_reply_buf());
     let mut w = RespWriter::new(reply.reply(), proto);
@@ -1028,6 +1048,9 @@ async fn write_conditional<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
     // A SET that asks nothing is the shadow-eligible shape (ADR-0093 D1).
     let plain = asks == Asks::default();
     let mut attempts = Attempts::begin(shared, terms.seat);
+    // The cold record it read before a wait for room: later writes pass it to
+    // the room, and a read more at each attempt would lose to them for ever.
+    let mut kept: Displaced = None;
     loop {
         // M4.5-S37 step 1 (`bench-diagnostics` only): the ceiling arm —
         // a plain SET (no NX/XX: the reply does not depend on the old
@@ -1071,6 +1094,8 @@ async fn write_conditional<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
                 .blind_overwrites_ceiling
                 .set(shared.node.blind_overwrites_ceiling.get() + 1);
             OldRecord { displaced: None, value: None, guard: WriteGuard::Current }
+        } else if let Some(place) = kept.take() {
+            OldRecord { displaced: Some(place), value: None, guard: WriteGuard::Reverify }
         } else {
             old_record(shared, ns, key, hash, proto, terms, asks.get).await?
         };
@@ -1086,6 +1111,9 @@ async fn write_conditional<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
         {
             Ok(seq) => return Ok((seq, old.value, true)),
             Err(block) => {
+                if !asks.get && matches!(block, WriteBlock::StagingFull | WriteBlock::Stall) {
+                    kept = cold_place(shared, ns, at);
+                }
                 attempts.wait_out(shared, ns, block, proto).await?;
             }
         }
@@ -1551,7 +1579,7 @@ async fn resolve_delete_target<
 ) -> Result<Option<DeleteTarget>, Ended<S::Leave>> {
     // A delete that answers no value displaces a reference unread.
     if !want_value {
-        return match displaced(shared, ns, key, hash).await {
+        return match displaced(shared, ns, key, hash, None::<S>).await.map_err(Ended::Leave)? {
             Ok(place) => Ok(place.map(|(addr, len, _)| DeleteTarget::unread(addr, len))),
             Err(line) => Err(Ended::Reply(error_bytes(shared, proto, line))),
         };
@@ -1904,6 +1932,7 @@ mod hole_refusal_tests {
                     .expect("tiered")
                     .threshold,
                 at_resolve: LeftBy::Extent,
+                plain_set: false,
             };
             let write = std::pin::pin!(mset(shared, NsId(16), &argv, Protocol::Resp2, terms));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());

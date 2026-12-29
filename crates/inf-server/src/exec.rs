@@ -473,6 +473,11 @@ pub struct NodeState {
     pub blob_lanes_opened: Cell<u64>,
     pub blob_lane_turns: Cell<u64>,
     pub blob_writes_refused: Cell<u64>,
+    /// Cold writes at this cell (ADR-0278 D9; cell scope): the lanes that a
+    /// `SET` opened to read the record it displaces (`read_lanes_opened`), and
+    /// those that found none free and read on their pump (`read_lanes_full`).
+    pub read_lanes_opened: Cell<u64>,
+    pub read_lanes_full: Cell<u64>,
     /// Extents this cell made (`blob_extents_made`) and read whole
     /// (`blob_extents_read`), for its own connections and for its peers'
     /// (cell scope).

@@ -1,9 +1,10 @@
 //! The namespace applies a cell parks for its peers: a queue an origin, which
 //! its apply pump runs in order, and the lanes of its connections (ADR-0255
 //! D3). A lane is one connection's place at this cell once a command of its
-//! left the pump for an extent: the command and what the connection sent
-//! after it, in order. An origin's queue and lanes share one pool of its data
-//! credits `d`, so neither can hold more than the origin has un-replied.
+//! left the pump, for an extent or for a cold record's read (ADR-0278 D9): the
+//! command and what the connection sent after it, in order. An origin's queue
+//! and lanes share one pool of its data credits `d`, so neither can hold more
+//! than the origin has un-replied.
 //!
 //! | A lane | Event | Then |
 //! |---|---|---|
@@ -18,7 +19,7 @@ use inf_foundation::bounded::{Cap, CapCensus, CapError, CappedLists, ListEnds, T
 use super::shared::{Parked, ParkedFull, parked_added, parked_removed};
 use super::tasks::{peer_at, peer_index};
 use super::*;
-use crate::limits::BLOB_WRITES_JUDGED_MAX;
+use crate::limits::{BLOB_LANE_TASKS, BLOB_WRITES_JUDGED_MAX, READ_LANES_MAX};
 
 /// A lane's place in the cell's tables: its origin's index and its slot there.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -35,6 +36,18 @@ impl LaneId {
 /// The number of a free lane slot: a lane number has 15 bits.
 const FREE: u16 = u16::MAX;
 
+/// What the command that opened a lane left its pump for.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Opened {
+    /// An extent.
+    Extent,
+    /// An extent, by a write that only this cell could judge.
+    Judged,
+    /// The cold record it displaces: until it closes, the lane is one of the
+    /// cell's [`READ_LANES_MAX`].
+    Read,
+}
+
 /// One open lane, but for its number, which stands in the array the pump
 /// scans.
 struct Lane {
@@ -44,8 +57,7 @@ struct Lane {
     /// The next lane of the line, while this one waits.
     next: LaneId,
     running: bool,
-    /// Opened by a write that only this cell could judge.
-    judged: bool,
+    opened: Opened,
 }
 
 const _: () = assert!(
@@ -82,10 +94,10 @@ impl OriginApplies {
     /// Opens a lane of `number`: the first free slot, else one never used. The
     /// vectors hold `d` lanes, and each open lane holds a slot of the pool, so
     /// neither grows.
-    fn open(&mut self, number: LaneNumber, judged: bool) -> usize {
-        let lane = Lane { commands: ListEnds::EMPTY, next: LaneId::NONE, running: false, judged };
+    fn open(&mut self, number: LaneNumber, opened: Opened) -> usize {
+        let lane = Lane { commands: ListEnds::EMPTY, next: LaneId::NONE, running: false, opened };
         self.open += 1;
-        self.judged += u16::from(judged);
+        self.judged += u16::from(opened == Opened::Judged);
         match self.numbers.iter().position(|&open| open == FREE) {
             Some(slot) => {
                 self.numbers[slot] = number.get();
@@ -102,10 +114,18 @@ impl OriginApplies {
         }
     }
 
-    fn close(&mut self, slot: usize) {
+    /// Closes a lane and says what opened it. The free slots at the end go, so
+    /// the pump scans no further than the last open lane.
+    fn close(&mut self, slot: usize) -> Opened {
+        let opened = self.lanes[slot].opened;
         self.numbers[slot] = FREE;
         self.open -= 1;
-        self.judged -= u16::from(self.lanes[slot].judged);
+        self.judged -= u16::from(opened == Opened::Judged);
+        while self.numbers.last() == Some(&FREE) {
+            self.numbers.pop();
+            self.lanes.pop();
+        }
+        opened
     }
 }
 
@@ -134,6 +154,9 @@ pub(super) struct NsApplies {
     /// The lanes that wait for a task, oldest first, over every origin.
     line: (LaneId, LaneId),
     waiting: u32,
+    /// Open lanes, over every origin, and those of them opened for a read.
+    open: u32,
+    reading: u32,
 }
 
 impl NsApplies {
@@ -162,7 +185,8 @@ impl NsApplies {
                 judged: 0,
             });
         }
-        Ok(NsApplies { cell, origins, queued: 0, line: (LaneId::NONE, LaneId::NONE), waiting: 0 })
+        let line = (LaneId::NONE, LaneId::NONE);
+        Ok(NsApplies { cell, origins, queued: 0, line, waiting: 0, open: 0, reading: 0 })
     }
 
     // ---- the queue ----
@@ -260,20 +284,54 @@ impl NsApplies {
         taken: TakenApply,
         judged: bool,
     ) -> Result<(), TakenApply> {
-        let index = peer_index(self.cell, origin);
-        let applies = &mut self.origins[index];
+        let applies = &self.origins[peer_index(self.cell, origin)];
         if judged && u32::from(applies.judged) >= BLOB_WRITES_JUDGED_MAX {
             return Err(taken);
         }
-        let TakenApply { item, slot } = taken;
+        node.blob_lanes_opened.set(node.blob_lanes_opened.get() + 1);
+        self.open_lane(origin, node, taken, if judged { Opened::Judged } else { Opened::Extent });
+        Ok(())
+    }
+
+    /// Whether a write that meets its key's cold record may leave its pump to
+    /// read it (ADR-0278 D9): a task is free for its lane at once, and fewer
+    /// lanes were opened so than [`READ_LANES_MAX`] and than `depth`, the reads
+    /// the cell's cold queue has in flight at most.
+    pub(super) fn read_lane_free(&self, depth: u32) -> bool {
+        let tasks = BLOB_LANE_TASKS.entries_max();
+        // Canary: a lane is opened to read that waits in line for its task.
+        let task = self.open < tasks || cfg!(inf_canary_read_lane_waits_in_line);
+        // Canaries: the reads take the extents' tasks, or fill the cold queue.
+        let share = if cfg!(inf_canary_reads_take_every_task) { tasks } else { READ_LANES_MAX };
+        let depth = if cfg!(inf_canary_read_lanes_past_the_queue) { tasks } else { depth };
+        task && self.reading < share.min(depth)
+    }
+
+    /// `taken` leaves `origin`'s pump, before any effect, to read its cold
+    /// record as the first command of its connection's new lane. Its caller
+    /// asked [`NsApplies::read_lane_free`] in this same step.
+    pub(super) fn leave_to_read(&mut self, origin: CellId, node: &NodeState, taken: TakenApply) {
+        self.reading += 1;
+        node.read_lanes_opened.set(node.read_lanes_opened.get() + 1);
+        self.open_lane(origin, node, taken, Opened::Read);
+    }
+
+    fn open_lane(
+        &mut self,
+        origin: CellId,
+        node: &NodeState,
+        TakenApply { item, slot }: TakenApply,
+        opened: Opened,
+    ) {
+        let index = peer_index(self.cell, origin);
+        let applies = &mut self.origins[index];
         #[cfg(not(inf_canary_lane_test_skipped))]
         debug_assert!(applies.lane_of(item.lane).is_none(), "the pump took it past its lane");
-        let lane = applies.open(item.lane, judged);
+        let lane = applies.open(item.lane, opened);
         parked_added(node, item.parked_bytes());
         applies.pool.put_back(&mut applies.lanes[lane].commands, slot, item);
-        node.blob_lanes_opened.set(node.blob_lanes_opened.get() + 1);
+        self.open += 1;
         self.join_line(LaneId { origin: index as u16, slot: lane as u16 });
-        Ok(())
     }
 
     /// Whether nothing of a peer's is here: no entry queued, running or in a
@@ -283,7 +341,8 @@ impl NsApplies {
             (origin.pool.len(), origin.open, origin.judged, origin.queue.is_empty())
                 == (0, 0, 0, true)
         };
-        (self.queued, self.waiting) == (0, 0) && self.origins.iter().all(idle)
+        (self.queued, self.waiting, self.open, self.reading) == (0, 0, 0, 0)
+            && self.origins.iter().all(idle)
     }
 
     // ---- the lanes ----
@@ -333,7 +392,9 @@ impl NsApplies {
         let slot = usize::from(id.slot);
         debug_assert!(applies.lanes[slot].running, "only a running lane has a command answered");
         if applies.lanes[slot].commands.is_empty() {
-            applies.close(slot);
+            let opened = applies.close(slot);
+            self.open -= 1;
+            self.reading -= u32::from(opened == Opened::Read);
             return LaneStep::Over;
         }
         // Canary: a lane keeps its task until it is empty.
@@ -394,11 +455,13 @@ mod tests {
     /// Two peers' pumps and three lane tasks over a pool of 24, every step
     /// drawn: each connection's commands run in the order it sent them, one at
     /// a time and once each; an origin holds at most the pool; and a lane that
-    /// waits sees another finish at most one command that waited.
+    /// waits sees another finish at most one command that waited. Of the lanes
+    /// that a read opened, no more are open than it allows, whatever closes.
     #[test]
     fn one_connections_commands_run_in_order_over_pumps_lanes_and_turns() {
         const D: u32 = 24;
         const CONNS: u64 = 6;
+        const DEPTH: u32 = 2;
         type Conn = (u16, u32);
         type Held = Option<(CellId, TakenApply)>;
         let node = NodeState::default();
@@ -436,6 +499,11 @@ mod tests {
                 0..=11 => match pumps[peer].take() {
                     // The pump's command: it runs, or it leaves for a lane.
                     Some(taken) if rng.next_u64().is_multiple_of(2) => {
+                        if rng.next_u64().is_multiple_of(2) && cell.read_lane_free(DEPTH) {
+                            cell.leave_to_read(from, &node, taken);
+                            assert!(cell.reading <= DEPTH, "{} lanes read", cell.reading);
+                            continue;
+                        }
                         cell.leave(from, &node, taken, false).ok().expect("no cap for a read");
                     }
                     Some(taken) => {
@@ -496,6 +564,10 @@ mod tests {
         assert!(cell.at_rest(), "something is held at rest");
         let turns = node.blob_lane_turns.get();
         assert!(joined > 1_000 && turns > 1_000, "VACUOUS: {joined} joined, {turns} turns");
+        let reads = node.read_lanes_opened.get();
+        assert!(reads > 100, "VACUOUS: {reads} lanes opened to read");
+        let slots: usize = cell.origins.iter().map(|origin| origin.lanes.len()).sum();
+        assert_eq!(slots, 0, "closed lanes are scanned still");
         assert!(refused > 100, "VACUOUS: the pool was never full");
     }
 
@@ -527,6 +599,39 @@ mod tests {
         assert_eq!(cell.lane_answered(first, &node, true), LaneStep::Over);
         assert_eq!(leave(&mut cell, 130, true), Ok(()));
         assert_eq!(leave(&mut cell, 131, true), Err(131));
+    }
+
+    /// A write leaves to read while fewer than sixteen lanes are open and fewer
+    /// than eight, or than the cold queue's depth, were opened so.
+    #[test]
+    fn a_read_lane_is_free_below_its_share_the_queue_and_the_tasks() {
+        let node = NodeState::default();
+        let mut cell = applies::<32>(2);
+        let from = CellId(0);
+        let take = |cell: &mut NsApplies, lane: u32| {
+            cell.publish_with(from, &node, || apply(u64::from(lane), lane)).expect("room");
+            cell.take(from, &node).expect("no lane of this number")
+        };
+        assert!(!cell.read_lane_free(0), "a cell with no cold queue");
+        for lane in 0..READ_LANES_MAX {
+            assert!(cell.read_lane_free(64) && !cell.read_lane_free(lane), "read lane {lane}");
+            let taken = take(&mut cell, lane);
+            cell.leave_to_read(from, &node, taken);
+        }
+        assert!(!cell.read_lane_free(64), "a ninth");
+        let first = cell.next_lane().expect("the oldest");
+        let (_, taken) = cell.lane_command(first, &node).expect("its command");
+        cell.done(from, taken);
+        assert_eq!(cell.lane_answered(first, &node, true), LaneStep::Over);
+        assert!(cell.read_lane_free(64), "a lane that closed gives its place back");
+        for lane in READ_LANES_MAX..BLOB_LANE_TASKS.entries_max() {
+            assert!(cell.read_lane_free(64), "{lane} open");
+            let taken = take(&mut cell, lane);
+            assert!(cell.leave(from, &node, taken, false).is_ok());
+        }
+        let taken = take(&mut cell, 31);
+        assert!(cell.leave(from, &node, taken, false).is_ok());
+        assert!(!cell.read_lane_free(64), "no task is free for a lane more");
     }
 
     /// A turn is given for a wait, and to a lane that waits: after a command
