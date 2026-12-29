@@ -2,6 +2,9 @@
 //! two frames, when the answer needs none of the old value; the whole of it
 //! when it does.
 
+// nextest-stall-default: `tiered_ns_create` states the bound, `hang::STALL_MS`,
+// so no write of this file parks under the default.
+
 use super::*;
 
 /// A tier frame on the device.
