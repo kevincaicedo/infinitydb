@@ -58,8 +58,9 @@ impl User {
         self.state.get(&key)
     }
 
-    /// One command at random: what it sends, and the model's reply to it.
-    fn command(&mut self, rng: &mut SplitMix64) -> Vec<Vec<u8>> {
+    /// One command at random, or a `SET`: what it sends, and the model's reply to
+    /// it.
+    fn command(&mut self, rng: &mut SplitMix64, set: bool) -> Vec<Vec<u8>> {
         let [a, b] = [(); 2].map(|()| rng.next_below(KEYS as u64) as usize);
         let (value, other) = (self.value(rng), self.value(rng));
         let (ka, kb) = (self.keys[a].clone(), self.keys[b].clone());
@@ -67,7 +68,7 @@ impl User {
         let bulk_of = |value: Option<&Vec<u8>>| value.map_or(b"$-1\r\n".to_vec(), |v| bulk(v));
         let int = |n: usize| format!(":{n}\r\n").into_bytes();
         let argv = |parts: &[&[u8]]| parts.iter().map(|part| part.to_vec()).collect::<Vec<_>>();
-        let (sent, want) = match rng.next_below(15) {
+        let (sent, want) = match if set { 0 } else { rng.next_below(15) } {
             0..=2 => {
                 self.put(a, Some(value.clone()));
                 (argv(&[b"SET", &ka, &value]), OK.to_vec())
@@ -173,6 +174,9 @@ impl User {
 #[derive(Default)]
 struct Met {
     lanes: u64,
+    /// Lanes that a plain `SET` opened to read its cold record (ADR-0278 D9),
+    /// and those of them opened in a round that withheld the tier reads alone.
+    read_lanes: [u64; 2],
     turns: u64,
     extents_read: u64,
     /// Replies owed when the power was cut.
@@ -189,6 +193,9 @@ struct Run {
     rig: Rig,
     admin: usize,
     users: Vec<User>,
+    /// Every key was made cold and no round has run since.
+    cooled: bool,
+    read_lanes_held: u64,
     lines: [u32; 2],
     halves: u32,
 }
@@ -203,7 +210,8 @@ impl Run {
         let admin = rig.users(OWNER, 1)[0];
         let users = clients.into_iter().enumerate().map(|(n, client)| User::new(client, n));
         let (rng, users) = (SplitMix64::new(seed), users.collect());
-        Run { seed, rng, admin, users, rig, lines: [0; 2], halves: 0 }
+        let (cooled, read_lanes_held) = (false, 0);
+        Run { seed, rng, rig, admin, users, cooled, read_lanes_held, lines: [0; 2], halves: 0 }
     }
 
     fn below(&mut self, bound: usize) -> usize {
@@ -223,21 +231,30 @@ impl Run {
         let there = rig.replies(admin).into_iter().map(|reply| reply == b":1\r\n");
         let there = keys.into_iter().zip(there).filter_map(|(key, there)| there.then_some(key));
         rig.make_cold(admin, &there.collect::<Vec<_>>());
+        self.cooled = true;
     }
 
     /// One round: what the device withholds, a few commands of each client, a
-    /// setting of the namespace that moves, and some steps.
+    /// setting of the namespace that moves, and some steps. A key is cold until
+    /// it is written, and any other command's read of one holds its pump. So
+    /// every second round behind the keys' cooling withholds the tier reads
+    /// alone, and each client begins it with a `SET`, which leaves for a lane.
     fn round(&mut self, settings: bool) {
+        const TIER_READS: u64 = 3;
+        let first = std::mem::take(&mut self.cooled) && self.rng.next_below(2) == 0;
+        let weather = if first { TIER_READS } else { self.rng.next_below(7) };
+        let read_lanes = self.read_lanes();
         let rig = &mut self.rig;
-        match self.rng.next_below(6) {
+        match weather {
             0 => rig.withhold(Some(is_extent), None),
             1 => rig.withhold(None, Some(is_extent)),
             2 => rig.withhold(Some(is_extent), Some(|name| is_extent(name) || is_tier_file(name))),
+            TIER_READS => rig.withhold(None, Some(is_tier_file)),
             _ => rig.withhold(None, None),
         }
         for user in self.users.iter_mut().filter(|user| !user.gone) {
-            for _ in 0..self.rng.next_below(7) {
-                let command = user.command(&mut self.rng);
+            for n in 0..self.rng.next_below(7) {
+                let command = user.command(&mut self.rng, first && n == 0);
                 let argv: Vec<&[u8]> = command.iter().map(Vec::as_slice).collect();
                 rig.send(user.client, &argv);
             }
@@ -253,6 +270,9 @@ impl Run {
             rig.send(self.admin, &[b"INF.NS", b"SET", NS_NAME, name, value]);
         }
         (0..self.rng.next_below(20)).for_each(|_| self.rig.step());
+        if weather == TIER_READS {
+            self.read_lanes_held += self.read_lanes() - read_lanes;
+        }
         let (blobs, reads) = self.rig.lines();
         self.lines = [self.lines[0] + u32::from(blobs > 0), self.lines[1] + u32::from(reads > 0)];
         self.halves += u32::from(self.rig.sent() >= self.rig.shape.mesh.data_credits / 2);
@@ -283,9 +303,14 @@ impl Run {
         self.rig.finish();
     }
 
+    fn read_lanes(&self) -> u64 {
+        self.rig.owner(|node| node.read_lanes_opened.get())
+    }
+
     fn met(&self) -> Met {
         Met {
             lanes: self.rig.owner(|node| node.blob_lanes_opened.get()),
+            read_lanes: [self.read_lanes(), self.read_lanes_held],
             turns: self.rig.owner(|node| node.blob_lane_turns.get()),
             extents_read: self.rig.owner(|node| node.blob_extents_read.get()),
             owed_at_cut: self.rig.clients.iter().map(|client| client.owed).sum(),
@@ -321,16 +346,27 @@ impl Run {
     }
 }
 
+/// The lanes opened for a cold record's read over a test's runs, in all and with
+/// the tier reads alone withheld, are no few: a set of seeds that opens none
+/// says nothing of a write that leaves its pump for its read.
+fn met_read_lanes(runs: &[[u64; 2]]) {
+    let [all, held] = [0, 1].map(|count| runs.iter().map(|run| run[count]).sum::<u64>());
+    assert!(all >= 12 && held >= 6, "VACUOUS: {all} lanes opened to read, {held} with reads held");
+}
+
 /// Every reply is the model's while the keys go cold, the settings move and a
 /// client leaves.
 #[test]
 fn a_connections_replies_are_the_models_over_its_lanes() {
+    let mut opened = Vec::new();
     // Few clients, then more than the cell has lane tasks.
     for (seed, far) in (0..16).map(|seed| (0x5EED + seed, 6)).chain([(0x1A7E, 24), (0x1A7F, 24)]) {
-        let Met { lanes, turns, extents_read, .. } = Run::new(seed, far).finish(far);
+        let Met { lanes, read_lanes, turns, extents_read, .. } = Run::new(seed, far).finish(far);
+        opened.push(read_lanes);
         assert!(lanes > 0 && extents_read > 0, "VACUOUS seed {seed:#x}: no lane or no read");
         assert!(far <= LANE_TASKS || turns > 0, "VACUOUS seed {seed:#x}: no lane gave a turn");
     }
+    met_read_lanes(&opened);
 }
 
 /// The same over a pair of eight credits, where a client's commands meet what
@@ -338,19 +374,21 @@ fn a_connections_replies_are_the_models_over_its_lanes() {
 /// past which a command stays with its connection until the next reply.
 #[test]
 fn a_connections_replies_are_the_models_past_the_half_of_its_pair() {
-    let (mut waited, mut at_half) = ([0; 2], 0);
+    let (mut waited, mut at_half, mut opened) = ([0; 2], 0, Vec::new());
     for seed in (0..12).map(|seed| 0xCEED + seed) {
         let leg = ExtentWindowLeg::Peer;
         let mesh = crate::harness::scenario_mesh(1024, 8);
         let shape = BootShape { mesh, ..BootShape::default() };
         let run = Run::over(Rig::shaped(leg, shape, ALWAYS, b"4kb"), seed, 6);
-        let Met { lanes, lines, halves, .. } = run.finish(6);
+        let Met { lanes, read_lanes, lines, halves, .. } = run.finish(6);
+        opened.push(read_lanes);
         assert!(lanes > 0, "VACUOUS seed {seed:#x}: no lane");
         at_half += halves;
         waited = [waited[0] + lines[0], waited[1] + lines[1]];
     }
     assert!(at_half > 12, "VACUOUS: {at_half} rounds at the half or past it");
     assert!(waited.iter().all(|&rounds| rounds > 0), "VACUOUS: {waited:?} rounds with a waiter");
+    met_read_lanes(&opened);
 }
 
 /// A power cut in any round: the keys of each client hold a state of the model
@@ -358,7 +396,7 @@ fn a_connections_replies_are_the_models_past_the_half_of_its_pair() {
 /// before every record of it was durable, in a lane or beside one.
 #[test]
 fn a_cut_leaves_no_state_older_than_a_reply() {
-    let mut owed = 0;
+    let (mut owed, mut opened) = (0, Vec::new());
     for seed in 0..24 {
         let mut run = Run::new(0xC07_0000 + seed, 6);
         let (cool_at, cut_at) = (run.below(ROUNDS), run.below(ROUNDS));
@@ -368,7 +406,9 @@ fn a_cut_leaves_no_state_older_than_a_reply() {
             }
             run.round(false);
         }
-        owed += usize::from(run.met().owed_at_cut > 0 && run.met().lanes > 0);
+        let met = run.met();
+        owed += usize::from(met.owed_at_cut > 0 && met.lanes > 0);
+        opened.push(met.read_lanes);
         run.rig.withhold(None, None);
         run.rig.clients.clear();
         run.rig.node = None;
@@ -377,4 +417,5 @@ fn a_cut_leaves_no_state_older_than_a_reply() {
         run.end("after the cut");
     }
     assert!(owed > 12, "VACUOUS: {owed} of 24 cuts met a client that was owed a reply");
+    met_read_lanes(&opened);
 }
