@@ -1238,8 +1238,9 @@ pub fn render() -> String {
     push("at `--fill-window-us 1000`, 0 turns it off) a frame that nothing waits for may");
     push("hold un-sealed for up to the window before it is written, on either barrier");
     push("class, so the exposure is about 1 ms of writes per cell and the log write in");
-    push("flight, where Redis's AOF buffer reaches the page cache every event loop. It is");
-    push("longer while a frame waits for something else:");
+    push("flight, where Redis's AOF buffer reaches the page cache every event loop. A cell");
+    push("with nothing else to do wakes on a whole millisecond, so there it is under 2 ms.");
+    push("It is longer while a frame waits for something else:");
     push("for the log writes in flight before a flush or a new segment, or for the");
     push("flushes of large values written beside it, which on a slow disk can take");
     push("seconds. The fill window adds at most its own length to the power-loss window;");

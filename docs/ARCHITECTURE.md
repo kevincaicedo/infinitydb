@@ -1122,7 +1122,8 @@ holds 64 KiB on an `O_DIRECT` segment and 256 KiB on a buffered one
 acknowledgment. And on the FLUSH class, a
 frame with a barrier due may wait up to 250 µs for the next round of writes
 from the clients it just acknowledged (`--flush-group-window-us`), so one
-barrier covers more of them.
+barrier covers more of them. A parked cell wakes for either on the next whole
+millisecond after it, so there each takes up to 1 ms more.
 
 These two are policy holds. A frame is also held for correctness: while a
 due barrier cannot be issued behind frames still in flight, while the
