@@ -59,12 +59,17 @@ use crate::resp::reply_len;
 use crate::root_judge::trace::{StepFacts, TraceWriter};
 pub(crate) use boot_shape::BootShape;
 
+#[cfg(test)]
+mod admit_keys;
+mod apply_stage;
 mod audit;
 mod boot_shape;
 #[cfg(test)]
 mod ckpt_gate;
 mod client;
 mod commit;
+#[cfg(test)]
+mod fill_hold;
 #[cfg(test)]
 mod idle;
 #[cfg(test)]
@@ -80,6 +85,8 @@ mod park;
 mod pool_wait;
 mod run;
 mod second_life;
+#[cfg(test)]
+mod stage_bound;
 mod stop_tick;
 mod tier_budget;
 mod timers;
@@ -742,12 +749,11 @@ impl DurableScenario {
             ckpt_overrun: None,
             reorder_oracle: false,
             ckpt_direct_refused_after: None,
-            // M4.5-S39a: seeds ≡ 3 (mod 4) — odd, so the `Direct` class
-            // whose aligned frames the policy holds (on packed segments
-            // it never engages) — run the fill policy at its design
-            // point (1 ms window, 16 KiB target); the m2 durability and
-            // log-quiescence oracles hold unchanged.
-            fill: if seed % 4 == 3 { m2_fill_config() } else { Default::default() },
+            // The fill hold at its design point, as a node ships it
+            // (ADR-0277 D2): every `Buffered` seed, half of them with the
+            // group hold below, and half of the `Direct` ones. Seeds ≡ 1
+            // (mod 4) keep a log that holds nothing in every sweep.
+            fill: if seed % 4 == 1 { Default::default() } else { m2_fill_config() },
             // M4.5-S43 (ADR-0092 D3): seeds ≡ 0 (mod 4) — `Buffered`, K = 1 —
             // run the FLUSH-class group hold at the measured arm's window.
             group: if seed.is_multiple_of(4) {
@@ -993,8 +999,7 @@ impl DurableScenario {
         scenario.io_mode = SegmentIoMode::Direct;
         scenario.frames_in_flight = 1 + ((seed / 2) % 4) as u8;
         scenario.segment_bytes = 256 << 10;
-        scenario.fill =
-            inf_server::FillConfig { window: Nanos::from_millis(50), target_bytes: 64 << 10 };
+        scenario.fill = inf_server::FillConfig::at(Nanos::from_millis(50), 64 << 10);
         scenario
     }
 
@@ -1359,7 +1364,7 @@ impl DurableScenario {
     }
 }
 
-/// The S39a fill policy at its accepted design point (ADR-0089).
+/// The fill policy at its accepted design point (ADR-0277 D2).
 pub(crate) fn m2_fill_config() -> inf_server::FillConfig {
     inf_server::FillConfig::DESIGN_POINT
 }
@@ -2530,6 +2535,7 @@ fn boot_cells(
         )
         .map_err(std::io::Error::other)?;
         crate::dispatch_path::arm(&mut plane, scenario.seed, clock.now(), i as u16);
+        apply_stage::arm(&mut plane, scenario.seed, clock.now(), i as u16);
         let part = node.tier.take_part(i as u16).ok_or_else(|| {
             std::io::Error::other("the boot reservation made one transport part per cell")
         })?;

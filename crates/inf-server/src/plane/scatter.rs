@@ -226,9 +226,10 @@ async fn run_on<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 /// Write commands that can apply a prefix of their keys and still reply
 /// an error (review of 2026-08-30, H2 / F-L17-11, ADR-0098): their
 /// effects stage even on an error reply. `stage_durable_effects` reads
-/// post-images from the store, so it records exactly what was applied;
-/// keys the loop never reached stage their unchanged pre-state
-/// (redundant, never wrong). With bounds pre-validated in `exec`, the
+/// post-images from the store, so it records exactly what was applied; a
+/// key the loop never reached stages nothing, unless its value is as long
+/// as the argument beside it or it is absent (redundant, never wrong, and
+/// within its charge). With bounds pre-validated in `exec`, the
 /// only remaining trigger is arena OOM mid-way (and the
 /// `mset_midway_oom` fault point standing in for it). Every other
 /// write-class command is all-or-nothing by construction; a new

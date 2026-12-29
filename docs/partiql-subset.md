@@ -354,6 +354,10 @@ A paging client can assume:
   statement's condition there. A document past its deadline is never
   returned, even while its index entry remains; the deadline's own
   millisecond still returns it.
+- A page shows what its connection did before it. A write sent ahead of the
+  statement in the same pipeline took effect before the cell that owns the
+  document reads its part of the page, and a read sent ahead of it never shows
+  a newer document than the page does.
 - A matching document that nothing touches while the statement runs is
   returned exactly once, when the statement runs to its last page (a
   null cursor) and its `LIMIT` is not reached. A write, a delete, an

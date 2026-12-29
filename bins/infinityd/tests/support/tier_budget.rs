@@ -49,6 +49,23 @@ pub fn create(c: &mut Client, name: &str, keys: &[&str]) {
     c.ok(&[b"INF.NS", b"USE", name.as_bytes()]);
 }
 
+/// A client whose writes no kill takes back: a namespace of its own, `behind`,
+/// under `FSYNC always`.
+pub fn behind(port: u16) -> Client {
+    let mut behind = Client::connect(port);
+    create(&mut behind, "behind", &["FSYNC", "always"]);
+    behind
+}
+
+/// Returns once every write that the node's one cell answered before stands in its
+/// log. An `everysec` write is answered on apply, so a kill right after it may take
+/// it, and all that waits with it behind a slow log write. A cell has one log, in
+/// the order of its writes, and an `always` answer waits for the sync that covers
+/// its own.
+pub fn stands(behind: &mut Client) {
+    behind.ok(&[b"SET", b"last", b"v"]);
+}
+
 /// A write of the new key `key`: taken, or refused for the disk. One whose wait
 /// for the flush ran out on a busy box is tried again.
 pub fn taken(c: &mut Client, key: &str, value: &[u8]) -> bool {

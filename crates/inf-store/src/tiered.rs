@@ -696,6 +696,14 @@ impl TieredTable {
         crate::record::encoded_len_from_header(head)
     }
 
+    /// The record's version, from its fixed header alone.
+    ///
+    /// # Panics
+    /// Debug-panics when `head` is shorter than the fixed header.
+    pub fn record_version_from_header(head: &[u8]) -> u32 {
+        RecordView::new(head).version()
+    }
+
     /// Inserts a record for an absent key (the caller looked up first —
     /// the memory-mode `write_record` precondition, kept).
     pub fn insert(&mut self, key: &[u8], value: &[u8], hash: u64) -> Result<LogicalAddr, OpError> {

@@ -1244,20 +1244,15 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         );
         fail(&mut report, Clause::here(), what);
     }
-    // M4.5-S39a: on the aligned class every frame of the everysec-only
-    // reorder shape is barrier-less and far below the target — the
-    // policy must have held at least once, or the arm measured nothing.
-    if scenario.reorder_oracle
-        && scenario.fill.enabled()
-        && scenario.io_mode == SegmentIoMode::Direct
-        && report.frame_waits_fill == 0
-    {
+    // On either layout every frame of the everysec-only reorder shape is
+    // barrier-less and far below the target (ADR-0277): the policy must have
+    // held at least once, or the arm measured nothing.
+    if scenario.reorder_oracle && scenario.fill.enabled() && report.frame_waits_fill == 0 {
         fail(
             &mut report,
             Clause::here(),
             format!(
-                "FILL POLICY NOT ENGAGED seed {:#x}: the aligned everysec-only shape never held \
-                 a frame",
+                "FILL POLICY NOT ENGAGED seed {:#x}: the everysec-only shape never held a frame",
                 scenario.seed
             ),
         );

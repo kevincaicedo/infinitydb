@@ -259,6 +259,9 @@ struct NodeExtras {
     maxclients: Option<u32>,
     /// The directory each ring holds, where it is not the log's.
     held: Option<std::path::PathBuf>,
+    /// Takes, as each cell ends, the batches of two named applies or more it
+    /// ran ([`ServerPlane::named_apply_batches`]).
+    named_batches: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// One command a cell executed, as its observer saw it: the cell, the cell a
@@ -1182,6 +1185,7 @@ impl Node {
                         std::thread::sleep(Duration::from_millis(1));
                     },
                 );
+                extras.named_batches.fetch_add(plane.named_apply_batches(), Ordering::Relaxed);
                 let end = dir_marks::CellEnd::read(i as u16, plane.durable_stats(), at_default);
                 // A hard end leaves reads and writes over the plane's memory, and a closed
                 // ring ends none: freed, it takes their bytes (ADR-0222 D4).
@@ -1819,6 +1823,81 @@ fn cross_cell_with_apply_prefetch_matches_inline_semantics() {
     read_exactly(&mut client, b":1\r\n");
 
     node.stop();
+}
+
+/// The same of named namespaces, as `infinityd` ships: what one connection
+/// sends to a memory and to a durable namespace of the other cell runs in
+/// batches there, answers in the order it was sent and is found after a
+/// restart.
+#[test]
+fn named_applies_run_in_batches_and_answer_in_order() {
+    const ROUNDS: usize = 200;
+    let dir = temp_data_dir("named-batches");
+    let extras = NodeExtras::default();
+    let node = Node::start_cfg_default(
+        2,
+        Some(dir.clone()),
+        CkptTrigger::Manual,
+        Default::default(),
+        Vec::new(),
+        true,
+        false,
+        false,
+        None,
+        inf_log::SegmentIoMode::Buffered,
+        None,
+        Default::default(),
+        None,
+        None,
+        None,
+        Vec::new(),
+        extras.clone(),
+    );
+    let mut client = node.connect();
+    let every: [&[u8]; 7] =
+        [b"INF.NS", b"CREATE", b"every", b"MODE", b"durable", b"FSYNC", b"everysec"];
+    for create in [&[&b"INF.NS"[..], b"CREATE", b"cache", b"MODE", b"memory"][..], &every] {
+        client.write_all(&cmd(create)).expect("write");
+        read_exactly(&mut client, b"+OK\r\n");
+    }
+    // One of the two is of the cell the connection is not on.
+    let keys = [key_for_cell(2, 0), key_for_cell(2, 1)];
+    let large = vec![b'v'; 3_000];
+    for name in [&b"cache"[..], b"every"] {
+        let mut client = connect_use(&node, name);
+        let (mut pipeline, mut want) = (Vec::new(), Vec::new());
+        for round in 0..ROUNDS {
+            let value = round.to_string();
+            for key in &keys {
+                pipeline.extend(cmd(&[b"SET", key, value.as_bytes()]));
+                pipeline.extend(cmd(&[b"INCR", key]));
+                pipeline.extend(cmd(&[b"SET", key, b"refused", b"NX"]));
+                pipeline.extend(cmd(&[b"GET", key]));
+                pipeline.extend(cmd(&[b"SET", key, &large]));
+                pipeline.extend(cmd(&[b"STRLEN", key]));
+                pipeline.extend(cmd(&[b"SET", key, value.as_bytes()]));
+                let next = (round + 1).to_string();
+                want.extend(format!("+OK\r\n:{next}\r\n$-1\r\n").as_bytes());
+                want.extend(format!("${}\r\n{next}\r\n", next.len()).as_bytes());
+                want.extend(b"+OK\r\n:3000\r\n+OK\r\n");
+            }
+        }
+        client.write_all(&pipeline).expect("write");
+        read_exactly(&mut client, &want);
+    }
+    node.stop_synced();
+    let batches = extras.named_batches.load(Ordering::Relaxed);
+    assert!(batches > 0, "VACUOUS: no drain held two named applies");
+
+    let node = Node::start_durable(2, &dir);
+    let mut client = connect_use(&node, b"every");
+    let last = (ROUNDS - 1).to_string();
+    for key in &keys {
+        client.write_all(&cmd(&[b"GET", key])).expect("write");
+        read_exactly(&mut client, format!("${}\r\n{last}\r\n", last.len()).as_bytes());
+    }
+    node.stop();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3068,6 +3147,54 @@ fn durable_mset_midway_failure_stages_on_the_fabric_path() {
     receipt::verified("mset_midway_oom", "staged-prefix");
 }
 
+/// One key named at several positions: each stages the value the command
+/// carried there or none, and the last one applied is what recovery finds. A
+/// whole `MSET` of 511 positions, whose last value alone is long (staged at
+/// every position it passed the staging buffer and ended the node), and one
+/// that an error stops after its first pair.
+#[test]
+fn a_durable_key_named_twice_recovers_the_last_value_applied() {
+    let dir = temp_data_dir("mset-one-key");
+    let node = Node::start_durable_with_faults(
+        1,
+        &dir,
+        vec![(inf_server::fault::MSET_MIDWAY_OOM, inf_foundation::fault::FaultSpec::Nth(511))],
+    );
+    let mut c = node.connect();
+    c.set_read_timeout(Some(hang::HANG)).expect("timeout");
+    c.write_all(&cmd(&[b"INF.NS", b"CREATE", b"pay", b"MODE", b"durable", b"FSYNC", b"always"]))
+        .expect("write");
+    read_exactly(&mut c, b"+OK\r\n");
+    c.write_all(&cmd(&[b"INF.NS", b"USE", b"pay"])).expect("write");
+    read_exactly(&mut c, b"+OK\r\n");
+    let last = [b'z'; 8_300];
+    let mut mset: Vec<&[u8]> = vec![b"MSET"];
+    mset.extend((0..510).flat_map(|_| [&b"many"[..], b"x"]));
+    mset.extend([&b"many"[..], &last]);
+    c.write_all(&cmd(&mset)).expect("write");
+    read_exactly(&mut c, b"+OK\r\n");
+    // The 511th draw of the point: this command's second pair.
+    c.write_all(&cmd(&[b"MSET", b"twice", b"aa", b"twice", b"b"])).expect("write");
+    read_exactly(&mut c, b"-OOM command not allowed when used memory > 'maxmemory'.\r\n");
+    drop(c);
+    node.stop();
+
+    let node = Node::start_durable(1, &dir);
+    let mut c = connect_use(&node, b"pay");
+    for (key, value) in [(&b"many"[..], &last[..]), (b"twice", b"aa")] {
+        // Its length first, a line: a lost value is a shorter reply than the one below waits for.
+        c.write_all(&cmd(&[b"STRLEN", key])).expect("write");
+        let (length, key_text) = (read_line(&mut c), String::from_utf8_lossy(key));
+        assert_eq!(length, format!(":{}\r\n", value.len()).into_bytes(), "{key_text} came back");
+        c.write_all(&cmd(&[b"GET", key])).expect("write");
+        let head = format!("${}\r\n", value.len());
+        read_exactly(&mut c, &[head.as_bytes(), value, b"\r\n"].concat());
+    }
+    drop(c);
+    node.stop();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Review of 2026-08-30, F-L17-15 (ADR-0120): a named-namespace command
 /// whose keys share one **remote** owner ships whole whatever its width —
 /// the fabric's apply bound follows the client parser (1024 slices), so
@@ -3415,6 +3542,60 @@ fn oversized_durable_write_refuses_typed_and_never_livelocks() {
         // The refusal is per-write, not a wedge: a normal write succeeds.
         c.write_all(&cmd(&[b"SET", &key, b"small"])).expect("write");
         read_exactly(&mut c, b"+OK\r\n");
+    }
+    node.stop();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Fails where `c` has no reply once `beside` has had `commands` answered: a
+/// command that waits for good is named by its test, not by the harness's hang.
+fn replies_within(c: &TcpStream, beside: &mut TcpStream, commands: u32, what: &str) {
+    c.set_nonblocking(true).expect("nonblocking");
+    for _ in 0..commands {
+        if c.peek(&mut [0]).is_ok() {
+            c.set_nonblocking(false).expect("blocking");
+            return;
+        }
+        beside.write_all(&cmd(&[b"PING"])).expect("write");
+        read_exactly(beside, b"+PONG\r\n");
+    }
+    panic!("{what}: no reply after {commands} commands were answered beside it");
+}
+
+/// A durable `SETRANGE` is estimated by the longer of the stored value and the
+/// offset it declares (ADR-0083 D2): a gap no staging ring holds is refused
+/// before any effect, on the key's own cell and across the fabric, and one that
+/// fits is stored whole.
+#[test]
+fn a_durable_setrange_is_admitted_by_the_offset_it_declares() {
+    let dir = temp_data_dir("setrange-estimate");
+    let node = Node::start_durable_small_staging(2, &dir, 64 * 1024);
+    let mut c = node.connect();
+    c.write_all(&cmd(&[b"INF.NS", b"CREATE", b"gap", b"MODE", b"durable", b"FSYNC", b"everysec"]))
+        .expect("write");
+    read_exactly(&mut c, b"+OK\r\n");
+    drop(c);
+
+    let mut c = connect_use(&node, b"gap");
+    let mut beside = node.connect();
+    for cell in 0..2u16 {
+        let key = key_for_cell(2, cell);
+        c.write_all(&cmd(&[b"SET", &key, b"kept"])).expect("write");
+        read_exactly(&mut c, b"+OK\r\n");
+        c.write_all(&cmd(&[b"SETRANGE", &key, b"100000", b"x"])).expect("write");
+        replies_within(&c, &mut beside, 20_000, "an offset past the ring");
+        let line = read_line(&mut c);
+        assert!(
+            line.starts_with(b"-ERR write exceeds durable log staging capacity"),
+            "an offset past the ring is refused (got {:?})",
+            String::from_utf8_lossy(&line)
+        );
+        c.write_all(&cmd(&[b"GET", &key])).expect("write");
+        read_exactly(&mut c, b"$4\r\nkept\r\n");
+        c.write_all(&cmd(&[b"SETRANGE", &key, b"40000", b"x"])).expect("write");
+        read_exactly(&mut c, b":40001\r\n");
+        c.write_all(&cmd(&[b"STRLEN", &key])).expect("write");
+        read_exactly(&mut c, b":40001\r\n");
     }
     node.stop();
     std::fs::remove_dir_all(&dir).ok();
@@ -12000,6 +12181,10 @@ mod ql_stream_cancel;
 /// of its own.
 #[path = "node_e2e/everysec_age.rs"]
 mod everysec_age;
+
+/// What a write reads of the cold record it displaces, in a file of its own.
+#[path = "node_e2e/cold_head_reads.rs"]
+mod cold_head_reads;
 
 /// Clients that write their pipeline before they read, in a file of its own.
 #[path = "node_e2e/slow_reader.rs"]

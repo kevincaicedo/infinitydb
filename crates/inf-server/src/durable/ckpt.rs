@@ -457,8 +457,9 @@ impl<F: SegmentFs> DurableCell<F> {
     }
 
     /// Stages checkpoint `id`'s begin marker, which [`Self::admit_marker`]
-    /// admitted in this step: one record, its frame sealed at this
-    /// iteration's LOG step. `frame_bytes` is the log's on-disk total.
+    /// admitted in this step: one record, its frame sealed by the next LOG
+    /// step that holds it for nothing, the fill window at most later
+    /// (ADR-0277 D3). `frame_bytes` is the log's on-disk total.
     fn stage_marker(&mut self, id: u64, marker: &MutationEffect<'_>, frame_bytes: u64) {
         let at = self.staging.stage(marker).expect("admission pre-checked");
         self.commit.note_staged(FsyncClass::Everysec);

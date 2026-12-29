@@ -365,7 +365,7 @@ impl Keyspace {
         &mut self.indexes
     }
 
-    /// One catalog-state transition of `id` on this cell, ADR-0075 D3's
+    /// One catalog-state transition of `id` on this cell, ADR-0216 D2's
     /// edges: the MAINTAIN edge's `Ready` flip, and the walks tests make.
     ///
     /// # Errors

@@ -562,7 +562,7 @@ fn restart_regresses_and_rebuilds_cleanly() {
         ));
         assert!(tree_entries(&ks, ns, IndexId(id)).is_empty(), "attach trees reset at seed");
     }
-    assert!(ks.idx_backfill_progress().is_empty(), "no watermark survives a boot (ADR-0077 D2)");
+    assert!(ks.idx_backfill_progress().is_empty(), "no watermark survives a boot (ADR-0216 D15)");
     // The rebuild walks from zero and converges.
     run_to_ready(&mut ks, now, BackfillBudget::default(), 64);
     assert_equivalence(&mut ks, ns, now, "after restart rebuild");

@@ -4,7 +4,10 @@
 //!
 //! Three implementations, one contract:
 //! - x86-64: the SSE4.2 `crc32` instruction over 8-byte words, behind cached
-//!   runtime detection (same dispatch pattern as `crlf.rs`).
+//!   runtime detection (same dispatch pattern as `crlf.rs`). The instruction
+//!   takes three cycles and one can start each cycle, so from
+//!   [`STREAMS_BYTES_MIN`] bytes on three streams run side by side and a
+//!   carry-less multiply (PCLMULQDQ) joins them.
 //! - aarch64: the ARMv8 CRC extension (`__crc32cd`), behind the same
 //!   cached runtime detection.
 //! - portable: slicing-by-8 with const-built tables — the sim/dev tier and
@@ -34,7 +37,13 @@ pub fn crc32c(data: &[u8]) -> u32 {
 pub fn crc32c_update(crc: u32, data: &[u8]) -> u32 {
     #[cfg(target_arch = "x86_64")]
     {
-        if sse42_available() {
+        let level = x86_level();
+        if level == PROBE_STREAMS && data.len() >= STREAMS_BYTES_MIN {
+            // SAFETY: `crc32c_streams` requires SSE4.2 and PCLMULQDQ, both
+            // proven present by the cached `is_x86_feature_detected!` probes.
+            return unsafe { crc32c_streams(crc, data) };
+        }
+        if level != PROBE_NO {
             // SAFETY: `crc32c_sse42` requires SSE4.2, proven present by the
             // cached `is_x86_feature_detected!` probe above.
             return unsafe { crc32c_sse42(crc, data) };
@@ -62,20 +71,36 @@ const PROBE_YES: u8 = 1;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const PROBE_NO: u8 = 2;
 
+/// SSE4.2 with PCLMULQDQ: the streams can be joined.
 #[cfg(target_arch = "x86_64")]
-static SSE42_LEVEL: AtomicU8 = AtomicU8::new(PROBE_UNKNOWN);
+const PROBE_STREAMS: u8 = 3;
 
 #[cfg(target_arch = "x86_64")]
+static X86_LEVEL: AtomicU8 = AtomicU8::new(PROBE_UNKNOWN);
+
+/// `PROBE_NO`, `PROBE_YES` (SSE4.2 alone) or `PROBE_STREAMS`.
+#[cfg(target_arch = "x86_64")]
 #[inline]
-fn sse42_available() -> bool {
-    match SSE42_LEVEL.load(Ordering::Relaxed) {
-        PROBE_YES => true,
-        PROBE_NO => false,
-        _ => {
-            let detected = std::arch::is_x86_feature_detected!("sse4.2");
-            SSE42_LEVEL.store(if detected { PROBE_YES } else { PROBE_NO }, Ordering::Relaxed);
-            detected
-        }
+fn x86_level() -> u8 {
+    let level = X86_LEVEL.load(Ordering::Relaxed);
+    if level != PROBE_UNKNOWN {
+        return level;
+    }
+    let detected = x86_level_of(
+        std::arch::is_x86_feature_detected!("sse4.2"),
+        std::arch::is_x86_feature_detected!("pclmulqdq"),
+    );
+    X86_LEVEL.store(detected, Ordering::Relaxed);
+    detected
+}
+
+/// The level of a CPU by the two features it has.
+#[cfg(target_arch = "x86_64")]
+const fn x86_level_of(sse42: bool, pclmulqdq: bool) -> u8 {
+    match (sse42, pclmulqdq) {
+        (true, true) => PROBE_STREAMS,
+        (true, false) => PROBE_YES,
+        (false, _) => PROBE_NO,
     }
 }
 
@@ -117,6 +142,82 @@ unsafe fn crc32c_sse42(crc: u32, data: &[u8]) -> u32 {
         state = _mm_crc32_u8(state, byte);
     }
     !state
+}
+
+/// Bytes one stream takes of a long block and of a short one.
+#[cfg(target_arch = "x86_64")]
+const STREAM_LONG_BYTES: usize = 1024;
+#[cfg(target_arch = "x86_64")]
+const STREAM_SHORT_BYTES: usize = 128;
+/// The least input the three streams take: one short block.
+#[cfg(target_arch = "x86_64")]
+const STREAMS_BYTES_MIN: usize = 3 * STREAM_SHORT_BYTES;
+
+/// The multiplier that moves a CRC state past `bytes` bytes: x^(8·bytes − 33)
+/// modulo the polynomial, reflected. The 33 is what the join adds by itself:
+/// `crc32q` over a product multiplies it by x^32, and the product of two
+/// reflected 32-bit values stands one bit low in its 64.
+#[cfg(target_arch = "x86_64")]
+const fn past(bytes: usize) -> i64 {
+    const POLY: u32 = 0x82F6_3B78;
+    let mut power = 0x8000_0000_u32; // x^0
+    let mut left = 8 * bytes - 33;
+    while left > 0 {
+        power = if power & 1 != 0 { (power >> 1) ^ POLY } else { power >> 1 };
+        left -= 1;
+    }
+    power as i64
+}
+
+/// The three-stream path: long blocks, then short ones, then
+/// [`crc32c_sse42`] over what is left. Safe loads as there; the only
+/// unsafety is the `target_feature` contract (see SAFETY.md).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2,pclmulqdq")]
+unsafe fn crc32c_streams(crc: u32, data: &[u8]) -> u32 {
+    let mut state = !crc;
+    let mut long = data.chunks_exact(3 * STREAM_LONG_BYTES);
+    for block in &mut long {
+        state = join_streams::<STREAM_LONG_BYTES>(state, block);
+    }
+    let mut short = long.remainder().chunks_exact(3 * STREAM_SHORT_BYTES);
+    for block in &mut short {
+        state = join_streams::<STREAM_SHORT_BYTES>(state, block);
+    }
+    // SAFETY: this function's own contract holds SSE4.2.
+    unsafe { crc32c_sse42(!state, short.remainder()) }
+}
+
+/// `state` (not inverted) moved over one block of three `STREAM`-byte parts.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "sse4.2,pclmulqdq")]
+fn join_streams<const STREAM: usize>(state: u32, block: &[u8]) -> u32 {
+    use core::arch::x86_64::{
+        _mm_clmulepi64_si128, _mm_crc32_u64, _mm_cvtsi64_si128, _mm_cvtsi128_si64,
+    };
+
+    let word = |chunk: &[u8]| {
+        u64::from_le_bytes(chunk.try_into().expect("chunks_exact(8) yields 8 bytes"))
+    };
+    let (first, rest) = block.split_at(STREAM);
+    let (second, third) = rest.split_at(STREAM);
+    let (mut a, mut b, mut c) = (u64::from(state), 0, 0);
+    let words = first.chunks_exact(8).zip(second.chunks_exact(8)).zip(third.chunks_exact(8));
+    for ((x, y), z) in words {
+        a = _mm_crc32_u64(a, word(x));
+        b = _mm_crc32_u64(b, word(y));
+        c = _mm_crc32_u64(c, word(z));
+    }
+    let moved = |state: u64, past: i64| {
+        let product = _mm_clmulepi64_si128::<0>(
+            _mm_cvtsi64_si128(state.cast_signed()),
+            _mm_cvtsi64_si128(past),
+        );
+        _mm_cvtsi128_si64(product).cast_unsigned()
+    };
+    let joined = moved(a, const { past(2 * STREAM) }) ^ moved(b, const { past(STREAM) });
+    (_mm_crc32_u64(0, joined) ^ c) as u32
 }
 
 /// ARMv8 CRC-extension path: `crc32cx` over 8-byte words, byte tail.
@@ -220,11 +321,94 @@ mod tests {
         assert_eq!(scalar_crc32c_update(0, &[0u8; 32]), 0x8A91_36AA);
     }
 
+    /// Every length across the three-stream path's block edges, at every
+    /// alignment of a word, agrees with the oracle.
+    #[test]
+    fn every_length_across_the_block_edges_matches_scalar() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let data: Vec<u8> = (0..7200)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        let edges = [0, 384, 768, 1152, 3072, 3456, 6144, 6528];
+        for edge in edges {
+            for length in usize::max(edge, 9) - 9..edge + 10 {
+                for start in 0..8 {
+                    let bytes = &data[start..start + length];
+                    assert_eq!(
+                        crc32c_update(0x1234_5678, bytes),
+                        scalar_crc32c_update(0x1234_5678, bytes),
+                        "length {length} from {start}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_missing_feature_takes_the_streams_away() {
+        assert_eq!(x86_level_of(true, true), PROBE_STREAMS);
+        assert_eq!(x86_level_of(true, false), PROBE_YES);
+        assert_eq!(x86_level_of(false, true), PROBE_NO);
+        assert_eq!(x86_level_of(false, false), PROBE_NO);
+    }
+
+    /// The dispatch of a CPU that lacks the instructions. The level is the
+    /// process's own; each value set here claims no more than the CPU has, so a
+    /// test beside this one takes another path to the same answer.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn every_level_below_the_cpus_gives_the_same_answer() {
+        let own = x86_level();
+        let data: Vec<u8> = (0..7000_u32).map(|i| ((i * 31) >> 3) as u8).collect();
+        for level in [PROBE_NO, PROBE_YES, PROBE_STREAMS] {
+            if level == PROBE_NO || (own != PROBE_NO && level <= own) {
+                X86_LEVEL.store(level, Ordering::Relaxed);
+                for length in [0, 9, 383, 384, 3071, 3072, 7000] {
+                    let bytes = &data[..length];
+                    assert_eq!(crc32c(bytes), scalar_crc32c_update(0, bytes), "{level} {length}");
+                }
+            }
+        }
+        X86_LEVEL.store(own, Ordering::Relaxed);
+    }
+
     proptest! {
+        /// Three streams against one, over lengths, alignments and states.
+        #[cfg(target_arch = "x86_64")]
+        #[test]
+        fn three_streams_match_one(
+            data in proptest::collection::vec(any::<u8>(), 64..9000),
+            start in 0_usize..64,
+            crc in any::<u32>(),
+        ) {
+            let bytes = &data[start..];
+            if x86_level_of(
+                std::arch::is_x86_feature_detected!("sse4.2"),
+                std::arch::is_x86_feature_detected!("pclmulqdq"),
+            ) != PROBE_STREAMS {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    eprintln!("SKIPPED three_streams_match_one: this CPU joins no streams");
+                });
+            } else {
+                // SAFETY: both features were detected on the lines above.
+                let three = unsafe { crc32c_streams(crc, bytes) };
+                // SAFETY: as above.
+                let one = unsafe { crc32c_sse42(crc, bytes) };
+                prop_assert_eq!(three, one);
+            }
+        }
+
         /// The dispatched (hardware where available) path must agree with
         /// the slicing-by-8 oracle on arbitrary inputs.
         #[test]
-        fn hardware_matches_scalar(data in proptest::collection::vec(any::<u8>(), 0..4096)) {
+        fn hardware_matches_scalar(data in proptest::collection::vec(any::<u8>(), 0..8192)) {
             prop_assert_eq!(crc32c(&data), scalar_crc32c_update(0, &data));
         }
 

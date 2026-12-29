@@ -11,9 +11,22 @@ use super::*;
 #[derive(Copy, Clone)]
 pub(in crate::plane) struct MayWait(());
 
-/// The apply pump of this origin: a queue its other connections stand in.
+/// The apply pump of this origin: a queue its other connections stand in. The
+/// pump alone makes one, and what is said of a pump's state asks for it, so no
+/// command that runs elsewhere speaks for its origin's pump.
 #[derive(Copy, Clone)]
-pub(in crate::plane) struct OnPump(pub(in crate::plane) CellId);
+pub(in crate::plane) struct OnPump(CellId);
+
+impl OnPump {
+    /// For the pump that serves `origin`.
+    pub(in crate::plane) const fn serving(origin: CellId) -> OnPump {
+        OnPump(origin)
+    }
+
+    pub(in crate::plane) const fn origin(self) -> CellId {
+        self.0
+    }
+}
 
 /// Why a command left its pump.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -24,6 +37,8 @@ pub(in crate::plane) enum LeftBy {
     Extent,
     /// An `APPEND` or a `SETRANGE` whose value only this cell can size.
     Judged,
+    /// It reads the head of the cold record it displaces (ADR-0278 D9).
+    Read,
 }
 
 impl LeftBy {
@@ -44,8 +59,13 @@ pub(in crate::plane) trait Seat: Copy {
     const WAITS: bool;
     /// The word to wait here, or the leave.
     fn stay(self, by: LeftBy) -> Result<MayWait, Self::Leave>;
-    /// The origin whose pump the seat is.
-    fn pump(self) -> Option<CellId>;
+    /// Where a write that has done nothing reads its key's cold record: here,
+    /// but for a pump, which gives the leave while `free` says that a lane is.
+    fn read_here(self, _free: impl FnOnce() -> bool) -> Result<(), Self::Leave> {
+        Ok(())
+    }
+    /// The pump, where the seat is one.
+    fn pump(self) -> Option<OnPump>;
 }
 
 impl MayWait {
@@ -63,7 +83,7 @@ impl Seat for MayWait {
         Ok(self)
     }
 
-    fn pump(self) -> Option<CellId> {
+    fn pump(self) -> Option<OnPump> {
         None
     }
 }
@@ -80,8 +100,12 @@ impl Seat for OnPump {
         Err(by)
     }
 
-    fn pump(self) -> Option<CellId> {
-        Some(self.0)
+    fn read_here(self, free: impl FnOnce() -> bool) -> Result<(), LeftBy> {
+        if free() { Err(LeftBy::Read) } else { Ok(()) }
+    }
+
+    fn pump(self) -> Option<OnPump> {
+        Some(self)
     }
 }
 
@@ -118,6 +142,9 @@ pub(super) struct Terms<S> {
     pub(super) threshold: BlobThreshold,
     /// Why it leaves where its resolve meets an extent.
     pub(super) at_resolve: LeftBy,
+    /// A `SET` that asks nothing: it may leave its pump to read the cold record
+    /// it displaces (ADR-0278 D9).
+    pub(super) plain_set: bool,
 }
 
 /// Whether a command writes a blob by its own arguments: the head's rule of

@@ -1093,8 +1093,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         // replies wait: the fabric is mutably borrowed by `drain`, so their
         // bytes land in the reusable scratch and ship the moment it ends.
         // With `--fabric-apply-prefetch` (M2.5 Phase H), applies instead stage
-        // (a flat copy of each apply's arguments, whatever their size) so the
-        // whole pack's store lines prefetch before any op executes — the
+        // (a flat copy of each apply's arguments: a numbered database's whatever
+        // their size, a namespace's up to `NS_STAGE_MAX_BYTES`) so the whole
+        // pack's store lines prefetch before any op executes — the
         // ADR-0005 pipeline on the batch the fabric naturally provides; order
         // per source pair is unchanged.
         self.reply_scratch.discard();
@@ -1656,7 +1657,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                             // generation-exact.
                             store
                                 .idx_set_catalog_state(id, inf_store::IndexState::Ready)
-                                .expect("Backfilling → Ready is an ADR-0075 D3 edge");
+                                .expect("Backfilling → Ready is an ADR-0216 D2 edge");
                         }
                     }
                     // Cell 0 reports what is `Ready` here until the hint

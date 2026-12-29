@@ -76,7 +76,8 @@ pub const FLAG_PROGRAM: u16 = 1;
 
 /// Bits of an `ApplyNs` frame's flags that carry its lane number (ADR-0255
 /// D3), above [`FLAG_PROGRAM`]. Crossing: past 2^15 connections a cell, two
-/// share a number, so one may wait for the other; no order is lost.
+/// share a number, so one may wait for the other, on whatever namespace each
+/// is: the owner asks for a number's open lane wherever an apply would pass it.
 pub const LANE_NUMBER_BITS: u32 = 15;
 
 const _: () = assert!(LANE_NUMBER_BITS + 1 == u16::BITS, "the program bit and the lane number");

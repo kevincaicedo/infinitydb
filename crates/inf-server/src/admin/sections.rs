@@ -627,12 +627,14 @@ fn tripwires_section(
     text.push_str("\r\n");
 }
 
-/// The lanes blob work takes off an apply pump, and the extents commands made
-/// and read (ADR-0255 D3; cell scope).
+/// The lanes that blob work and cold writes' reads take off an apply pump, and
+/// the extents commands made and read (ADR-0278 D3, D9; cell scope).
 fn blob_lane_lines(text: &mut String, node: &NodeInfo) {
     push(text, &format!("blob_lanes_opened:{}", node.blob_lanes_opened.get()));
     push(text, &format!("blob_lane_turns:{}", node.blob_lane_turns.get()));
     push(text, &format!("blob_writes_refused:{}", node.blob_writes_refused.get()));
+    push(text, &format!("read_lanes_opened:{}", node.read_lanes_opened.get()));
+    push(text, &format!("read_lanes_full:{}", node.read_lanes_full.get()));
     push(text, &format!("blob_extents_made:{}", node.blob_extents_made.get()));
     push(text, &format!("blob_extents_read:{}", node.blob_extents_read.get()));
 }

@@ -326,6 +326,30 @@ at most 1 s for its last line to be written.
   returns, after a `SIGKILL` too. Its data directory stays locked until then,
   as an old write may still reach it.
 
+### What a crash or a kill can lose
+
+For a process that ends with no stop: a `SIGKILL`, the kernel's out-of-memory
+killer, a fault. What the kernel already has survives it; a power cut is another
+matter, for which see `FSYNC` in the
+[compatibility matrix](compat-matrix.md).
+
+- **`FSYNC always` loses no answered write.** The answer waits for the disk.
+- **`FSYNC everysec` can lose the writes answered last.** They are answered before
+  they are written. On a machine that keeps up that is about the last millisecond
+  and the log write under way.
+- **Behind a slow log write it is more.** What a cell answers meanwhile waits in
+  its memory, and nothing limits for how long. The buffers limit how much: 8 MiB a
+  cell by default, 16 where the disk is probed as `fua`, which is
+  `--log-staging-mib` times one more than the frames in flight that the boot
+  prints.
+- **What to watch.** `INFO persistence` has no field for those bytes.
+  `log_write_stall_p999_us` shows log writes that take long, and
+  `everysec_uncovered_age_ms` the age of the oldest write that no flush covers,
+  which is what a power cut takes.
+- **What comes back** is the log up to its first frame that is not whole, in the
+  order the cell made the writes: never a later write without an earlier one of the
+  same cell.
+
 ### A start after a crash or a kill
 
 A process that is killed frees its locks while writes it gave the kernel may
@@ -481,6 +505,37 @@ redis-cli INF.NS SET sessions MAXMEMORY 0
   namespaces** budget memory with `MEM-BUDGET` (demotion to disk, not key
   death) and refuse these keys too — one budget authority per namespace.
 - Like `maxmemory`, a per-namespace budget divides across cells.
+
+### Durable writes that outrun the disk
+
+Every write to a durable namespace, tiered ones among them, goes to its cell's
+log through a buffer of 4 MiB (`--log-staging-mib`), which is written out while
+the next one fills. When clients write to one cell faster than the disk takes it,
+a write that finds no room waits, and its reply with it.
+
+**That wait has no bound: a known fault.** Each time there is room again, new
+writes can take it first, small ones above all, and a write that finds none goes
+behind the others that wait. So one write can wait for as long as the load lasts.
+What waits is late; it is not lost, and an answered write is not touched.
+
+More than that write can wait. What one cell sends another for its durable
+namespaces is run in order, so where the write came from a connection on another
+cell, all that this other cell sends behind it waits too, reads among it, whichever
+connection asked. Memory namespaces go on.
+
+`INFO persistence` shows it, for the cell of the connection that asks:
+`log_admission_parked` is how many wait there now, the whole queue of another cell
+counted as one, and `log_admission_parked_total` how often one had to wait. What
+helps:
+
+- **Slow the load**, or give it fewer connections or shorter pipelines, until the
+  disk keeps up.
+- **Spread it** over more keys. Each key lies on one cell, and keys that share a
+  `{hash tag}` lie on the same one.
+- **A second node** with a disk of its own, for the load or for the clients that
+  cannot wait.
+
+`FSYNC no` does not help: its writes go through the same buffer.
 
 ## Connecting
 

@@ -69,9 +69,9 @@ use inf_store::{
     SlotRouter, TrimAllowance, WallAnchor,
 };
 use inf_wire::{
-    ArgvRef, CmdFlags, CommandId, ConnParser, ErrorPassthrough, OpenReply, OwnedReply, Parsed,
-    ParserLimits, Protocol, ReplyBuf, ReplyOutcome, ReplyStream, RespWriter, SuccessView,
-    ZeroByteReply, arity_ok, extract_keys, lookup,
+    ArgvRef, Carried, CmdFlags, CommandId, ConnParser, ErrorPassthrough, OpenReply, OwnedReply,
+    Parsed, ParserLimits, Protocol, ReplyBuf, ReplyOutcome, ReplyStream, RespWriter, SuccessView,
+    ValueSpec, ZeroByteReply, arity_ok, extract_keys, lookup,
 };
 
 mod beside;
@@ -157,8 +157,8 @@ pub(crate) use conn::{Confirming, MessageFrame};
 use credit::{FanLegs, FanReserve, PlaneFabric, PointOp, PubFanArgv};
 pub use credit::{MeshConfigRefused, checked_mesh_config};
 use dispatch::{
-    CountedLegs, Dispatched, Drained, DrainedWindow, LegWindow, Legs, OrderedLegs, PendingReply,
-    Window, close_after_reply, is_scatter, pump, render_outcome, send_windowed,
+    CountedLegs, Dispatched, Drained, DrainedWindow, LegWindow, Legs, OrderedLegs, OwnDone,
+    PendingReply, Window, close_after_reply, is_scatter, pump, render_outcome, send_windowed,
 };
 use fabric::{
     StagedApply, flush_apply_stage, flush_parse_stage, handle_fabric_op, parse_stageable,
@@ -182,10 +182,10 @@ use pumps::{
     PumpState, compact_pump, gated_pump, lane_task, ns_apply_pump, shadow_pump, staging_room,
 };
 use scatter::{
-    CROSS_CELL_EXECUTION_FAILED, CountedFold, ScatterScope, error_reply, extract_keys_slices,
-    int_reply, keyspace_level, ns_dbsize_local, parse_publisher_tag, peer_cells, program_keys,
-    program_move, program_msetnx, program_randomkey, program_scan, run_local, simple_reply, stages,
-    u64_decimal,
+    CROSS_CELL_EXECUTION_FAILED, CountedFold, ScatterScope, error_reply, extract_keys_iter,
+    extract_keys_slices, int_reply, keyspace_level, ns_dbsize_local, parse_publisher_tag,
+    peer_cells, program_keys, program_move, program_msetnx, program_randomkey, program_scan,
+    run_local, simple_reply, stages, u64_decimal,
 };
 pub use scatter::{
     LivePageSpans, fold_live_entries, parse_array_header, parse_counts, parse_live_page,
@@ -679,6 +679,9 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// Commands the parse stage executed, cumulative per boot, population
     /// this cell: the engagement count of a test that drives that entry.
     parse_stage_commands: Cell<u64>,
+    /// Batches of the fabric's apply stage that held two named applies or more.
+    #[cfg(any(test, feature = "test-support"))]
+    named_batches: Cell<u64>,
     /// The defect planted in this cell's next numbered-db index bracket, a
     /// test host's entry ([`BracketPlant`]); its write takes it.
     #[cfg(all(feature = "doc", feature = "test-support"))]
@@ -1205,6 +1208,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 apply_prefetch: Cell::new(false),
                 parse_prefetch: Cell::new(false),
                 parse_stage_commands: Cell::new(0),
+                #[cfg(any(test, feature = "test-support"))]
+                named_batches: Cell::new(0),
                 #[cfg(all(feature = "doc", feature = "test-support"))]
                 bracket_plant: Cell::new(None),
                 #[cfg(all(feature = "doc", feature = "test-support"))]
@@ -2170,6 +2175,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// batch's store lines, then executes in arrival order.
     pub fn set_fabric_apply_prefetch(&mut self, on: bool) {
         self.shared.apply_prefetch.set(on);
+    }
+
+    /// Batches this cell ran that held two named applies or more: whether a
+    /// run had what [`ServerPlane::set_fabric_apply_prefetch`] changes.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn named_apply_batches(&self) -> u64 {
+        self.shared.named_batches.get()
     }
 
     /// Parse-batch staged prefetch (M2.5 Phase H, ADR-0029 lever 2): the
