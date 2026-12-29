@@ -1246,6 +1246,14 @@ pub fn render() -> String {
     push("seconds. The fill window adds at most its own length to the power-loss window;");
     push("`always` acks are never held (their frames carry the barrier the ack waits on).");
     push("");
+    push("That one log write can hold much. A cell on the FLUSH class has one out at a time,");
+    push("three on the FUA class. While they last, `everysec` writes are answered and wait in");
+    push("the next staging buffer, and then go out as one frame. So where the disk or a busy");
+    push("machine is slow to take a write, a kill can lose all that a cell answered since the");
+    push("last one that ended: at most the buffers it has, two of `--log-staging-mib` on the");
+    push("FLUSH class and four on the FUA class, 4 MiB each by default. No limit in time");
+    push("stands beside that yet (ADR-0263 D2 is not built). `always` loses no acked write.");
+    push("");
     push("On the FLUSH class (a device the probe ruled `flush`, or `--device-probe off`");
     push("with no model) a due barrier frame on a packed segment may wait, bounded, for");
     push("the round of clients it just acked to re-arrive (M4.5-S43, ADR-0092; on by");
