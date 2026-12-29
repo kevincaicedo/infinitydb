@@ -316,7 +316,7 @@ fn fold_index_bounds(
 /// registry gauntlet, but read conservatively (multi-valued) anyway.
 fn path_is_multi_valued(spec: &IndexSpec) -> bool {
     let program = inf_doc::path::PathProgram::from_bytes(&spec.program)
-        .expect("registry programs passed the ADR-0075 gauntlet");
+        .expect("registry programs passed the ADR-0216 D11 gauntlet");
     program.steps().any(|step| {
         debug_assert!(!matches!(step, PathStep::Other), "fenced programs have no Other steps");
         !matches!(step, PathStep::Child(_) | PathStep::Index(_))
