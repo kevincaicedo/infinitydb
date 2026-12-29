@@ -1322,15 +1322,22 @@ ordered_rows=(
   # (ADR-0223 D15). Planted, the walking index is measured alone, and the second build converges:
   # the schedule's store then holds a document its converged indexes cannot hold together.
   "inf_canary_alias_members_share_walk crate-test inf-store test:index_maint_meter an_alias_member_measures_on_its_own_meter an alias member's diff walk shared the key's meter"
-  # m45-ambient's own five. A refusal whose strike is credited to no span has no cause; an answered
+  # m45-ambient's own nine. A refusal whose strike is credited to no span has no cause; an answered
   # write taken as never sent is not what a boot reads; an arm's seed drawn from a count of the
   # process makes a seed's second run another run; and a storm with nothing armed is right in every
   # reply and tree, which only the shard's counts of strikes see, a stopping point's among them.
-  # And one cell applies the `CREATE` that another refused, by the plane's entry for a test host.
+  # One cell applies the `CREATE` or the `REBUILD` that another refused, by the plane's entries for a
+  # test host; a refused write is answered as an applied one; and a trip is read one step early, so
+  # the index it stopped has a cause in the round and none in its own step. A strike credited to two
+  # effects is the unit test's: a sound engine never asks one twice.
   "inf_canary_ambient_blames_nothing m45-ambient amb-line: --sweep 8 --seed 0xD5EE0000"
+  "inf_canary_ambient_cause_outlives m45-ambient amb-cause: --sweep 8 --seed 0xD5EE0000"
   "inf_canary_ambient_forgets_ack m45-ambient amb-kept: --sweep 16 --seed 0xD5EE0000"
+  "inf_canary_ambient_refusal_reads_ok m45-ambient amb-line: --sweep 8 --seed 0xD5EE0000"
   "inf_canary_ambient_refused_applies m45-ambient amb-catalog: --sweep 8 --seed 0xD5EE0000"
+  "inf_canary_ambient_refused_rebuilds m45-ambient amb-catalog: --sweep 16 --seed 0xD5EE0000"
   "inf_canary_ambient_reseeds m45-ambient determinism: --sweep 8 --seed 0xD5EE0000"
+  "inf_canary_ambient_spends_nothing crate-test inf-sim/dst lib a_strike_is_the_cause_of_one_effect a second refusal by one strike"
   "inf_canary_ambient_vacuous m45-ambient amb-struck-idx_reserve_refuse --sweep 100 --seed 0xD5EE0000"
   "inf_canary_ambient_vacuous m45-ambient amb-struck-catalog_cut_after_swap --sweep 100 --seed 0xD5EE0000"
   # A cell's wall anchor is the Unix time of its clock's origin, whatever the setup spends
@@ -1721,6 +1728,7 @@ ordered_rows=(
   # The same plant under m45-ddl's three cuts: each boot's copies are compared with the documents.
   "inf_canary_ddl_boot_trusts_ready m45-ddl tree-truth:"
   # ADR-0227 D21 rule 1: a mark's park names the marking cell. Planted, the reading cell.
+  "inf_canary_ddl_cause_names_reader m45-ambient amb-cause: --sweep 16 --seed 0xD5EE0000"
   "inf_canary_ddl_cause_names_reader m45-ddl park-cause:"
   # ADR-0216 D6: a degrade of a converged tree asks the node-wide rebuild.
   # Planted, it asks nothing, and the vetoed copy waits for an operator.

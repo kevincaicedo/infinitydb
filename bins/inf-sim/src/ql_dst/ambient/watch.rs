@@ -1,6 +1,8 @@
 //! What the ambient life reads after every scheduler step: the strikes, each
 //! cell's copy of each index, and the counters a sound node leaves at 0. A
-//! line is legal, and a copy may stop, only by what this saw.
+//! line is legal, and a copy may stop, only by what this saw: a cell's own stop
+//! by a strike of the steps that read holds, a mark's park by the park of the
+//! cell the mark names.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,13 +38,21 @@ impl IndexCopy {
         matches!(self.state, Some(AttachState::Parked(_)))
     }
 
-    /// Parked as a build is for its own shortage, or by the mark of the cell
-    /// that was.
-    fn parked_for_shortage(self) -> bool {
-        use ParkedBy::{Mark, Stop};
-        matches!(self.state, Some(AttachState::Parked(Mark(_) | Stop(StopCause::Shortage))))
+    /// Parked by its own `cause`.
+    fn parked_for(self, cause: StopCause) -> bool {
+        self.state == Some(AttachState::Parked(ParkedBy::Stop(cause)))
+    }
+
+    /// Whether it is `before`, in its state then.
+    fn stands(self, before: Option<IndexCopy>) -> bool {
+        before.is_some_and(|b| {
+            (b.id, b.generation, b.state) == (self.id, self.generation, self.state)
+        })
     }
 }
+
+/// A copy that stopped since the read before.
+type Stop = (usize, &'static str, IndexCopy);
 
 /// The last step each held of an index's name on some cell.
 #[derive(Clone, Copy, Debug, Default)]
@@ -63,6 +73,14 @@ pub(crate) struct Watch {
     pub(super) stopped: Option<&'static str>,
     copies: BTreeMap<(usize, &'static str), IndexCopy>,
     seen: BTreeMap<&'static str, Seen>,
+    /// The last step read: a strike of a later one is a cause in the next read.
+    read_at: u64,
+    /// The builds a cell parked for its own measure or shortage since the
+    /// node booted: a stop mark names its cell and one of them.
+    parks: Vec<(usize, IndexId, u64)>,
+    /// The names of which some cell may have asked its own rebuild since the
+    /// round began: a copy of each was vetoed.
+    vetoed: BTreeSet<&'static str>,
     /// Copies that met a refused write since their last walk.
     struck: BTreeSet<(usize, &'static str)>,
     /// A counter that must stay 0 was named once.
@@ -78,9 +96,18 @@ impl Watch {
             stopped: None,
             copies: BTreeMap::new(),
             seen: BTreeMap::new(),
+            read_at: 0,
+            parks: Vec::new(),
+            vetoed: BTreeSet::new(),
             struck: BTreeSet::new(),
             counted: false,
         }
+    }
+
+    /// A round begins: nothing before it is a cause in it.
+    pub(super) fn begin_round(&mut self) {
+        self.strikes.begin_round();
+        self.vetoed.clear();
     }
 
     /// Reads what `step` left; `ended` when it ended the node. Whether the
@@ -93,15 +120,41 @@ impl Watch {
     ) -> bool {
         let stopped = self.strikes.after_step(step, &self.in_flight, ended);
         self.stopped = self.stopped.or(stopped);
-        for cell in 0..node.nets.len() {
-            self.cell(step, cell, node, violations);
-        }
+        self.read(step, node, violations);
         stopped.is_some()
     }
 
-    /// One cell's copies: `amb-cause` where one stopped with no degrading
-    /// strike in the round, or where a counter of a defect moved.
-    fn cell(&mut self, step: u64, cell: usize, node: &Node, violations: &mut Violations) {
+    /// The first read of a node that booted in the steps `(since, step]`,
+    /// which nothing read: a strike of any is a cause here. What it vetoed may
+    /// have been rebuilt since.
+    pub(super) fn booted(
+        &mut self,
+        (since, step): (u64, u64),
+        node: &Node,
+        violations: &mut Violations,
+    ) {
+        self.read_at = since;
+        if self.strikes.degraded_after(since) {
+            self.vetoed.extend(NAMES);
+        }
+        self.read(step, node, violations);
+    }
+
+    fn read(&mut self, step: u64, node: &Node, violations: &mut Violations) {
+        if let Some(point) = self.strikes.take_outlived() {
+            violations.push_named("amb-line", format!("{point} struck, and the node goes on"));
+        }
+        let mut stops = Vec::new();
+        for cell in 0..node.nets.len() {
+            self.cell(step, cell, node, &mut stops);
+            self.counters(cell, node, violations);
+        }
+        let after = std::mem::replace(&mut self.read_at, step);
+        self.causes(after, &stops, violations);
+    }
+
+    /// One cell's copies, those that stopped since the last read into `stops`.
+    fn cell(&mut self, step: u64, cell: usize, node: &Node, stops: &mut Vec<Stop>) {
         let ks = node.plane(cell).keyspace();
         let registry = ks.idx_registry();
         for name in NAMES {
@@ -130,15 +183,49 @@ impl Watch {
                 seen.closed = Some(step);
                 self.struck.remove(&(cell, name));
             }
-            let was = before.is_some_and(IndexCopy::stopped);
-            let served = before.is_some_and(IndexCopy::serves);
-            let build = self.strikes.parked_a_build() && !served && copy.parked_for_shortage();
-            if copy.stopped() && !was && !self.strikes.degraded() && !build {
-                let text = format!("cell {cell}'s {name} is {:?} with no strike", copy.state);
+            if copy.stopped() && !copy.stands(before) {
+                stops.push((cell, name, copy));
+            }
+        }
+    }
+
+    /// `amb-cause`: each stop has its cause. One cell's own stops spend a
+    /// strike that fell after step `after`; a mark's park needs the park of the
+    /// cell the mark names, of that generation.
+    fn causes(&mut self, after: u64, stops: &[Stop], violations: &mut Violations) {
+        for &(cell, name, copy) in stops {
+            if copy.parked_for(StopCause::OwnMeasure) || copy.parked_for(StopCause::Shortage) {
+                self.parks.push((cell, copy.id, copy.generation));
+            }
+            if matches!(copy.state, Some(AttachState::Vetoed(_))) {
+                self.vetoed.insert(name);
+            }
+        }
+        let mut own: BTreeMap<usize, Vec<(&str, IndexCopy)>> = BTreeMap::new();
+        for &(cell, name, copy) in stops {
+            let Some(AttachState::Parked(ParkedBy::Mark(by))) = copy.state else {
+                own.entry(cell).or_default().push((name, copy));
+                continue;
+            };
+            let named = (usize::from(by.0), copy.id, copy.generation);
+            if !self.parks.contains(&named) {
+                let text = format!("cell {cell}'s {name} is parked by a mark of no park: {copy:?}");
                 violations.push_named("amb-cause", text);
             }
         }
-        let counters = ks.idx_counters_total();
+        for (cell, copies) in own {
+            let builds = copies.iter().all(|(_, copy)| copy.parked_for(StopCause::Shortage));
+            if !self.strikes.stops(builds, after) {
+                let text =
+                    format!("cell {cell} stopped with no strike left of its step: {copies:?}");
+                violations.push_named("amb-cause", text);
+            }
+        }
+    }
+
+    /// `amb-cause` where a counter of a defect moved.
+    fn counters(&mut self, cell: usize, node: &Node, violations: &mut Violations) {
+        let counters = node.plane(cell).keyspace().idx_counters_total();
         let defects = [
             ("stale_reads", counters.stale_reads),
             ("bracket_lost", counters.bracket_lost),
@@ -193,6 +280,11 @@ impl Watch {
         self.struck.extend(met.map(|(&key, _)| key));
     }
 
+    /// Whether some cell may have asked `name`'s rebuild itself in this round.
+    pub(super) fn rebuilds_itself(&self, name: &str) -> bool {
+        self.vetoed.contains(name)
+    }
+
     pub(super) fn met_refusal(&self, cell: usize, name: &'static str) -> bool {
         self.struck.contains(&(cell, name))
     }
@@ -202,6 +294,7 @@ impl Watch {
     pub(super) fn node_gone(&mut self) {
         self.copies.clear();
         self.struck.clear();
+        self.parks.clear();
         self.stopped = None;
     }
 }

@@ -32,10 +32,19 @@ pub(super) struct Held {
 
 impl Held {
     /// Whether `now` is this index: its id, and its generation or, where a
-    /// strike may have made a cell ask its own rebuild, a later one.
+    /// cell may have asked its own rebuild, a later one.
     pub(super) fn stands_as(self, now: Held, own_rebuilds: bool) -> bool {
         let past = own_rebuilds && now.generation > self.generation;
         now.id == self.id && (now.generation == self.generation || past)
+    }
+}
+
+/// Whether `now` is what `held` says stands: that index, or none.
+pub(super) fn stands(held: Option<Held>, now: Option<Held>, own_rebuilds: bool) -> bool {
+    match (held, now) {
+        (None, None) => true,
+        (Some(held), Some(now)) => held.stands_as(now, own_rebuilds),
+        _ => false,
     }
 }
 
@@ -220,20 +229,29 @@ impl Verbs {
     }
 
     /// A verb refused by a strike moved nothing: no cell holds what a
-    /// `CREATE` named, and none another id of what a `REBUILD` named.
+    /// `CREATE` named, and each holds what a `REBUILD` named at the generation
+    /// it had, or a later one where a cell rebuilt it itself.
     fn refused(&self, life: &mut Life, watch: &mut Watch, flight: Flight) -> bool {
         let struck = watch.strikes.spend(&[inf_store::fault::IDX_VALIDATE_REFUSE], flight.sent);
-        // The plant: one cell applied the `CREATE` that another refused.
+        let held = self.held.get(flight.name).copied();
+        // The plants: one cell applied the `CREATE` that another refused, or the
+        // `REBUILD` of an index that serves.
         if cfg!(inf_canary_ambient_refused_applies) && flight.verb == Verb::Create {
             let spec = spec(watch.ns, flight.name, self.last_id + 1);
             let last = usize::from(life.cells) - 1;
             life.node.plane_mut(last).idx_declare_here(spec).expect("a refused name is free");
         }
+        if let Some(held) = held.filter(|_| cfg!(inf_canary_ambient_refused_rebuilds)) {
+            let last = usize::from(life.cells) - 1;
+            let _planted = life.node.plane_mut(last).idx_rebuild(held.id);
+        }
         for cell in 0..usize::from(life.cells) {
             let ks = life.node.plane(cell).keyspace();
-            let now = ks.idx_registry().get(watch.ns, flight.name.as_bytes()).map(|spec| spec.id);
-            if now != self.held.get(flight.name).map(|held| held.id) {
-                let text = format!("cell {cell} holds {now:?} after a refused {flight:?}");
+            let spec = ks.idx_registry().get(watch.ns, flight.name.as_bytes());
+            let now = spec.map(|spec| Held { id: spec.id, generation: spec.generation });
+            if !stands(held, now, watch.rebuilds_itself(flight.name)) {
+                let text =
+                    format!("cell {cell} holds {now:?}, not {held:?}, after a refused {flight:?}");
                 life.violations.push_named("amb-catalog", text);
             }
         }

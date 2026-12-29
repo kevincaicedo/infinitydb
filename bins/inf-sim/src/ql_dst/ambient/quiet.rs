@@ -10,7 +10,7 @@ use inf_store::{NsCatalog, RebuildRequest};
 use super::super::judge::{self, Ending, Open};
 use super::super::{DIR, Life, Page, WAIT_STEPS_MAX};
 use super::clients::{FORMS, form};
-use super::verbs::{self, Held, Row, Verb, declared, held_on, listed};
+use super::verbs::{self, Held, Row, Verb, declared, held_on, listed, stands};
 use super::{NS, Rig};
 use crate::index_truth;
 
@@ -152,7 +152,7 @@ fn catalog_fault(life: &mut Life, rig: &mut Rig) -> Option<String> {
     let mut want: Vec<Row> = Vec::new();
     for (&name, held) in &rig.verbs.held {
         let now = held_on(&rig.watch, 0, name);
-        if !now.is_some_and(|now| held.stands_as(now, rig.watch.strikes.degraded())) {
+        if !stands(Some(*held), now, rig.watch.rebuilds_itself(name)) {
             return Some(format!("cell 0 holds {name} as {now:?}, the model {held:?}"));
         }
         let generation = now.map_or(held.generation, |now| now.generation);

@@ -1,5 +1,6 @@
-//! The storm's writers and readers. A writer's refusal needs a strike of its
-//! own span; a reader's line needs a strike, or an index that did not serve,
+//! The storm's writers and readers. A write answered is a write its owner
+//! applied, and one refused moved nothing there; a refusal needs a strike of
+//! its own span. A reader's line needs a strike, or an index that did not serve,
 //! moved or was absent inside it.
 
 use inf_server::fault::REPLY_RECEIVER_REFUSED;
@@ -7,7 +8,7 @@ use inf_store::{NsId, fault as store};
 
 use super::super::judge::{self, Ending, Open};
 use super::super::lines::{Class, Line};
-use super::super::shadow::Segment;
+use super::super::shadow::{Segment, Write};
 use super::super::statement::{Access, Fields, Projection, Residual, Statement};
 use super::super::{Key, KeyClass, KeyState, Life, Page};
 use super::NS;
@@ -29,6 +30,7 @@ pub(super) struct Sent {
     before: KeyState,
     fields: Fields,
     pub(super) segment: Segment,
+    write: Write,
     step: u64,
 }
 
@@ -45,21 +47,34 @@ impl Writer {
         if self.sent.is_some() || self.left == 0 {
             return;
         }
-        let Some((index, before, fields, argv)) = command(life) else { return };
+        let Some((sent, argv)) = command(life, ns) else { return };
         self.left -= 1;
-        let segment = life.shadow.last(ns, &life.keys[index].pk);
-        self.sent = Some(Sent { index, before, fields, segment, step: life.steps });
+        self.sent = Some(sent);
         life.send(self.conn, &argv);
     }
 
-    /// The write's reply: applied, or refused by a strike and nothing moved.
+    /// The write's reply: applied, and its key's owner opened its segment; or
+    /// refused by a strike, and the owner holds what it held.
     pub(super) fn read(&mut self, life: &mut Life, ns: NsId, watch: &mut Watch) {
         if self.sent.is_none() {
             return;
         }
-        let Some(reply) = life.recv(self.conn) else { return };
+        let Some(mut reply) = life.recv(self.conn) else { return };
         let Some(sent) = self.sent.take() else { return };
-        let answered = matches!(reply.as_slice(), b"+OK\r\n" | b":1\r\n" | b":0\r\n");
+        // The plant: a refused write is answered as an applied one is.
+        if cfg!(inf_canary_ambient_refusal_reads_ok) && reply.starts_with(b"-") {
+            reply = sent.write.success().to_vec();
+        }
+        let pk = life.keys[sent.index].pk.clone();
+        let answered = reply == sent.write.success();
+        let now = life.shadow.last(ns, &pk);
+        let stands =
+            if answered { sent.write.opened(sent.segment, now) } else { now == sent.segment };
+        if !stands {
+            let got = String::from_utf8_lossy(&reply).into_owned();
+            let text = format!("{sent:?} of {pk:?} answered {got:?}, and its owner holds {now:?}");
+            life.violations.push_named("amb-line", text);
+        }
         if !answered {
             let struck = match reply.as_slice() {
                 b"-OOM index reservation refused\r\n" => {
@@ -70,7 +85,6 @@ impl Writer {
                 }
                 _ => false,
             };
-            let pk = life.keys[sent.index].pk.clone();
             if !struck {
                 let got = String::from_utf8_lossy(&reply).into_owned();
                 let text = format!("a write of {pk:?} answered {got:?} with no strike left");
@@ -86,8 +100,8 @@ impl Writer {
 }
 
 /// A command drawn: an overwrite 35 %, a merge 25 %, a create 15 %, a `DEL`
-/// 15 %, a `PEXPIRE` 10 %; the key, its state and fields before, the argv.
-fn command(life: &mut Life) -> Option<(usize, KeyState, Fields, Vec<Vec<u8>>)> {
+/// 15 %, a `PEXPIRE` 10 %; the write as sent at this step, and its argv.
+fn command(life: &mut Life, ns: NsId) -> Option<(Sent, Vec<Vec<u8>>)> {
     let now_ms = life.now_ms();
     let live = |state: KeyState| state == KeyState::Live;
     let gone = |state: KeyState| match state {
@@ -103,28 +117,30 @@ fn command(life: &mut Life) -> Option<(usize, KeyState, Fields, Vec<Vec<u8>>)> {
         75..=89 => life.pick(&[KeyClass::Regular], live),
         _ => life.pick(&[KeyClass::Ttl], live),
     }?;
-    let Key { pk, state, fields, .. } = life.keys[index].clone();
-    let argv = match draw {
+    let Key { pk, state: before, fields, .. } = life.keys[index].clone();
+    let segment = life.shadow.last(ns, &pk);
+    let (write, argv) = match draw {
         35..=59 => {
             let t = if fields.t == b'a' { b'z' } else { b'a' };
             let merged = Fields { t, ..fields };
             life.keys[index].fields = merged;
-            life.merge(&pk, merged).1
+            let (stamp, argv) = life.merge(&pk, merged);
+            (Write::Version(stamp), argv)
         }
-        75..=89 => life.delete(&pk),
+        75..=89 => (Write::Delete, life.delete(&pk)),
         90.. => {
             let ms = 10 + life.draw(191);
-            life.expire(&pk, ms, false)
+            (Write::ExpireIn(ms), life.expire(&pk, ms, false))
         }
         _ => {
             let mut drawn = super::small(life);
             let argv = life.version(&pk, &mut drawn);
             life.keys[index].fields = drawn;
-            argv
+            (Write::Version(drawn.seed), argv)
         }
     };
     life.keys[index].state = KeyState::Busy;
-    Some((index, state, fields, argv))
+    Some((Sent { index, before, fields, segment, write, step: life.steps }, argv))
 }
 
 /// What a reader asked: a statement paged to its end, or its program.

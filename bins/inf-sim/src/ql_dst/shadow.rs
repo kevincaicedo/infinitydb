@@ -35,11 +35,23 @@ pub(crate) enum Write {
 
 impl Write {
     /// The reply that applied it: any other is no event.
-    fn success(self) -> &'static [u8] {
+    pub(crate) fn success(self) -> &'static [u8] {
         match self {
             Write::Version(_) => b"+OK\r\n",
             Write::Delete | Write::ExpireIn(_) | Write::ExpireAt(_) => b":1\r\n",
         }
+    }
+
+    /// Whether `now` is the segment this write's event opened after `before`.
+    pub(crate) fn opened(self, before: Segment, now: Segment) -> bool {
+        let state = (now.version, now.deadline_ms);
+        now.gap > before.gap
+            && match self {
+                Write::Version(stamp) => state == (Some(stamp), None),
+                Write::Delete => state == (None, None),
+                Write::ExpireIn(_) => now.version == before.version && now.deadline_ms.is_some(),
+                Write::ExpireAt(ms) => state == (before.version, Some(ms)),
+            }
     }
 }
 

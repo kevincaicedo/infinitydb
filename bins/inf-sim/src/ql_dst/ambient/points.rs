@@ -14,6 +14,8 @@ use inf_log::fault as log;
 use inf_server::fault as server;
 use inf_store::fault as store;
 
+use super::super::DIR;
+
 /// What is in flight when a point strikes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Command {
@@ -35,12 +37,22 @@ pub(crate) enum Does {
     /// Refuses a write; or, where a building index's share alone meets it,
     /// parks that build and lets the write go on.
     RefusesOrParksBuild,
-    /// Stops an index on its cell; it may refuse a write too.
+    /// Stops an index on its cell, or refuses a write.
     Degrades,
-    /// Ends the node where the catalog's writer meets it.
+    /// Ends the node: the catalog's writer alone meets it.
+    Ends,
+    /// Ends the node where the catalog's writer meets it; elsewhere its work
+    /// is tried again.
     Stops,
     /// Nothing a client sees.
     Nothing,
+}
+
+impl Does {
+    /// It ends the node, wherever it is met or at the catalog's writer.
+    fn stops(self) -> bool {
+        matches!(self, Does::Ends | Does::Stops)
+    }
 }
 
 /// An armed point: its odds an occurrence, `num` in `den`; what a strike
@@ -78,10 +90,10 @@ pub(crate) const POINTS: &[Point] = &[
     point(server::QL_STREAM_ABANDONED, 6, Does::Refuses, &[Command::Query]),
     point(server::REPLY_RECEIVER_REFUSED, 12, Does::Refuses, &[Command::Query]),
     point(server::CONN_STASH_RESERVE_FAIL, 2, Does::Refuses, &[Command::Query]),
-    point(server::CATALOG_CUT_BEFORE_SWAP, 80, Does::Stops, VERBS),
+    point(server::CATALOG_CUT_BEFORE_SWAP, 80, Does::Ends, VERBS),
     point(log::MANIFEST_RENAME_FAIL, 80, Does::Stops, VERBS),
-    point(server::CATALOG_CUT_AFTER_SWAP, 80, Does::Stops, VERBS),
-    point(server::CATALOG_CUT_AFTER_ANSWER, 80, Does::Stops, VERBS),
+    point(server::CATALOG_CUT_AFTER_SWAP, 80, Does::Ends, VERBS),
+    point(server::CATALOG_CUT_AFTER_ANSWER, 80, Does::Ends, VERBS),
     point(log::DIR_FSYNC_FAIL, 60, Does::Stops, VERBS),
     at_boot(point(log::DIR_LISTING_OPEN_FAIL, 16, Does::Nothing, &[Command::Boot])),
     at_boot(point(log::DIR_LISTING_NEXT_FAIL, 60, Does::Nothing, &[Command::Boot])),
@@ -153,12 +165,22 @@ const LEFT: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// A strike read after a step, one refusal's cause at most.
+/// A strike read after a step: the cause of one effect at most.
 #[derive(Clone, Copy, Debug)]
 struct Strike {
     point: usize,
     step: u64,
-    spent: bool,
+    /// The effect credited to it, by its place in [`Strikes::effects`].
+    effect: Option<usize>,
+}
+
+/// What a strike caused: a refusal, a line, or one cell's stops in one read.
+/// Its strike is one of `points`, in the steps `(after, upto]`.
+#[derive(Debug)]
+struct Effect {
+    points: Vec<&'static str>,
+    after: u64,
+    upto: u64,
 }
 
 /// The points' strikes over a life.
@@ -169,8 +191,13 @@ pub(crate) struct Strikes {
     armed: bool,
     /// Each point's strikes since it was last armed, as last read.
     read: Vec<u64>,
-    /// The round's strikes, in step order.
+    /// The last step read.
+    now: u64,
+    /// The round's strikes, in step order, and the effects credited to them.
     round: Vec<Strike>,
+    effects: Vec<Effect>,
+    /// A point that ends the node wherever it is met, and did not.
+    outlived: Option<&'static str>,
     pub(crate) total: Vec<u64>,
     /// Each point's strikes with a command in flight.
     pub(crate) under: Vec<BTreeMap<Command, u64>>,
@@ -184,7 +211,10 @@ impl Strikes {
             arms: 0,
             armed: false,
             read: vec![0; n],
+            now: 0,
             round: Vec::new(),
+            effects: Vec::new(),
+            outlived: None,
             total: vec![0; n],
             under: vec![BTreeMap::new(); n],
         }
@@ -220,6 +250,7 @@ impl Strikes {
     /// A round begins: no strike before it is a cause in it.
     pub(crate) fn begin_round(&mut self) {
         self.round.clear();
+        self.effects.clear();
     }
 
     /// Reads each point's strikes of `step`, with what was in flight in it;
@@ -233,6 +264,7 @@ impl Strikes {
         ended: bool,
     ) -> Option<&'static str> {
         let mut stopped = None;
+        self.now = step;
         if !self.armed {
             return stopped;
         }
@@ -243,14 +275,21 @@ impl Strikes {
                 continue;
             }
             self.read[at] = fired;
-            if point.does == Does::Stops && !ended {
+            if point.does == Does::Ends && !ended {
+                self.outlived = Some(point.name);
+            }
+            if point.does.stops() && !ended {
                 continue;
             }
-            if point.does == Does::Stops {
+            if point.does.stops() {
                 stopped = Some(point.name);
             }
             self.total[at] += new;
-            let strike = Strike { point: at, step, spent: false };
+            // The plant: a trip is read one step early, so the stop it caused
+            // has a cause in the round and none in its own step.
+            let early =
+                cfg!(inf_canary_ambient_cause_outlives) && point.name == store::IDX_APPLY_TRIP;
+            let strike = Strike { point: at, step: step - u64::from(early), effect: None };
             self.round.extend((0..new).map(|_| strike));
             for &command in in_flight {
                 *self.under[at].entry(command).or_default() += new;
@@ -261,32 +300,92 @@ impl Strikes {
 
     /// Spends a strike of one of `points` that fell after step `sent`: the
     /// cause of one refusal. False where none is left.
-    pub(crate) fn spend(&mut self, points: &[&str], sent: u64) -> bool {
+    pub(crate) fn spend(&mut self, points: &[&'static str], sent: u64) -> bool {
         // The plant: a strike is credited to no span.
         if cfg!(inf_canary_ambient_blames_nothing) {
             return false;
         }
-        let of =
-            |s: &&mut Strike| !s.spent && s.step > sent && points.contains(&POINTS[s.point].name);
-        self.round.iter_mut().find(of).map(|strike| strike.spent = true).is_some()
+        self.credit(points.to_vec(), sent)
     }
 
-    /// Whether a point that refuses a boot struck after step `since`; a
-    /// stopping one is held only where its step ended the node.
-    pub(crate) fn refused_boot(&self, since: u64) -> bool {
-        let refuses = |point: &Point| point.refuses_boot || point.does == Does::Stops;
-        self.round.iter().any(|s| s.step > since && refuses(&POINTS[s.point]))
+    /// Spends a strike that fell after step `after`: the cause of one cell's
+    /// stops, or of its builds' parks for a shortage alone. False where none
+    /// is left.
+    pub(crate) fn stops(&mut self, builds_alone: bool, after: u64) -> bool {
+        let may = |point: &&Point| match point.does {
+            Does::Degrades => true,
+            Does::RefusesOrParksBuild => builds_alone,
+            Does::Refuses | Does::Ends | Does::Stops | Does::Nothing => false,
+        };
+        self.credit(POINTS.iter().filter(may).map(|point| point.name).collect(), after)
     }
 
-    /// Whether a strike of this round may have stopped an index.
-    pub(crate) fn degraded(&self) -> bool {
-        self.round.iter().any(|s| POINTS[s.point].does == Does::Degrades)
+    /// Credits an effect to a strike of its own among those after step `after`
+    /// that were read: one strike, one effect. False where the round's
+    /// strikes cannot be given one each, whichever took which before.
+    fn credit(&mut self, points: Vec<&'static str>, after: u64) -> bool {
+        self.effects.push(Effect { points, after, upto: self.now });
+        let mut tried = vec![false; self.round.len()];
+        let placed = self.place(self.effects.len() - 1, &mut tried);
+        if !placed {
+            self.effects.pop();
+        }
+        placed
     }
 
-    /// Whether a strike of this round may have parked a build, and no index
-    /// that serves.
-    pub(crate) fn parked_a_build(&self) -> bool {
-        self.round.iter().any(|s| POINTS[s.point].does == Does::RefusesOrParksBuild)
+    /// Gives `effect` a strike: a free one, or one whose own effect finds
+    /// another. No strike is tried twice, so the depth is the round's strikes.
+    fn place(&mut self, effect: usize, tried: &mut [bool]) -> bool {
+        for at in 0..self.round.len() {
+            let strike = self.round[at];
+            let Effect { points, after, upto } = &self.effects[effect];
+            let may = strike.step > *after && strike.step <= *upto;
+            if tried[at] || !may || !points.contains(&POINTS[strike.point].name) {
+                continue;
+            }
+            tried[at] = true;
+            // The plant: a strike is a cause as often as it is asked.
+            let free = cfg!(inf_canary_ambient_spends_nothing)
+                || strike.effect.is_none_or(|other| self.place(other, tried));
+            if free {
+                self.round[at].effect = Some(effect);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Spends a strike that fell after step `since`: the cause of the refusal
+    /// `why` of a boot begun there. The error names its point; a log directory
+    /// that could not be listed keeps its path and kind alone, and is a listing
+    /// point's that struck in the step that refused. False for any other, and
+    /// where none is left. A stopping point is held only where its step ended
+    /// the node.
+    pub(crate) fn refused_boot(
+        &mut self,
+        (cells, since): (u16, u64),
+        why: &std::io::Error,
+    ) -> bool {
+        // The text, and what it wraps.
+        let text = format!("{why} {why:?}");
+        let refuses = |point: &&Point| point.refuses_boot || point.does.stops();
+        let named = POINTS.iter().filter(refuses).filter(|point| text.contains(point.name));
+        let points: Vec<&'static str> = named.map(|point| point.name).collect();
+        if points.is_empty() && unlisted(&why.to_string(), cells) {
+            let listing = vec![log::DIR_LISTING_OPEN_FAIL, log::DIR_LISTING_NEXT_FAIL];
+            return self.credit(listing, since.max(self.now - 1));
+        }
+        self.credit(points, since)
+    }
+
+    /// Whether a strike after step `since` may have stopped an index.
+    pub(crate) fn degraded_after(&self, since: u64) -> bool {
+        self.round.iter().any(|s| s.step > since && POINTS[s.point].does == Does::Degrades)
+    }
+
+    /// A point that struck and left up the node it ends, told once.
+    pub(crate) fn take_outlived(&mut self) -> Option<&'static str> {
+        self.outlived.take()
     }
 
     /// The round's strikes in step order, for a red life's reader.
@@ -298,6 +397,13 @@ impl Strikes {
     pub(crate) fn any(&self) -> bool {
         !self.round.is_empty()
     }
+}
+
+/// Whether `why` is the one refusal that names no point: a cell's own log
+/// directory, not listed, for no kind the system has a name for.
+fn unlisted(why: &str, cells: u16) -> bool {
+    let of = |cell| format!("Io {{ path: \"{DIR}/shard-{cell}/log\", kind: Other }}");
+    (0..cells).any(|cell| why == of(cell))
 }
 
 /// Every point disarmed however a life ends: the armed table is its thread's,
@@ -323,5 +429,92 @@ mod tests {
             [store::ALL, server::ALL, log::ALL].into_iter().flatten().copied().collect();
         born.sort_unstable();
         assert_eq!(held, born);
+    }
+
+    fn struck(strikes: &mut Strikes, name: &str, step: u64) {
+        let point = POINTS.iter().position(|point| point.name == name).expect("an armed point");
+        strikes.round.push(Strike { point, step, effect: None });
+        strikes.now = step;
+    }
+
+    /// One strike is one refusal's cause, or one cell's stops', never two.
+    #[test]
+    fn a_strike_is_the_cause_of_one_effect() {
+        let mut strikes = Strikes::new(1);
+        struck(&mut strikes, store::IDX_BACKING_REFUSE, 5);
+        assert!(!strikes.spend(&[store::IDX_BACKING_REFUSE], 5), "a strike of the send's own step");
+        assert!(strikes.spend(&[store::IDX_BACKING_REFUSE], 4));
+        assert!(!strikes.spend(&[store::IDX_BACKING_REFUSE], 4), "a second refusal by one strike");
+        assert!(!strikes.stops(false, 4), "a refusal's strike stopped an index too");
+        struck(&mut strikes, store::IDX_APPLY_TRIP, 6);
+        assert!(strikes.stops(false, 5));
+        struck(&mut strikes, store::IDX_RESERVE_REFUSE, 7);
+        assert!(!strikes.stops(false, 6), "a reserve's strike stops no index that serves");
+        assert!(strikes.stops(true, 6));
+    }
+
+    /// An effect that finds its strike taken moves the first one to another
+    /// strike that may be its cause, and to none read after it.
+    #[test]
+    fn the_effects_are_credited_whatever_their_order() {
+        let mut strikes = Strikes::new(1);
+        struck(&mut strikes, store::IDX_SCRATCH_REFUSE, 5);
+        struck(&mut strikes, store::IDX_RESERVE_REFUSE, 5);
+        assert!(strikes.spend(&[store::IDX_SCRATCH_REFUSE, store::IDX_RESERVE_REFUSE], 4));
+        assert!(strikes.stops(false, 4), "the refusal keeps the one strike that stops an index");
+        struck(&mut strikes, store::IDX_BACKING_REFUSE, 6);
+        assert!(!strikes.spend(&[store::IDX_SCRATCH_REFUSE], 4), "a stop took a later strike");
+    }
+
+    /// A cut of the catalog's writer that left the node up is told; a rename,
+    /// which a checkpoint tries again, is not.
+    #[test]
+    fn a_cut_that_ends_nothing_is_told() {
+        let cut = server::CATALOG_CUT_AFTER_SWAP;
+        let mut strikes = Strikes::new(1);
+        strikes.arm();
+        for (step, name, told) in [(1, log::MANIFEST_RENAME_FAIL, None), (2, cut, Some(cut))] {
+            fault::arm(name, FaultSpec::Always);
+            assert!(fault::fire(name));
+            strikes.after_step(step, &BTreeSet::new(), false);
+            assert_eq!(strikes.take_outlived(), told);
+        }
+    }
+
+    /// A boot is refused by a point its error names, struck in that boot, and
+    /// one strike refuses one boot.
+    #[test]
+    fn a_refused_boot_names_its_point() {
+        let mut strikes = Strikes::new(1);
+        struck(&mut strikes, log::DIR_LISTING_OPEN_FAIL, 5);
+        let of = |name: &str| std::io::Error::other(format!("injected fault: {name}"));
+        let named = of(log::DIR_LISTING_OPEN_FAIL);
+        assert!(!strikes.refused_boot((2, 4), &of(log::PREALLOC_NO_SPACE)), "another's error");
+        assert!(!strikes.refused_boot((2, 5), &named), "an earlier boot's");
+        assert!(strikes.refused_boot((2, 4), &named));
+        assert!(!strikes.refused_boot((2, 4), &named), "a second refusal");
+    }
+
+    /// The one error that names no point needs a listing point's strike in its
+    /// own step, one a refusal; an error of another path or kind has no cause.
+    #[test]
+    fn an_unlisted_log_needs_a_listing_strike() {
+        let of = |dir: &str, kind: &str| {
+            std::io::Error::other(format!("Io {{ path: \"node/{dir}\", kind: {kind} }}"))
+        };
+        let mut strikes = Strikes::new(1);
+        struck(&mut strikes, log::PREALLOC_NO_SPACE, 5);
+        assert!(!strikes.refused_boot((2, 4), &of("shard-0/log", "Other")), "no listing strike");
+        struck(&mut strikes, log::DIR_LISTING_NEXT_FAIL, 6);
+        for (dir, kind) in
+            [("shard-0/ckpt", "Other"), ("shard-2/log", "Other"), ("shard-0/log", "NotFound")]
+        {
+            assert!(!strikes.refused_boot((2, 4), &of(dir, kind)), "{dir} {kind}");
+        }
+        struck(&mut strikes, log::PREALLOC_NO_SPACE, 7);
+        assert!(!strikes.refused_boot((2, 4), &of("shard-1/log", "Other")), "an earlier step's");
+        struck(&mut strikes, log::DIR_LISTING_OPEN_FAIL, 8);
+        assert!(strikes.refused_boot((2, 4), &of("shard-1/log", "Other")));
+        assert!(!strikes.refused_boot((2, 4), &of("shard-1/log", "Other")), "a second refusal");
     }
 }

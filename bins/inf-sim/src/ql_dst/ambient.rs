@@ -6,8 +6,10 @@
 //!
 //! The clauses, beside the statements' own (`ql-*`):
 //! - `amb-line`: a refusal, a page's line and a refused boot need a strike of
-//!   their own span, or an index that did not serve in it;
-//! - `amb-cause`: a copy stops by a strike alone;
+//!   their own span, or an index that did not serve in it; a write answered is
+//!   one its owner applied;
+//! - `amb-cause`: a copy stops by a strike of its own step, or by the mark of a
+//!   cell that parked it;
 //! - `amb-kept`, `amb-landing`: a boot holds each key's and each verb's last
 //!   answered state, or its one unanswered command's;
 //! - `amb-tree`, `amb-catalog`, `amb-rest`: the trees are what the documents
@@ -175,7 +177,7 @@ fn setup(life: &mut Life) -> Option<Rig> {
 /// One round: a storm, its end, a boot where the node is gone, the quiet
 /// checks. The life's report where no boot came up.
 fn round(mut life: Life, rig: &mut Rig) -> Result<Life, Box<QlReport>> {
-    rig.watch.strikes.begin_round();
+    rig.watch.begin_round();
     clients(&mut life, rig);
     rig.watch.strikes.arm();
     let end = storm(&mut life, rig);

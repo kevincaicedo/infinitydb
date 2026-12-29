@@ -15,8 +15,9 @@ use super::super::statement::document;
 use super::super::{DIR, KeyState, Life, QlReport, WAIT_STEPS_MAX};
 use super::pipeliner::Pipeliner;
 use super::points::{Command, Strikes};
-use super::verbs::{Held, NAMES, Verb, held_on};
+use super::verbs::{Held, NAMES, Verb, held_on, stands};
 use super::{NS, Rig, quiet};
+use crate::census::NEVER_MARKED;
 use crate::durable::{DurableScenario, Node, TraceObserver, boot};
 
 /// Boots refused in a row before the points are disarmed for the next.
@@ -95,13 +96,15 @@ pub(super) fn reboot(mut life: Life, rig: &mut Rig, end: End) -> Result<Life, Bo
         };
         match parts.recover(strikes) {
             Ok(node) => {
-                booted = Some(node);
+                booted = Some((node, since));
                 break;
             }
-            Err(why) if strikes.refused_boot(since) => {
-                // The refusal ended a cell's first iteration: what a whole
-                // life owes, a marked census among it, this node does not.
-                drop(life.observer.seal());
+            Err(why) if strikes.refused_boot((life.cells, since), &why) => {
+                // The refusal ended a cell's first iteration: a whole life owes
+                // a marked census, this node does not, and owes the rest.
+                let mut sealed = life.observer.seal().census.violations;
+                sealed.drop_clause(NEVER_MARKED);
+                life.violations.extend(sealed);
                 rig.counts.boots_refused += 1;
                 life.trace_hash ^=
                     inf_foundation::hash64(why.to_string().as_bytes(), refused.into());
@@ -114,7 +117,7 @@ pub(super) fn reboot(mut life: Life, rig: &mut Rig, end: End) -> Result<Life, Bo
         }
     }
     strikes.disarm();
-    let Some(node) = booted else {
+    let Some((node, since)) = booted else {
         let sealed = life.observer.seal();
         let mut violations = life.violations;
         violations.extend(sealed.census.violations);
@@ -129,6 +132,7 @@ pub(super) fn reboot(mut life: Life, rig: &mut Rig, end: End) -> Result<Life, Bo
         }));
     };
     life.node = node;
+    rig.watch.booted((since, life.steps), &life.node, &mut life.violations);
     life.observer.take_applied();
     checks(&mut life, rig);
     Ok(life)
@@ -249,15 +253,10 @@ fn restart(life: &mut Life, rig: &mut Rig, stands: Vec<(usize, Vec<u8>, Segment)
 /// the model restarts from it.
 fn landing(life: &mut Life, rig: &mut Rig) {
     let flight = rig.verbs.flight.take();
-    let own_rebuilds = rig.watch.strikes.degraded();
     for name in NAMES {
         let held = rig.verbs.held.get(name).copied();
         let now = held_on(&rig.watch, 0, name);
-        let stands = match (held, now) {
-            (None, None) => true,
-            (Some(held), Some(now)) => held.stands_as(now, own_rebuilds),
-            _ => false,
-        };
+        let stands = stands(held, now, rig.watch.rebuilds_itself(name));
         let asked = flight.is_some_and(|flight| {
             flight.name == name
                 && match (flight.verb, held, now) {

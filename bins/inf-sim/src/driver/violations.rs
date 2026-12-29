@@ -108,6 +108,12 @@ impl Violations {
         self.entries.append(&mut other.entries);
     }
 
+    /// Removes every entry of `clause`, for a caller that knows the run did
+    /// not owe it.
+    pub(crate) fn drop_clause(&mut self, clause: Clause) {
+        self.entries.retain(|entry| entry.clause != clause);
+    }
+
     /// The texts, in raise order.
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &str> + ExactSizeIterator {
         self.entries.iter().map(|entry| entry.text.as_str())
