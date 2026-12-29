@@ -506,7 +506,8 @@ redis-cli INF.NS SET sessions MAXMEMORY 0
   death) and refuse these keys too — one budget authority per namespace.
   The budget is each cell's, and a namespace fills it: a cell keeps up to
   `MEM-BUDGET` + `MAINTAIN-SLICE` of its records in memory and lets the
-  oldest go past that. A disk under pressure ends that: from 7/8 of
+  oldest go past that. That saves reads of the drive; a bulk load pays for
+  it with a somewhat slower p99. A disk under pressure ends that: from 7/8 of
   `DISK-BUDGET`, or while a write stands refused for want of disk, a cell
   lets go of what it has flushed, so that compaction can take the files.
   Neither `maxmemory` nor `used_memory` counts these records, so plan
