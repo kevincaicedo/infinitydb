@@ -1534,10 +1534,16 @@ impl Keyspace {
     /// memory-mode stores can ever carry an evicting policy — the global
     /// hand's eligibility test stands on that invariant.
     pub fn ns_store_mut(&mut self, id: NsId) -> Option<StoreMut<'_>> {
-        let spec = self.named.get_by_id(id)?;
-        let Err(at) = self.stores.named_position(id) else {
-            return self.stores.lend(&mut self.holds, Lent::Named(id));
+        let at = match self.stores.named_position(id) {
+            // A store is built for a registered namespace and leaves with its
+            // entry (`drop_named`, the seed), so one found needs no second look.
+            Ok(at) => {
+                debug_assert!(self.named.get_by_id(id).is_some(), "a store outlived its entry");
+                return self.stores.lend_named(&mut self.holds, at);
+            }
+            Err(at) => at,
         };
+        let spec = self.named.get_by_id(id)?;
         let (policy, budget_share) = match spec.mode {
             NsMode::Memory => (
                 spec.policy.unwrap_or(self.pressure.policy),
