@@ -506,6 +506,37 @@ redis-cli INF.NS SET sessions MAXMEMORY 0
   death) and refuse these keys too — one budget authority per namespace.
 - Like `maxmemory`, a per-namespace budget divides across cells.
 
+### Durable writes that outrun the disk
+
+Every write to a durable namespace, tiered ones among them, goes to its cell's
+log through a buffer of 4 MiB (`--log-staging-mib`), which is written out while
+the next one fills. When clients write to one cell faster than the disk takes it,
+a write that finds no room waits, and its reply with it.
+
+**That wait has no bound: a known fault.** Each time there is room again, new
+writes can take it first, small ones above all, and a write that finds none goes
+behind the others that wait. So one write can wait for as long as the load lasts.
+What waits is late; it is not lost, and an answered write is not touched.
+
+More than that write can wait. What one cell sends another for its durable
+namespaces is run in order, so where the write came from a connection on another
+cell, all that this other cell sends behind it waits too, reads among it, whichever
+connection asked. Memory namespaces go on.
+
+`INFO persistence` shows it, for the cell of the connection that asks:
+`log_admission_parked` is how many wait there now, the whole queue of another cell
+counted as one, and `log_admission_parked_total` how often one had to wait. What
+helps:
+
+- **Slow the load**, or give it fewer connections or shorter pipelines, until the
+  disk keeps up.
+- **Spread it** over more keys. Each key lies on one cell, and keys that share a
+  `{hash tag}` lie on the same one.
+- **A second node** with a disk of its own, for the load or for the clients that
+  cannot wait.
+
+`FSYNC no` does not help: its writes go through the same buffer.
+
 ## Connecting
 
 Any Redis client works. For example, an interactive `redis-cli` session and

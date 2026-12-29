@@ -1169,7 +1169,9 @@ pub fn render() -> String {
     push("");
     push("Durable namespaces under log-staging pressure **pace** (the reply is");
     push("delayed while the command stays suspended) instead of erroring — every");
-    push("path, local and fabric-routed (ADR-0083 D1). Redis has no equivalent");
+    push("path, local and fabric-routed (ADR-0083 D1). That wait has no bound yet while");
+    push("other writes keep the buffer full ([deployment](deployment.md), *Durable writes");
+    push("that outrun the disk*). Redis has no equivalent");
     push("surface (no durable log). Mainstream Redis clients do not auto-retry");
     push("`-BUSY`, which is why refusal is not the design response to pressure;");
     push("the remaining typed `-BUSY` emitters are the document exact late");

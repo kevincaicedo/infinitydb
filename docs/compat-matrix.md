@@ -348,7 +348,9 @@ What every `JSON.*` command shares; it makes each with a path `partial` at least
 
 Durable namespaces under log-staging pressure **pace** (the reply is
 delayed while the command stays suspended) instead of erroring — every
-path, local and fabric-routed (ADR-0083 D1). Redis has no equivalent
+path, local and fabric-routed (ADR-0083 D1). That wait has no bound yet while
+other writes keep the buffer full ([deployment](deployment.md), *Durable writes
+that outrun the disk*). Redis has no equivalent
 surface (no durable log). Mainstream Redis clients do not auto-retry
 `-BUSY`, which is why refusal is not the design response to pressure;
 the remaining typed `-BUSY` emitters are the document exact late
