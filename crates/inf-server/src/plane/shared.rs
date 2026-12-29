@@ -327,7 +327,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             }
         }
         #[cfg(feature = "doc")]
-        self.node.doc_log_admission.set(None);
+        if let Some(admission) = self.node.doc_log_admission.take()
+            && admission.passed > 0
+            && let Some(cell) = self.durable.borrow().as_ref()
+        {
+            cell.allowance.let_in(admission.passed);
+        }
         #[cfg(feature = "doc")]
         if self.observe_stream(origin, scope, argv, now) {
             return cx.close_requested.get();
@@ -807,19 +812,18 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         // Per-key reserve mirrors `stage_durable_effects` by effect class
         // (M4.5-S27, ADR-0083 D2). `stage()` treats a post-admission refusal
         // as an invariant violation, so the estimate must bound the staged
-        // bytes; the read-modify default below does not for `INCRBYFLOAT`,
-        // whose stored text can be longer than the current image and its
-        // arguments (`1e308` stores 309 bytes). Classes whose post-image
-        // provably excludes the current image must not charge it: with the old
-        // blanket `+image`, a DEL of a near-capacity value could never be
-        // admitted (a park livelock), and a replace-SET was double-billed.
+        // bytes. Classes whose post-image provably excludes the current image
+        // must not charge it: with the old blanket `+image`, a DEL of a
+        // near-capacity value could never be admitted (a park livelock), and a
+        // replace-SET was double-billed.
         for key in extract_keys_slices(meta, argv) {
             let per_key = match meta.id {
                 // Delete effect only: `Delete { ns, key }` (+96 framing).
                 CommandId::Del | CommandId::Unlink | CommandId::Getdel => key.len() + 96,
-                // Replace class: the post-image is the new value, already
-                // counted in `arg_reserve`; the second key term covers the
-                // optional `ExpireAt` rider record.
+                // Replace class: a position stages the value its command
+                // carried there or none, and that is in `arg_reserve`
+                // already; the second key term covers the optional `ExpireAt`
+                // rider record.
                 CommandId::Set
                 | CommandId::Setnx
                 | CommandId::Setex
@@ -842,11 +846,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
                 }
                 // Read-modify default (APPEND, INCR-family, COPY, expiry
                 // rewrites, doc writes): charges the current image and the
-                // arguments, which the stored text of an `INCRBYFLOAT` result
-                // can exceed (`1e308` stores 309 bytes).
+                // arguments, and for a value the owner computes the longest
+                // text of a number, which neither bounds (`1e308` stores 309
+                // bytes).
                 _ => {
                     let image = store.and_then(|s| s.log_image_bytes(key, now)).unwrap_or(0);
-                    key.len() + 96 + image
+                    let computed = meta.value == ValueSpec::Computed;
+                    let text = if computed { inf_wire::F64_DISPLAY_MAX } else { 0 };
+                    key.len() + 96 + image.max(text)
                 }
             };
             est = est.saturating_add(per_key);
@@ -880,7 +887,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     /// per written key, the post-image (+ `ExpireAt` when a deadline is
     /// set) or a `Delete` — the one hook covering every string/key/expiry
     /// command, error reply or not for the commands that can partially
-    /// apply. Returns the last staged seq (the `always` gate key).
+    /// apply. A position of a command that stores an argument whole stages
+    /// that argument or nothing: a key a refused condition or an error left as
+    /// it was, or one a later position wrote again, holds a value this
+    /// position did not write and its admission did not charge. Returns the
+    /// last staged seq (the `always` gate key), `None` when nothing is staged.
     pub(super) fn stage_durable_effects(
         &self,
         ns: NsId,
@@ -980,8 +991,19 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         }
 
         let keys = extract_keys_slices(meta, argv);
-        for key in &keys {
-            match store.log_full_image(key, now) {
+        for (nth, key) in keys.iter().enumerate() {
+            let carried = match meta.value.carried(nth, argv) {
+                // Canary: a position stages whatever its key holds.
+                _ if cfg!(inf_canary_stage_value_not_carried) => None,
+                Carried::Value(value) => Some(value.len()),
+                Carried::Missing => continue,
+                Carried::Derived => None,
+            };
+            match store.log_full_image(key, carried, now) {
+                Some(LogFullImage::NotCarried) => {}
+                // Canary: what a command carried and wrote is not logged.
+                Some(LogFullImage::String(_))
+                    if cfg!(inf_canary_stage_carried_lost) && carried.is_some() => {}
                 #[cfg(feature = "doc")]
                 Some(LogFullImage::JsonDoc(JsonLogDecision::Full {
                     lineage,
@@ -1182,10 +1204,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         let admission = cell.admit(est);
         #[cfg(feature = "doc")]
         if crate::json::is_json_write(meta.id) {
-            let verdict = self.settle_admission(doc_admission(cell, admission));
+            let late = admission == LogAdmission::Oversized;
+            let key_len = || extract_keys_slices(meta, argv).first().map_or(0, |key| key.len());
+            let verdict = self.settle_admission(doc_admission(cell, admission, key_len));
             if let DurableAdmission::Admit = verdict {
                 let (budget, record_max) = cell.staging_limits();
-                self.node.doc_log_admission.set(Some(DocLogAdmission { budget, record_max }));
+                let admission = DocLogAdmission { budget, record_max, late, passed: 0 };
+                self.node.doc_log_admission.set(Some(admission));
             }
             return verdict;
         }
@@ -1214,13 +1239,18 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
 /// A document write's answer. Its estimate is four times conservative, so one
 /// above an empty ring goes on to the exact late checks (`json.rs`, the
 /// record's and the budget's with the real encoded bytes); those read the
-/// ring alone, so the space is judged here, for no bytes.
+/// ring alone, so the space is judged here, for the one record that meets no
+/// late check: the key's `Delete`.
 #[cfg(feature = "doc")]
-fn doc_admission<F: SegmentFs>(cell: &DurableCell<F>, admission: LogAdmission) -> LogAdmission {
+fn doc_admission<F: SegmentFs>(
+    cell: &DurableCell<F>,
+    admission: LogAdmission,
+    key_len: impl FnOnce() -> usize,
+) -> LogAdmission {
     match admission {
         // Canary: a document above the ring's estimate skips the space.
         LogAdmission::Oversized if cfg!(inf_canary_log_doc_skips_space) => LogAdmission::Fits,
-        LogAdmission::Oversized => cell.admit(0),
+        LogAdmission::Oversized => cell.admit(key_len() + 96),
         LogAdmission::Full | LogAdmission::NoSpace | LogAdmission::Fits => admission,
     }
 }

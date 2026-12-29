@@ -4217,6 +4217,15 @@ ordered_rows=(
   # stage in the first poll after its footer's push.
   "inf_canary_stage_past_footer crate-test inf-sim lib everysec_an_image_is_named_once_the_durable_log_completes_it captured past durable"
   "inf_canary_stage_past_footer crate-test inf-sim lib everysec_a_loaded_index_is_its_tables captured past durable"
+  # A position stages the value its command carried there or nothing (ADR-0098 D4), which is what
+  # its admission charged. Planted, it stages whatever the key holds: a refused `NX` its old
+  # value, a key named twice its last value at each place, and the cell's allowance is passed.
+  # Beside it, the other half: planted, a value a command carried and wrote is not staged, and a
+  # restart does not give it back.
+  "inf_canary_stage_carried_lost crate-test inf-sim lib every_write_of_the_registry_recovers_what_it_left write-not-recovered"
+  "inf_canary_stage_value_not_carried crate-test inf-sim lib a_refused_nx_stages_nothing_of_the_old_value staged past its admission"
+  "inf_canary_stage_value_not_carried crate-test inf-sim lib a_key_named_many_times_is_staged_as_it_was_carried staged past its admission"
+  "inf_canary_stage_value_not_carried crate-test inf-sim lib a_key_with_no_value_beside_it_stages_nothing staged past its admission"
   # Only a published stage applies (ADR-0223 D5, I8): a stage whose record was not written is
   # dropped at the commit-half. Planted, the commit-half applies an unpublished image stage.
   "inf_canary_stage_without_publish crate-test inf-store test:index_prospect a_stage_whose_record_is_not_written_applies_nothing an unpublished stage applies nothing"

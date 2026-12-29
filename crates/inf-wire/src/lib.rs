@@ -32,9 +32,9 @@ pub use command::table::{
     WhenUnavailable, check_rows, resolve, resolve_name, rows,
 };
 pub use command::{
-    COMMANDS, CmdFlags, CommandId, CommandMeta, FixedShape, KeyIter, KeySpec, KeyspaceScope,
-    ReadSpec, ReplyClass, ValueSpec, arity_ok, check_legacy_rows, extract_keys, key_spec,
-    keyspace_scope, lookup,
+    COMMANDS, Carried, CmdFlags, CommandId, CommandMeta, FixedShape, KeyIter, KeySpec,
+    KeyspaceScope, ReadSpec, ReplyClass, ValueSpec, arity_ok, check_legacy_rows, extract_keys,
+    key_spec, keyspace_scope, lookup,
 };
 #[cfg(fuzzing)]
 pub use parser::fuzz_count_line;
@@ -44,9 +44,9 @@ pub use parser::{
 };
 pub use refusal::{Domain, Refusal};
 pub use writer::{
-    Columns, ErrorPassthrough, InlineText, OpenReply, OwnedReply, Protocol, REPLY_BLOCK_BYTES,
-    ReplyBlocks, ReplyBuf, ReplyMark, ReplyOutcome, ReplyStream, RespWriter, SuccessView,
-    ZeroByteReply,
+    Columns, ErrorPassthrough, F64_DISPLAY_MAX, InlineText, OpenReply, OwnedReply, Protocol,
+    REPLY_BLOCK_BYTES, ReplyBlocks, ReplyBuf, ReplyMark, ReplyOutcome, ReplyStream, RespWriter,
+    SuccessView, ZeroByteReply,
 };
 
 #[cfg(test)]

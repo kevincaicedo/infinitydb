@@ -3068,6 +3068,49 @@ fn durable_mset_midway_failure_stages_on_the_fabric_path() {
     receipt::verified("mset_midway_oom", "staged-prefix");
 }
 
+/// One key named at several positions: each stages the value the command
+/// carried there or none, and the last one applied is what recovery finds. A
+/// whole `MSET` of 511 positions, whose last value alone is long (staged at
+/// every position it passed the staging buffer and ended the node), and one
+/// that an error stops after its first pair.
+#[test]
+fn a_durable_key_named_twice_recovers_the_last_value_applied() {
+    let dir = temp_data_dir("mset-one-key");
+    let node = Node::start_durable_with_faults(
+        1,
+        &dir,
+        vec![(inf_server::fault::MSET_MIDWAY_OOM, inf_foundation::fault::FaultSpec::Nth(511))],
+    );
+    let mut c = node.connect();
+    c.set_read_timeout(Some(hang::HANG)).expect("timeout");
+    c.write_all(&cmd(&[b"INF.NS", b"CREATE", b"pay", b"MODE", b"durable", b"FSYNC", b"always"]))
+        .expect("write");
+    read_exactly(&mut c, b"+OK\r\n");
+    c.write_all(&cmd(&[b"INF.NS", b"USE", b"pay"])).expect("write");
+    read_exactly(&mut c, b"+OK\r\n");
+    let last = [b'z'; 8_300];
+    let mut mset: Vec<&[u8]> = vec![b"MSET"];
+    mset.extend((0..510).flat_map(|_| [&b"many"[..], b"x"]));
+    mset.extend([&b"many"[..], &last]);
+    c.write_all(&cmd(&mset)).expect("write");
+    read_exactly(&mut c, b"+OK\r\n");
+    // The 511th draw of the point: this command's second pair.
+    c.write_all(&cmd(&[b"MSET", b"twice", b"aa", b"twice", b"b"])).expect("write");
+    read_exactly(&mut c, b"-OOM command not allowed when used memory > 'maxmemory'.\r\n");
+    drop(c);
+    node.stop();
+
+    let node = Node::start_durable(1, &dir);
+    let mut c = connect_use(&node, b"pay");
+    c.write_all(&cmd(&[b"GET", b"many"])).expect("write");
+    read_exactly(&mut c, &[&b"$8300\r\n"[..], &last, b"\r\n"].concat());
+    c.write_all(&cmd(&[b"GET", b"twice"])).expect("write");
+    read_exactly(&mut c, b"$2\r\naa\r\n");
+    drop(c);
+    node.stop();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Review of 2026-08-30, F-L17-15 (ADR-0120): a named-namespace command
 /// whose keys share one **remote** owner ships whole whatever its width —
 /// the fabric's apply bound follows the client parser (1024 slices), so

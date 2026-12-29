@@ -354,7 +354,11 @@ surface (no durable log). Mainstream Redis clients do not auto-retry
 the remaining typed `-BUSY` emitters are the document exact late
 admission and the tiered cold-read queue cap, both counted
 (`log_admission_busy`) and expected ≈ 0 — a climbing rate is a finding,
-not designed behaviour. One more is a tiered command's: when other clients
+not designed behaviour. The first of them judges an edit in place too: a
+`JSON.NUMINCRBY`, `JSON.NUMMULTBY` or `JSON.TOGGLE` of a document whose image
+is within some 300 bytes of the staging bound below (1,500 under the longest
+key, and four more for each byte of its path) can answer it while other writes
+wait in the buffer. One more is a tiered command's: when other clients
 or compaction move its key's record inside every wait of it, past 32 restarts
 it answers `BUSY the key kept changing under this command's cold reads —
 retry`, with nothing of that key changed. More than 32 clients that rewrite

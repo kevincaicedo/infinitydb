@@ -303,6 +303,9 @@ pub enum LogFullImage<'a> {
     String(PostImage<'a>),
     #[cfg(feature = "doc")]
     JsonDoc(crate::doc::JsonLogDecision),
+    /// The key holds another value than the one the command carried for it:
+    /// what wrote that one staged it.
+    NotCarried,
 }
 
 /// `EXPIRE` condition flags (NX/XX/GT/LT).
@@ -1251,16 +1254,29 @@ impl StoreMut<'_> {
 
     /// Resolve and materialize the post-command full image once. Document
     /// cadence resets as part of consuming this image for the log.
-    pub fn log_full_image(&mut self, key: &[u8], now: Nanos) -> Option<LogFullImage<'_>> {
+    ///
+    /// `carried` is the length of the value the command carried for the key,
+    /// of a command that stores one whole: a string is stored as it came, so a
+    /// value of another length, or a document, is
+    /// [`LogFullImage::NotCarried`], and its bytes are never read.
+    pub fn log_full_image(
+        &mut self,
+        key: &[u8],
+        carried: Option<usize>,
+        now: Nanos,
+    ) -> Option<LogFullImage<'_>> {
         let hash = self.hash_key(key);
         let arena = &self.store.arena;
         let addr = self.store.index.find(hash, |addr| record_at(arena, addr).key() == key)?;
-        let (_encoded_len, kind, expired) = {
+        let (_encoded_len, kind, expired, stored) = {
             let view = record_at(&self.store.arena, addr);
-            (view.encoded_len(), view.type_tag(), view.is_expired(now))
+            (view.encoded_len(), view.type_tag(), view.is_expired(now), view.value().len())
         };
         if expired {
             return None;
+        }
+        if carried.is_some_and(|carried| kind != TypeTag::String || stored != carried) {
+            return Some(LogFullImage::NotCarried);
         }
         match kind {
             TypeTag::String => {

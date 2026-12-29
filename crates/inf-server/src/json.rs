@@ -47,7 +47,7 @@ use inf_store::{
 use inf_wire::{CommandId, Domain, FixedShape, Protocol, Refusal, RespWriter};
 use path::{CommandPaths, EditLog, JsonPath};
 
-use crate::exec::{Argv, ConnCx, NodeInfo, parse_i64};
+use crate::exec::{Argv, ConnCx, DocLogAdmission, NodeInfo, parse_i64};
 use crate::plane::WholeOpen;
 pub(crate) use reply::REPLY_TOO_LARGE;
 use reply::{
@@ -183,6 +183,8 @@ fn durable_full_fits(cx: &ConnCx, key: &[u8], idoc: &[u8]) -> Result<(), ReplyEr
         cx.node.log_admission_busy.set(cx.node.log_admission_busy.get() + 1);
         return Err(ReplyError::Line(crate::durable::STAGING_BUSY_ERROR));
     }
+    let passed = full.saturating_add(expiry);
+    cx.node.doc_log_admission.set(Some(DocLogAdmission { passed, ..admission }));
     Ok(())
 }
 
@@ -307,15 +309,19 @@ fn capture_probed(cx: &ConnCx, program: &JsonPath, op: &ApplyOp<'_>) {
 }
 
 /// The scalar patch lane (ADR-0043 D1) over a plain program; a filter path
-/// takes the general apply, as an `Unsupported` probe does.
+/// takes the general apply, as an `Unsupported` probe does. So does an edit
+/// whose estimate bounds nothing: the lane patches before any late check, and
+/// its document may be due to be staged whole.
 fn scalar_probe(
+    cx: &ConnCx,
     store: &mut StoreMut<'_>,
     key: &[u8],
     program: &JsonPath,
     op: &ApplyOp<'_>,
     now: Nanos,
 ) -> Result<Option<JsonScalarPatch>, OpError> {
-    match program.plain() {
+    let late = cx.node.doc_log_admission.get().is_some_and(|admission| admission.late);
+    match program.plain().filter(|_| !late) {
         Some(program) => store.json_patch_scalar(key, program, op, now),
         None => Ok(Some(JsonScalarPatch::Unsupported(inf_doc::Unapplied::not_probed()))),
     }
@@ -981,7 +987,7 @@ fn num_op(
         FixedReservation::Refused(settled) => return settled,
     };
     let legacy = program.is_legacy();
-    let unapplied = match scalar_probe(store, key, &program, &op, now) {
+    let unapplied = match scalar_probe(cx, store, key, &program, &op, now) {
         Ok(Some(JsonScalarPatch::Number(number))) => {
             capture_probed(cx, &program, &op);
             return fixed.write(FixedValue::Number { legacy, number });
@@ -1222,7 +1228,7 @@ fn toggle(
         FixedReservation::Refused(settled) => return settled,
     };
     let legacy = program.is_legacy();
-    let unapplied = match scalar_probe(store, key, &program, &op, now) {
+    let unapplied = match scalar_probe(cx, store, key, &program, &op, now) {
         Ok(Some(JsonScalarPatch::Toggled(value))) => {
             capture_probed(cx, &program, &op);
             return fixed.write(FixedValue::Toggled { legacy, value });
@@ -2220,7 +2226,12 @@ mod tests {
             ns: crate::exec::ConnNamespace::Named(inf_store::NsId(16)),
             ..ConnCx::try_default().expect("fixture cache allocation")
         };
-        cx.node.doc_log_admission.set(Some(crate::exec::DocLogAdmission { budget, record_max }));
+        cx.node.doc_log_admission.set(Some(DocLogAdmission {
+            budget,
+            record_max,
+            late: false,
+            passed: 0,
+        }));
         cx
     }
 

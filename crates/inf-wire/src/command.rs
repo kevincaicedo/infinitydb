@@ -256,6 +256,32 @@ impl ValueSpec {
             ValueSpec::Suffix(_) | ValueSpec::Patch(_) => false,
         }
     }
+
+    /// What `argv` carries for its key position `nth` (from 0).
+    pub fn carried<'a>(self, nth: usize, argv: &[&'a [u8]]) -> Carried<'a> {
+        let at = match self {
+            ValueSpec::Whole(at) => usize::from(at),
+            ValueSpec::EachPair => nth.saturating_mul(2).saturating_add(2),
+            ValueSpec::None | ValueSpec::Computed | ValueSpec::Suffix(_) | ValueSpec::Patch(_) => {
+                return Carried::Derived;
+            }
+        };
+        argv.get(at).map_or(Carried::Missing, |value| Carried::Value(value))
+    }
+}
+
+/// What a command carries for one of its key positions
+/// ([`ValueSpec::carried`]).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Carried<'a> {
+    /// The value the key holds, whole, once the position is written.
+    Value(&'a [u8]),
+    /// The place beside the key is empty (`MSET a x b`): the command is
+    /// refused for it before it writes any key.
+    Missing,
+    /// The command stores no argument whole: what the key holds after it is
+    /// its owner's work, of any length.
+    Derived,
 }
 
 /// Whether a command's reply or new value comes from the bytes its key holds
