@@ -1989,9 +1989,10 @@ ordered_rows=(
   "inf_canary_fetch_reply_off_record crate-test inf-fabric lib a_fetch_reply_is_one_record_at_its_position_under_a_closed_end right: Err(FetchOffRecord)"
   # A frame that a client waits for is written at once, also where its plan says nothing of it
   # (ADR-0277 D3). Planted, the fill hold does not ask: for a sync that waits for the flush
-  # that is out, and an `always` write waits for fill; for the closed window of the writers
-  # with extents, and they do.
+  # that is out, and an `always` write waits for fill; for a writer the staging buffer had no
+  # room for, and it does; for the closed window of the writers with extents, and they do.
   "inf_canary_fill_holds_a_due_frame crate-test inf-sim lib durable::fill_hold::a_frame_an_always_write_waits_for_is_not_held_for_fill awaited-frame-held"
+  "inf_canary_fill_holds_a_full_buffer crate-test inf-sim lib durable::fill_hold::a_frame_a_writer_waits_to_drain_is_not_held_for_fill full-buffer-held"
   "inf_canary_fill_holds_an_extent_window crate-test inf-sim lib durable::fill_hold::a_frame_large_values_wait_for_is_not_held_for_fill extent-window-held"
   # A JSONPath filter's verdict is the predicate VM's, every test's work on the command's
   # meter, and no persisted program holds the filter op (ADR-0246 D1, D3). Planted: a second

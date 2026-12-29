@@ -1471,11 +1471,13 @@ impl<F: SegmentFs> DurableCell<F> {
 
     /// Whether a client waits for the staged frame where its plan does not
     /// say so (ADR-0277 D3): an owed sync, whose barrier may wait for the
-    /// flush that is out, or the window of the writers with extents, which
-    /// opens once this frame seals.
+    /// flush that is out; a writer the staging buffer had no room for, which
+    /// waits until a frame has drained; or the window of the writers with
+    /// extents, which opens once this frame seals.
     fn frame_awaited(&self) -> bool {
         // Canaries: the hold does not ask for the one named.
         (self.commit.sync_due() && !cfg!(inf_canary_fill_holds_a_due_frame))
+            || (!self.drained.is_idle() && !cfg!(inf_canary_fill_holds_a_full_buffer))
             || (self.extent_waiters.closed() && !cfg!(inf_canary_fill_holds_an_extent_window))
     }
 

@@ -1,7 +1,8 @@
 //! The fill hold beside a client that waits for the frame (ADR-0277 D3), on
 //! both segment layouts: an `always` write whose sync must wait for the flush
-//! that is out, so that the frame's own plan carries no barrier; and a writer
-//! of a large value, let in once the frame has sealed.
+//! that is out, so that the frame's own plan carries no barrier; a write the
+//! staging buffer has no room for until the frame has drained; and a writer of
+//! a value with an extent of its own, let in once the frame has sealed.
 
 use inf_foundation::time::Nanos;
 use inf_log::SegmentIoMode;
@@ -162,4 +163,37 @@ fn a_large_value_beside_the_hold(io_mode: SegmentIoMode) {
 fn a_frame_large_values_wait_for_is_not_held_for_fill() {
     a_large_value_beside_the_hold(SegmentIoMode::Direct);
     a_large_value_beside_the_hold(SegmentIoMode::Buffered);
+}
+
+/// A held frame leaves too little of the staging buffer for the next write, which parks until a
+/// frame has drained. Oracle: the held frame is written at once (`full-buffer-held`).
+/// Engagement: the first frame was held (`hold-unengaged`), and the write parked, since it was
+/// not appended with it (`write-unparked`).
+fn a_write_past_the_room_left(io_mode: SegmentIoMode) {
+    let mut quiet = boot(io_mode);
+    let mut tick = client(&mut quiet, b"tick", b"everysec", &[]);
+    let held = append(&mut quiet, &mut tick, 8 << 10);
+    assert_eq!(held.fill_hold_open, 1, "VACUOUS hold-unengaged: no everysec frame is held");
+    let len = usize::try_from(held.staging_capacity_bytes).expect("fits usize") - (4 << 10);
+    tick.send(&mut quiet.node, &[b"SET", b"k", &vec![b'v'; len]]);
+    step_until(&mut quiet, "write-unparked", |_, now| {
+        now.admission_parked_total > held.admission_parked_total
+    });
+    for _ in 0..SETTLE_STEPS {
+        quiet.step();
+    }
+    let now = stats(&quiet);
+    assert!(
+        now.frames_queued > held.frames_queued,
+        "full-buffer-held: the frame a parked write waits for is held for fill"
+    );
+    step_until(&mut quiet, "write-unappended", |_, now| {
+        now.records_appended > held.records_appended
+    });
+}
+
+#[test]
+fn a_frame_a_writer_waits_to_drain_is_not_held_for_fill() {
+    a_write_past_the_room_left(SegmentIoMode::Direct);
+    a_write_past_the_room_left(SegmentIoMode::Buffered);
 }
