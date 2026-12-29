@@ -5,7 +5,7 @@
 
 use inf_doc::MatchValue;
 use inf_doc::limits::PATH_WALK_ENTRIES_MAX;
-use inf_doc::path::{EntryMeter, EvalError, EvalLimits, eval};
+use inf_doc::path::{EntryMeter, EvalError, EvalLimits};
 
 use super::attach::Measured;
 use super::{BRACKET_ENTRY_CAP, IdxMaintRefusal, StopCause};
@@ -364,7 +364,7 @@ pub(crate) fn eval_keys(
                 None => Ok(()),
             };
         }
-        let evaluation = eval(path.program(), root, limits, meter)?;
+        let evaluation = path.eval(root, limits, meter)?;
         evaluation.values().iter().try_for_each(|&value| take(value, meter))
     })
 }
