@@ -1854,6 +1854,7 @@ ordered_rows=(
   # A document's rows leave its trees with it, at an expiry, an eviction or a delete. Planted, a
   # death keeps every second row, which no bracket's plant reaches.
   "inf_canary_death_skips_delete m45-index-equiv equiv-tree: --sweep 96 --seed 0xD5EE0000"
+  "inf_canary_death_skips_delete m45-ambient amb-tree: --sweep 96 --seed 0xD5EE0000"
   # A death takes its rows and leaves every tree served. Planted, it stops them all, and the
   # walk that follows rebuilds each right: no comparison of trees reads the loss.
   "inf_canary_death_stops_trees m45-index-equiv equiv-rebuilt: --sweep 96 --seed 0xD5EE0000"
@@ -2402,7 +2403,6 @@ ordered_rows=(
   "inf_canary_maint_skips_delete m45-ddl-cut tree-truth: --sweep 96 --seed 0xD5EE0000"
   "inf_canary_maint_skips_delete m45-index-equiv equiv-tree: --sweep 96 --seed 0xD5EE0000"
   "inf_canary_maint_skips_delete m45-ambient amb-cause: --sweep 96 --seed 0xD5EE0000"
-  "inf_canary_maint_skips_delete m45-ambient amb-tree: --sweep 96 --seed 0xD5EE0000"
   # The list ends at the durable watermark's segment (ADR-0221 D5). Planted, it runs through
   # the active one, whose name a cut can take.
   "inf_canary_manifest_lists_active crate-test inf-sim lib a_manifest_lists_the_durable_log the boot refused the list"
