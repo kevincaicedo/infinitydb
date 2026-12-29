@@ -2594,18 +2594,9 @@ impl CellStores {
             Lent::Db(_) | Lent::Cell => None,
             Lent::Named(id) => {
                 let at = self.named_position(id).ok()?;
-                self.lend_named(holds, at)
+                self.lend_position(holds, self.dbs.len() + at)
             }
         }
-    }
-
-    /// Lend the named store at `at`, its place in id order.
-    pub(crate) fn lend_named<'a>(
-        &'a mut self,
-        holds: &'a mut CellHolds,
-        at: usize,
-    ) -> Option<StoreMut<'a>> {
-        self.lend_position(holds, self.dbs.len() + at)
     }
 
     /// Lend the cell with no store: every store is another, reachable only
