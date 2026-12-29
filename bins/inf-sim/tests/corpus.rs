@@ -3,6 +3,7 @@
 //! at full scenario size via the CLI.
 
 use inf_sim::index_ddl::equiv::run_equiv_single;
+use inf_sim::ql_dst::run_ambient_single;
 use inf_sim::{
     BackfillScenario, BootStormScenario, CombinedScenario, DurableScenario, RecoveryScenario,
     Scenario, SidecarScenario, TieredScenario, run_backfill_scenario, run_boot_storm_scenario,
@@ -142,6 +143,16 @@ fn corpus_seeds_replay_green() {
             );
             landed.push(report.tally.landed);
             doors.push(report.tally.doors);
+            ran += 1;
+            continue;
+        }
+        if name == "m45-ambient" {
+            let report = run_ambient_single(seed);
+            assert!(
+                report.ql.ok(),
+                "corpus seed {line} regressed: violations={:?}",
+                report.ql.violations
+            );
             ran += 1;
             continue;
         }

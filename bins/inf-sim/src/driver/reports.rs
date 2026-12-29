@@ -218,7 +218,6 @@ macro_rules! hashed {
 }
 
 hashed!(
-    AmbientReport,
     CapacityReport,
     SteelReport,
     BackfillReport,
@@ -238,3 +237,27 @@ hashed!(
     ColdStormReport,
     BootStormReport,
 );
+
+impl SeedReport for AmbientReport {
+    type Readings = ();
+
+    fn trace_hash(&self) -> u64 {
+        self.ql.trace_hash
+    }
+    fn state_hash(&self) -> u64 {
+        self.ql.state_hash
+    }
+    fn verdict(&self) -> Verdict {
+        self.ql.verdict()
+    }
+    fn violations(&self) -> &Violations {
+        &self.ql.violations
+    }
+    fn trace(&self) -> Option<&[u8]> {
+        None
+    }
+    fn sim_seconds(&self) -> Option<SimSeconds> {
+        None
+    }
+    fn readings(&self) {}
+}

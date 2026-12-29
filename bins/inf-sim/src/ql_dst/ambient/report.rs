@@ -2,44 +2,93 @@
 
 use std::collections::BTreeMap;
 
-use super::points::{Command, POINTS, Strikes};
-use crate::driver::Violations;
+use super::points::{Command, POINTS};
 
 /// Seeds of a shard past which each point must have struck, and under each of
 /// its commands: the rarest strikes about one life in five, so a shard of 100
 /// misses it about once in 10⁹.
 const SHARD_SEEDS_JUDGED: u64 = 100;
 
+/// What a life met beside its strikes: how its storms ended, and what its
+/// checks read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub(super) ended_budget: u64,
+    pub(super) ended_cut: u64,
+    pub(super) ended_stop: u64,
+    pub(super) boots_refused: u64,
+    /// Strikes that fell while a node booted.
+    boot_strikes: u64,
+    /// Pages served in a round a fault had struck.
+    pub(super) pages_struck: u64,
+    /// Trees compared, and those that had met a refused write since their
+    /// last walk.
+    pub(super) trees: u64,
+    pub(super) trees_struck: u64,
+    /// Parked indexes an operator rebuilt.
+    pub(super) repaired: u64,
+}
+
+impl Counts {
+    fn rows(&self) -> [(&'static str, u64); 9] {
+        [
+            count!(self.ended_budget),
+            count!(self.ended_cut),
+            count!(self.ended_stop),
+            count!(self.boots_refused),
+            count!(self.boot_strikes),
+            count!(self.pages_struck),
+            count!(self.trees),
+            count!(self.trees_struck),
+            count!(self.repaired),
+        ]
+    }
+
+    fn absorb(&mut self, other: &Counts) {
+        self.ended_budget += other.ended_budget;
+        self.ended_cut += other.ended_cut;
+        self.ended_stop += other.ended_stop;
+        self.boots_refused += other.boots_refused;
+        self.boot_strikes += other.boot_strikes;
+        self.pages_struck += other.pages_struck;
+        self.trees += other.trees;
+        self.trees_struck += other.trees_struck;
+        self.repaired += other.repaired;
+    }
+
+    fn line(&self) -> String {
+        self.rows().map(|(name, count)| format!("{name}={count}")).join(" ")
+    }
+}
+
 /// One life's report.
 #[derive(Debug, Default)]
 pub struct AmbientReport {
-    pub seed: u64,
-    pub cells: u16,
-    pub violations: Violations,
+    pub ql: super::QlReport,
+    pub(super) counts: Counts,
     /// Each point's strikes, in the table's order.
     pub(super) total: Vec<u64>,
     pub(super) under: Vec<BTreeMap<Command, u64>>,
-    pub scheduler_steps: u64,
-    pub trace_hash: u64,
-    pub state_hash: u64,
+    /// The last round's strikes, each at its step.
+    last: Vec<(u64, &'static str)>,
 }
 
 impl AmbientReport {
-    #[must_use]
-    pub fn ok(&self) -> bool {
-        self.violations.is_empty()
+    /// A life that ended before its first storm.
+    pub(super) fn unarmed(ql: super::QlReport) -> AmbientReport {
+        AmbientReport { ql, ..AmbientReport::default() }
     }
 
-    pub(super) fn of(ql: super::QlReport, strikes: &Strikes) -> AmbientReport {
+    pub(super) fn of(ql: super::QlReport, rig: super::Rig) -> AmbientReport {
+        let strikes = &rig.watch.strikes;
+        let (total, under) = (strikes.total.clone(), strikes.under.clone());
+        let boot_strikes = under.iter().filter_map(|under| under.get(&Command::Boot)).sum();
         AmbientReport {
-            seed: ql.seed,
-            cells: ql.cells,
-            violations: ql.violations,
-            total: strikes.total.clone(),
-            under: strikes.under.clone(),
-            scheduler_steps: ql.scheduler_steps,
-            trace_hash: ql.trace_hash,
-            state_hash: ql.state_hash,
+            ql,
+            counts: Counts { boot_strikes, ..rig.counts },
+            total,
+            under,
+            last: strikes.listed(),
         }
     }
 }
@@ -52,6 +101,7 @@ pub struct AmbientFold {
     lives: Vec<u64>,
     total: Vec<u64>,
     under: Vec<BTreeMap<Command, u64>>,
+    counts: Counts,
     steps_max: u64,
 }
 
@@ -72,7 +122,8 @@ impl crate::driver::Fold for AmbientFold {
 
     fn absorb(&mut self, report: &AmbientReport) {
         self.seeds += 1;
-        self.steps_max = self.steps_max.max(report.scheduler_steps);
+        self.steps_max = self.steps_max.max(report.ql.scheduler_steps);
+        self.counts.absorb(&report.counts);
         self.lives.resize(POINTS.len(), 0);
         self.total.resize(POINTS.len(), 0);
         self.under.resize(POINTS.len(), BTreeMap::new());
@@ -89,19 +140,23 @@ impl crate::driver::Fold for AmbientFold {
 
     fn coverage(&self) -> String {
         let (seeds, most) = (self.seeds, self.steps_max);
-        format!("{seeds} seeds, most steps a life {most}, strikes/lives {}", self.strikes())
+        let (counts, strikes) = (self.counts.line(), self.strikes());
+        format!("{seeds} seeds, most steps a life {most}, {counts}, strikes/lives {strikes}")
     }
 
     fn manifest_tail(&self) -> String {
-        format!("{} steps_max={}", self.strikes(), self.steps_max)
+        format!("{} {} steps_max={}", self.counts.line(), self.strikes(), self.steps_max)
     }
 
-    /// A point that never struck, or never under one of its commands.
+    /// A point that never struck, or never under one of its commands; and a
+    /// count no life met.
     fn shard_end_clauses(&self) -> Vec<String> {
         if self.seeds < SHARD_SEEDS_JUDGED {
             return Vec::new();
         }
-        let mut owed = Vec::new();
+        let unmet = self.counts.rows().into_iter().filter(|&(_, count)| count == 0);
+        let of = |(name, _)| format!("VACUOUS {name}: none in {} seeds", self.seeds);
+        let mut owed: Vec<String> = unmet.map(of).collect();
         for (at, point) in POINTS.iter().enumerate() {
             if self.total.get(at).is_none_or(|&strikes| strikes == 0) {
                 owed.push(format!("VACUOUS {}: no strike in {} seeds", point.name, self.seeds));
@@ -122,6 +177,12 @@ const NAME: &str = "m45-ambient";
 /// The sweep's cell counts, drawn by seed.
 const SWEEP_CELLS: [u16; 2] = [2, 4];
 
+/// The life of `seed`, at the cells it draws: the sweep's and the corpus's.
+#[must_use]
+pub fn run_ambient_single(seed: u64) -> AmbientReport {
+    super::run(seed, SWEEP_CELLS[(seed % SWEEP_CELLS.len() as u64) as usize])
+}
+
 /// The CLI's arm: a single life, or a sweep whose shard judges the strikes.
 pub(in crate::ql_dst) fn run_cli(
     seed: u64,
@@ -129,9 +190,9 @@ pub(in crate::ql_dst) fn run_cli(
     sweep: Option<&crate::driver::Sweep>,
     cells: Option<u16>,
 ) -> crate::driver::Exit {
-    let run_one = |seed: u64| {
-        let drawn = SWEEP_CELLS[(seed % SWEEP_CELLS.len() as u64) as usize];
-        super::run(seed, cells.unwrap_or(drawn))
+    let run_one = |seed: u64| match cells {
+        Some(cells) => super::run(seed, cells),
+        None => run_ambient_single(seed),
     };
     if let Some(sweep) = sweep {
         return crate::driver::run_sweep(NAME, sweep, AmbientFold::default(), run_one);
@@ -140,13 +201,15 @@ pub(in crate::ql_dst) fn run_cli(
         let mut fold = AmbientFold::default();
         crate::driver::Fold::absorb(&mut fold, report);
         println!(
-            "inf-sim: scenario {NAME} seed {seed:#x}: {} cells, strikes {}, {} steps, hash \
+            "inf-sim: scenario {NAME} seed {seed:#x}: {} cells, {}, strikes {}, {} steps, hash \
              {:#018x}",
-            report.cells,
+            report.ql.cells,
+            report.counts.line(),
             fold.strikes(),
-            report.scheduler_steps,
-            report.trace_hash
+            report.ql.scheduler_steps,
+            report.ql.trace_hash
         );
+        println!("inf-sim: the last round's strikes, by step: {:?}", report.last);
         Ok(())
     })
 }
@@ -158,16 +221,29 @@ mod tests {
 
     fn struck(under: &[Command]) -> AmbientReport {
         let counts: BTreeMap<Command, u64> = under.iter().map(|&command| (command, 1)).collect();
+        let met = Counts {
+            ended_budget: 1,
+            ended_cut: 1,
+            ended_stop: 1,
+            boots_refused: 1,
+            boot_strikes: 1,
+            pages_struck: 1,
+            trees: 1,
+            trees_struck: 1,
+            repaired: 1,
+        };
         AmbientReport {
+            counts: met,
             total: vec![1; POINTS.len()],
             under: vec![counts; POINTS.len()],
             ..AmbientReport::default()
         }
     }
 
-    /// A shard whose points each struck under each of their commands is
-    /// green; one where a point never struck, or never under a command of
-    /// its row, names it; a shard under its bound judges nothing.
+    /// A shard whose points each struck under each of their commands, and
+    /// whose counts were each met, is green; one where a point never struck,
+    /// or never under a command of its row, or a count was not met, names it;
+    /// a shard under its bound judges nothing.
     #[test]
     fn a_point_that_never_struck_under_its_command_is_named() {
         let every: Vec<Command> = POINTS.iter().flat_map(|p| p.under).copied().collect();
@@ -177,7 +253,8 @@ mod tests {
         }
         assert_eq!(fold.shard_end_clauses(), Vec::<String>::new());
         fold.absorb(&AmbientReport::default());
-        assert_eq!(fold.shard_end_clauses().len(), POINTS.len());
+        let counts = Counts::default().rows().len();
+        assert_eq!(fold.shard_end_clauses().len(), POINTS.len() + counts);
         fold.absorb(&struck(&[]));
         let owed: usize = POINTS.iter().map(|point| point.under.len()).sum();
         assert_eq!(fold.shard_end_clauses().len(), owed);

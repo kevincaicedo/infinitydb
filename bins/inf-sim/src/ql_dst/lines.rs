@@ -17,6 +17,30 @@ pub(crate) enum Line {
     UnknownNs,
     ScanRestarted,
     ScanBusy,
+    /// The page broke once its stream had opened.
+    PageBroken,
+    /// The stream's receiver was refused its memory.
+    ReplyCapacity,
+}
+
+impl Line {
+    /// The fault point whose strike alone puts this line in a page's place;
+    /// the cursor the request held stays good.
+    pub(crate) fn point(self) -> Option<&'static str> {
+        match self {
+            Line::PageBroken => Some(inf_server::fault::QL_STREAM_ABANDONED),
+            Line::ReplyCapacity => Some(inf_server::fault::REPLY_RECEIVER_REFUSED),
+            Line::Stale
+            | Line::Busy
+            | Line::Limit
+            | Line::NotReady(_)
+            | Line::UnknownIndex
+            | Line::NoPath
+            | Line::UnknownNs
+            | Line::ScanRestarted
+            | Line::ScanBusy => None,
+        }
+    }
 }
 
 /// When the request was sent, which decides the lines it may answer.
@@ -44,6 +68,12 @@ pub(crate) enum Class {
     BootGone,
     /// A `.SCAN` cursor of another run of the node.
     RunEnded,
+    /// The line's own fault point struck inside the request's span.
+    Struck,
+    /// Some cell lacked the index inside the request's span.
+    Absent,
+    /// Some cell's copy did not serve inside the request's span.
+    Closed,
 }
 
 /// The lines each class allows: the one table.
@@ -58,6 +88,12 @@ const ALLOWED: &[(Class, &[Line])] = &[
     (Class::BootMoved, &[Line::Stale, Line::NotReady("backfilling")]),
     (Class::BootGone, &[Line::Stale, Line::UnknownIndex]),
     (Class::RunEnded, &[Line::ScanRestarted]),
+    (Class::Struck, &[Line::PageBroken, Line::ReplyCapacity]),
+    (Class::Absent, &[Line::UnknownIndex, Line::NoPath]),
+    (
+        Class::Closed,
+        &[Line::NotReady("backfilling"), Line::NotReady("dropping"), Line::Busy, Line::Limit],
+    ),
 ];
 
 /// A `.SCAN` statement's lines, in any class.
@@ -78,7 +114,9 @@ pub(crate) fn allowed(classes: &[Class], scan: bool, line: Line) -> bool {
 /// allowed).
 pub(crate) fn line_of(reply: &[u8], ns: &str, index: &str) -> Option<Line> {
     let text = reply.strip_suffix(b"\r\n")?;
-    let fixed: [(&[u8], Line); 6] = [
+    let fixed: [(&[u8], Line); 8] = [
+        (b"-ERR internal: query page", Line::PageBroken),
+        (b"-TRYAGAIN reply capacity in use", Line::ReplyCapacity),
         (b"-ERR stale query, re-issue the statement", Line::Stale),
         (b"-TRYAGAIN index capacity in use", Line::Busy),
         (b"-ERR index limit reached", Line::Limit),

@@ -86,6 +86,11 @@ impl MiniClient {
         self.cell
     }
 
+    /// Whether the server closed its side.
+    pub(crate) fn closed(&self, node: &Node) -> bool {
+        node.nets[self.cell].borrow().closed(self.fd)
+    }
+
     /// Closes the client's socket with any reply unread: a disconnect.
     pub(crate) fn close(self, node: &mut Node) {
         node.nets[self.cell].borrow_mut().client_close(self.fd);

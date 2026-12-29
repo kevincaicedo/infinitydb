@@ -1,123 +1,282 @@
 //! `m45-ambient`: the index commands under faults that strike at random
 //! (ADR-0215 D2's second half for E5). Every point of [`points::POINTS`] is
-//! armed at its odds while clients create, rebuild, drop and query indexes; a
-//! reply is judged by the strikes its own span saw (`amb-line`), and with the
-//! faults off each cell's trees and catalog by the documents and the replies
-//! (`amb-tree`, `amb-catalog`). A run's faults are its seed's.
+//! armed at its odds while clients write, create, rebuild, drop, list and
+//! query; the storm ends by its budget, by the power or by a stopping strike,
+//! and a boot follows with the points still armed. Then the faults go off.
+//!
+//! The clauses, beside the statements' own (`ql-*`):
+//! - `amb-line`: a refusal, a page's line and a refused boot need a strike of
+//!   their own span, or an index that did not serve in it;
+//! - `amb-cause`: a copy stops by a strike alone;
+//! - `amb-kept`, `amb-landing`: a boot holds each key's and each verb's last
+//!   answered state, or its one unanswered command's;
+//! - `amb-tree`, `amb-catalog`, `amb-rest`: the trees are what the documents
+//!   derive, the catalog what the verbs left, and nothing is still held.
+//!
+//! A run's faults are its seed's.
 
+mod clients;
+mod ends;
+mod pipeliner;
 mod points;
+mod quiet;
 mod report;
+mod verbs;
+mod watch;
 
-use inf_store::{AttachState, IndexKeyType, IndexState, NsId};
+use inf_store::NsId;
 
-use super::{Key, KeyClass, KeyState, Life, QlReport};
-use crate::index_truth;
-use points::{Command, Strikes};
+use super::storm::RESERVED_P;
+use super::{Key, KeyClass, KeyState, LARGE_PAD, Life, QlReport};
+use clients::{Reader, Writer};
+use ends::End;
+use pipeliner::Pipeliner;
+use points::Command;
+use report::Counts;
 pub(super) use report::run_cli;
-pub use report::{AmbientFold, AmbientReport};
+pub use report::{AmbientFold, AmbientReport, run_ambient_single};
+use verbs::{Verbs, held_on};
+pub(crate) use watch::Watch;
 
 const NS: &str = "qs";
-const INDEX: &str = "by_p";
-/// Small documents of a life.
+/// Small documents of a life; those the corpus leaves out are the writers' to
+/// create.
 const DOCS: usize = 600;
-/// `REBUILD`s one storm sends.
-const PROGRAMS: u32 = 12;
-const REFUSED: &[u8] = b"-OOM index reservation refused\r\n";
+const SPARE: usize = 40;
+/// Keys the writers give deadlines, and documents past one leg's bytes.
+const TTL_KEYS: usize = 24;
+const LARGE: usize = 4;
+/// A life's rounds: the second storms over a tree the first left or a boot
+/// recovered.
+const ROUNDS: u32 = 2;
+/// Each client's commands a storm.
+const WRITERS: usize = 4;
+const WRITES: u32 = 70;
+const READERS: usize = 2;
+const STATEMENTS: u32 = 10;
+const VERBS: u32 = 7;
+const PIPELINES: u32 = 2;
+/// Buffers a net still delivers past a stopped reader's disarm, at most.
+const LATE_BUFFERS: u32 = 4;
+/// A storm cut by the power is cut inside this many steps, one in three.
+const CUT_STEPS: u64 = 700;
+/// Steps the cells run on once the catalog's writer stopped, at most.
+const RUN_ON_STEPS: u64 = 8;
+/// Steps a storm may take: past them it hangs.
+const STORM_STEPS_MAX: u64 = 50_000;
+
+/// A life's clients, its model and what it saw.
+struct Rig {
+    ns: NsId,
+    watch: Watch,
+    verbs: Verbs,
+    writers: Vec<Writer>,
+    readers: Vec<Reader>,
+    pipeliner: Pipeliner,
+    counts: Counts,
+}
 
 /// One life of `m45-ambient`.
 pub(super) fn run(seed: u64, cells: u16) -> AmbientReport {
-    let mut strikes = Strikes::new(seed);
-    let ql = life(seed, cells, &mut strikes);
-    AmbientReport::of(ql, &strikes)
-}
-
-fn life(seed: u64, cells: u16, strikes: &mut Strikes) -> QlReport {
     let mut life = match Life::boot(seed, cells, 2_000_000) {
         Ok(life) => life,
         Err(why) => {
             let mut report = QlReport { seed, cells, ..Default::default() };
             report.violations.push_named("ql-premise", why);
-            return report;
+            return AmbientReport::unarmed(report);
         }
     };
-    for i in 0..DOCS {
-        let (pk, fields) = (format!("d:{i}").into_bytes(), life.small_fields());
-        life.keys.push(Key { pk, class: KeyClass::Regular, state: KeyState::Absent, fields });
-    }
-    let Some(ns) = life.setup(NS) else { return life.finish(&[]) };
-    strikes.arm();
-    storm(&mut life, ns, strikes);
-    strikes.disarm();
-    quiet(&mut life, ns);
-    life.finish(&[])
-}
-
-/// The index's generation on `cell`.
-fn generation(life: &Life, cell: usize, ns: NsId) -> Option<u64> {
-    let ks = life.node.plane(cell).keyspace();
-    ks.idx_registry().get(ns, INDEX.as_bytes()).map(|spec| spec.generation)
-}
-
-/// `REBUILD`s one after another, each answered `+OK`, a new generation on
-/// every cell, or refused by a strike inside its own span, nothing moved.
-fn storm(life: &mut Life, ns: NsId, strikes: &mut Strikes) {
-    let conn = life.connect(0);
-    let argv: [&[u8]; 5] = [b"INF.IDX", b"REBUILD", INDEX.as_bytes(), b"ON", NS.as_bytes()];
-    for _ in 0..PROGRAMS {
-        let (sent, before) = (life.steps, generation(life, 0, ns));
-        life.conns[conn].send(&mut life.node, &argv);
-        let reply = life.until("a REBUILD", super::WAIT_STEPS_MAX, |life| {
-            strikes.after_step(life.steps, &[Command::Rebuild]);
-            life.recv(conn)
-        });
-        let Some(reply) = reply else { return };
-        let struck = strikes.since(inf_store::fault::IDX_VALIDATE_REFUSE, sent);
-        let moved = generation(life, 0, ns) != before;
-        let legal = match reply.as_slice() {
-            b"+OK\r\n" => moved,
-            REFUSED => struck && !moved,
-            _ => false,
+    keys(&mut life);
+    let Some(mut rig) = setup(&mut life) else {
+        return AmbientReport::unarmed(life.finish(&[]));
+    };
+    for _ in 0..ROUNDS {
+        life = match round(life, &mut rig) {
+            Ok(life) => life,
+            Err(ql) => return AmbientReport::of(*ql, rig),
         };
-        if !legal {
-            let got = String::from_utf8_lossy(&reply).into_owned();
-            let text = format!("REBUILD answered {got:?}: struck {struck}, moved {moved}");
-            life.violations.push_named("amb-line", text);
+        if life.stalled || !life.violations.is_empty() {
+            break;
         }
+    }
+    rig.watch.strikes.disarm();
+    AmbientReport::of(life.finish(&[]), rig)
+}
+
+/// The life's keys: the large documents, each at a reserved `p`, the keys
+/// with deadlines, the small rest.
+fn keys(life: &mut Life) {
+    life.reserved_p = RESERVED_P.to_vec();
+    for (i, p) in RESERVED_P.into_iter().take(LARGE).enumerate() {
+        let fields = super::Fields { p, t: b'a', pad: LARGE_PAD, seed: 0 };
+        push(life, format!("L:{i}"), KeyClass::Large, fields);
+    }
+    for i in 0..TTL_KEYS + DOCS {
+        let class = if i < TTL_KEYS { KeyClass::Ttl } else { KeyClass::Regular };
+        let fields = life.small_fields();
+        push(life, format!("d:{i}"), class, fields);
     }
 }
 
-/// The faults off: every copy converges, and each cell's tree is what the
-/// cell's documents derive, at one generation the catalog names.
-fn quiet(life: &mut Life, ns: NsId) {
+fn push(life: &mut Life, pk: String, class: KeyClass, fields: super::Fields) {
+    life.keys.push(Key { pk: pk.into_bytes(), class, state: KeyState::Absent, fields });
+}
+
+/// The namespace at `FSYNC always`, so an answered write is a promise a power
+/// cut must keep; its corpus; `by_p`, serving. The storm's first verb declares
+/// `by_x`, so its walk meets writes that own no scratch for its long keys.
+fn setup(life: &mut Life) -> Option<Rig> {
+    let ns = life.setup_at(NS, "always")?;
+    for i in 0..SPARE {
+        let fields = life.small_fields();
+        push(life, format!("s:{i}"), KeyClass::Regular, fields);
+    }
+    let watch = Watch::new(life.seed, ns);
+    let mut rig = Rig {
+        ns,
+        watch,
+        verbs: Verbs::default(),
+        writers: Vec::new(),
+        readers: Vec::new(),
+        pipeliner: Pipeliner::default(),
+        counts: Counts::default(),
+    };
+    quiet::until(life, &mut rig, "the setup's index", |life, rig| {
+        let serve = rig.watch.copies().filter(|(_, _, copy)| copy.serves()).count();
+        let free = life.node.control.ddl_holder().is_none();
+        (free && serve == usize::from(life.cells)).then_some(())
+    })?;
+    rig.verbs.adopt("by_p", held_on(&rig.watch, 0, "by_p"));
+    Some(rig)
+}
+
+/// One round: a storm, its end, a boot where the node is gone, the quiet
+/// checks. The life's report where no boot came up.
+fn round(mut life: Life, rig: &mut Rig) -> Result<Life, Box<QlReport>> {
+    rig.watch.strikes.begin_round();
+    clients(&mut life, rig);
+    rig.watch.strikes.arm();
+    let end = storm(&mut life, rig);
+    let sound = |life: &Life| !life.stalled && life.violations.is_empty();
+    match end {
+        None => return Ok(life),
+        Some(End::Budget) => {
+            rig.counts.ended_budget += 1;
+            rig.watch.strikes.disarm();
+            quiet::trees(&mut life, rig, "the storm's end");
+        }
+        Some(end) => {
+            let ended = if end == End::Cut {
+                &mut rig.counts.ended_cut
+            } else {
+                &mut rig.counts.ended_stop
+            };
+            *ended += 1;
+            if !sound(&life) {
+                return Ok(life);
+            }
+            life = ends::reboot(life, rig, end)?;
+        }
+    }
+    if sound(&life) {
+        quiet::quiet(&mut life, rig);
+    }
+    Ok(life)
+}
+
+/// The storm's clients, each on a cell of its own turn.
+fn clients(life: &mut Life, rig: &mut Rig) {
     let cells = usize::from(life.cells);
-    let settled = life.wait("the quiet point", super::WAIT_STEPS_MAX, |life| {
-        life.node.control.ddl_holder().is_none() && (0..cells).all(|c| serves(life, c, ns))
-    });
-    if !settled {
-        return;
+    rig.writers = (0..WRITERS)
+        .map(|w| Writer { conn: life.connect_ns(w % cells, NS), left: WRITES, sent: None })
+        .collect();
+    rig.readers =
+        (0..READERS).map(|r| Reader::new(life.connect((r + 1) % cells), STATEMENTS)).collect();
+    let cell = life.draw(cells as u64) as usize;
+    rig.pipeliner = Pipeliner::new(cell, PIPELINES);
+    for net in &life.node.nets {
+        net.borrow_mut().deliver_after_disarm(LATE_BUFFERS);
     }
-    let wanted = generation(life, 0, ns);
-    for cell in 0..cells {
-        let ks = life.node.plane(cell).keyspace();
-        let Some(spec) = ks.idx_registry().get(ns, INDEX.as_bytes()) else { return };
-        let (id, held) = (spec.id, Some(spec.generation));
-        let now = inf_foundation::time::Clock::now(&*life.clock);
-        let truth = index_truth::truth_rows(&ks, ns, "$.p", IndexKeyType::I64, now);
-        let tree = index_truth::tree_rows(&ks, ns, id, IndexKeyType::I64);
-        let differs = (truth != tree).then(|| index_truth::difference(&truth, &tree));
-        if held != wanted {
-            let text = format!("cell {cell} holds generation {held:?}, cell 0 {wanted:?}");
-            life.violations.push_named("amb-catalog", text);
-        }
-        if let Some(why) = differs {
-            life.violations.push_named("amb-tree", format!("cell {cell} {INDEX}: {why}"));
-        }
-    }
+    let cell = life.draw(cells as u64) as usize;
+    (rig.verbs.conn, rig.verbs.left) = (life.connect(cell), VERBS);
 }
 
-/// Whether `cell`'s copy serves: its replica `Ready`, its tree converged.
-fn serves(life: &Life, cell: usize, ns: NsId) -> bool {
-    let ks = life.node.plane(cell).keyspace();
-    let Some(spec) = ks.idx_registry().get(ns, INDEX.as_bytes()) else { return false };
-    spec.state == IndexState::Ready && ks.idx_phase(ns, spec.id) == Some(AttachState::Converged)
+/// The clients run until each spent its budget, the power goes, or a strike
+/// stops the catalog's writer. `None` where the life cannot go on.
+fn storm(life: &mut Life, rig: &mut Rig) -> Option<End> {
+    let started = life.steps;
+    let cut_at = (life.draw(3) == 0).then(|| started + 10 + life.draw(CUT_STEPS));
+    let mut checkpoint = (life.draw(2) == 0).then(|| started + life.draw(CUT_STEPS));
+    let admin = life.connect(0);
+    let mut owed = false;
+    while life.steps - started < STORM_STEPS_MAX {
+        if cut_at.is_some_and(|at| life.steps >= at) {
+            return Some(End::Cut);
+        }
+        if spent(rig) && !owed {
+            return Some(End::Budget);
+        }
+        if checkpoint.is_some_and(|at| life.steps >= at) {
+            (checkpoint, owed) = (None, true);
+            life.send(admin, &[b"INF.CKPT".to_vec()]);
+        }
+        rig.verbs.send(life, &rig.watch);
+        rig.writers.iter_mut().for_each(|writer| writer.send(life, rig.ns));
+        rig.readers.iter_mut().for_each(|reader| reader.send(life, rig.ns));
+        rig.pipeliner.send(life, rig.ns);
+        if !turn(life, rig) {
+            return None;
+        }
+        if owed && let Some(reply) = life.recv(admin) {
+            owed = false;
+            if reply != b"+OK\r\n" {
+                let got = String::from_utf8_lossy(&reply).into_owned();
+                life.violations.push_named("amb-line", format!("INF.CKPT answered {got:?}"));
+            }
+        }
+        if rig.watch.stopped.is_some() {
+            for _ in 0..life.draw(RUN_ON_STEPS + 1) {
+                if !turn(life, rig) {
+                    return None;
+                }
+            }
+            return Some(End::Stop);
+        }
+    }
+    let Rig { verbs, writers, readers, pipeliner, .. } = &*rig;
+    let text = format!(
+        "a storm passed {STORM_STEPS_MAX} steps: {verbs:?} {writers:?} {readers:?} {pipeliner:?}"
+    );
+    life.violations.push_named("ql-stall", text);
+    life.stalled = true;
+    None
+}
+
+fn spent(rig: &Rig) -> bool {
+    rig.verbs.left == 0
+        && rig.verbs.flight.is_none()
+        && rig.writers.iter().all(|writer| writer.left == 0 && writer.sent.is_none())
+        && rig.readers.iter().all(|reader| reader.left == 0 && reader.idle())
+        && rig.pipeliner.idle()
+}
+
+/// One step under the watch, then every client's reply read and judged.
+fn turn(life: &mut Life, rig: &mut Rig) -> bool {
+    let verb = rig.verbs.in_flight(&rig.watch);
+    let writes = rig.writers.iter().any(|writer| writer.sent.is_some());
+    let asks = rig.readers.iter().any(Reader::in_flight) || rig.pipeliner.in_flight();
+    let clients = [writes.then_some(Command::Write), asks.then_some(Command::Query), verb];
+    rig.watch.in_flight = clients.into_iter().flatten().collect();
+    if !life.step_watched(Some(&mut rig.watch)) {
+        return false;
+    }
+    rig.verbs.read(life, &mut rig.watch);
+    for writer in &mut rig.writers {
+        writer.read(life, rig.ns, &mut rig.watch);
+    }
+    for reader in &mut rig.readers {
+        reader.read(life, &mut rig.watch, &mut rig.counts.pages_struck);
+    }
+    rig.pipeliner.read(life, &mut rig.watch);
+    true
 }
