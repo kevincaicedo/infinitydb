@@ -46,9 +46,20 @@ pub fn prefetch_read(ptr: *const u8) {
     imp::prefetch_read(ptr);
 }
 
+/// Best-effort hint that the `len` bytes from `ptr` are written next: their
+/// lines come in owned, so the write does not take each from another core's
+/// cache or from memory. A no-op where the CPU has no such hint. Safe to call
+/// with any pointer value, as [`prefetch_read`].
+#[inline]
+pub fn prefetch_write(ptr: *const u8, len: usize) {
+    imp::prefetch_write(ptr, len);
+}
+
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 mod imp {
+    use core::sync::atomic::{AtomicU8, Ordering};
+
     use core::arch::x86_64::{
         __m128i, _MM_HINT_T0, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_prefetch,
         _mm_set1_epi8,
@@ -78,6 +89,47 @@ mod imp {
     pub fn prefetch_read(ptr: *const u8) {
         // SAFETY: prefetch is a hint; it cannot fault on any address.
         unsafe { _mm_prefetch::<_MM_HINT_T0>(ptr.cast()) }
+    }
+
+    /// Whether the CPU has `PREFETCHW`: CPUID `8000_0001h`, ECX bit 8. The
+    /// standard library's detection names no such feature.
+    #[inline]
+    fn has_prefetchw() -> bool {
+        static LEVEL: AtomicU8 = AtomicU8::new(0);
+        let mut level = LEVEL.load(Ordering::Relaxed);
+        if level == 0 {
+            level = if !cfg!(miri) && detect_prefetchw() { 1 } else { 2 };
+            LEVEL.store(level, Ordering::Relaxed);
+        }
+        level == 1
+    }
+
+    #[cold]
+    fn detect_prefetchw() -> bool {
+        const LEAF: u32 = 0x8000_0001;
+        let last = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+        last >= LEAF && core::arch::x86_64::__cpuid(LEAF).ecx & (1 << 8) != 0
+    }
+
+    #[inline]
+    pub fn prefetch_write(ptr: *const u8, len: usize) {
+        if !has_prefetchw() {
+            return;
+        }
+        for offset in (0..len).step_by(64) {
+            let line = ptr.wrapping_add(offset);
+            // The intrinsic's write hint compiles to the read one for a
+            // baseline target, so the instruction is written out.
+            // SAFETY: the CPU has the instruction, read above; it is a hint,
+            // cannot fault on any address, and changes no byte and no flag.
+            unsafe {
+                core::arch::asm!(
+                    "prefetchw byte ptr [{}]",
+                    in(reg) line,
+                    options(nostack, preserves_flags, readonly)
+                );
+            }
+        }
     }
 }
 
@@ -133,6 +185,9 @@ mod imp {
         // aarch64 prefetch intrinsics are unstable; the OoO window covers
         // the dev tier. (Measured decision pending the L4 A/B on x86.)
     }
+
+    #[inline]
+    pub fn prefetch_write(_ptr: *const u8, _len: usize) {}
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -149,11 +204,25 @@ mod imp {
 
     #[inline]
     pub fn prefetch_read(_ptr: *const u8) {}
+
+    #[inline]
+    pub fn prefetch_write(_ptr: *const u8, _len: usize) {}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hint: any address, any length, and not a byte is changed.
+    #[test]
+    fn a_write_hint_changes_nothing_and_takes_any_address() {
+        let bytes = [7u8; 200];
+        prefetch_write(bytes.as_ptr(), bytes.len());
+        prefetch_write(bytes.as_ptr().wrapping_add(bytes.len()), 4096);
+        prefetch_write(core::ptr::null(), 64);
+        prefetch_write(core::ptr::null(), 0);
+        assert_eq!(bytes, [7u8; 200]);
+    }
     use proptest::prelude::*;
 
     #[test]
