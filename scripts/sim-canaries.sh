@@ -312,6 +312,9 @@ fi
 host=${INF_CANARY_HOST:-$(uname -s)}
 
 rows=(
+  # A flat durable apply goes by the pump while its lane number has a lane open, which may hold what its
+  # connection sent before. Planted, it runs inline and the earlier write lands after it.
+  "inf_canary_divert_passes_the_lane crate-test inf-sim lib a_flat_write_behind_its_own_in_a_lane_keeps_its_order later-write-lost"
   # ADR-0090 D5: the segment-blind scanner takes a foreign segment's
   # residue for this life's frames — an honest power-cut image of a
   # recycling log then refuses boot (RECYCLED RESIDUE REFUSED).

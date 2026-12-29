@@ -19,6 +19,7 @@ use inf_store::SlotRouter;
 mod account;
 mod full_device;
 mod full_in_place;
+mod lane_numbers;
 mod origin;
 mod pump_state;
 mod settings;

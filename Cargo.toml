@@ -279,6 +279,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_dir_sync_twice)',
     'cfg(inf_canary_dir_sync_unmetered)',
     'cfg(inf_canary_disk_refusal_forgotten)',
+    'cfg(inf_canary_divert_passes_the_lane)',
     'cfg(inf_canary_divert_queue_only)',
     'cfg(inf_canary_doc_write_rehashes)',
     'cfg(inf_canary_drain_unlink_on_cell)',
