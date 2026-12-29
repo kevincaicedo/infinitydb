@@ -235,7 +235,9 @@ impl Keyspace {
     /// One demotion MAINTAIN round (M4-S07, ADR-0053): per tiered table,
     /// one seal step toward the mutable-fraction target and one release
     /// step below the flushed watermark — each bounded by the table's
-    /// `slice_bytes`. The flush leg between them (`flushed` advancement
+    /// `slice_bytes`. A driver of tests and benches: it lets each flushed
+    /// slice go, where the cell keeps it while the budget holds it
+    /// (`release_if_due`). The flush leg between them (`flushed` advancement
     /// after fdatasync) is the S11 pipeline's; its confirmation call
     /// sites are `advance_flushed` on each table's space (ADR-0053 D6).
     /// On a node with no tiered namespaces this iterates an empty Vec —

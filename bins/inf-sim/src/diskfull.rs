@@ -262,7 +262,7 @@ impl World {
                 let flush = &mut self.flush;
                 table.flush_slice(flush).expect("sim flush slice")
             };
-            let released = table.release_slice();
+            let released = table.release_if_due(self.flush.disk_bytes());
             let step = sealed + released + outcome.appended_bytes + u64::from(outcome.gaps_crossed);
             total += step;
             if step == 0 || !table.demote_due() {

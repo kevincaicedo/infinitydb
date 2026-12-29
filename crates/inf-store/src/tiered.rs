@@ -1209,8 +1209,8 @@ impl TieredTable {
     }
 
     /// Whether a demotion round has work: the mutable region exceeds its
-    /// fraction target or holds a need (ADR-0257 D4), or flushed-confirmed
-    /// bytes await release. A skip
+    /// fraction target or holds a need (ADR-0257 D4). What is flushed and stays is no
+    /// work: [`release_if_due`](Self::release_if_due) judges it. A skip
     /// hint, not a progress guarantee — seal marks are stride-granular, so
     /// a due table's seal step may legally advance nothing (drivers loop
     /// on [`seal_slice`](Self::seal_slice)/[`release_slice`](Self::release_slice)
@@ -1218,7 +1218,6 @@ impl TieredTable {
     pub fn demote_due(&self) -> bool {
         self.mutable_bytes() > self.demote.mutable_target_bytes()
             || self.need_above(self.space.ro_boundary().to_raw())
-            || self.space.flushed().to_raw() > self.space.head().to_raw()
     }
 
     // ---- recovery replay arms (ADR-0057 D4 as ADR-0174 D3 states them) ----

@@ -215,7 +215,7 @@ impl Rig {
         for _ in 0..64 {
             let sealed = self.table.seal_slice();
             let f = self.table.flush_slice(&mut self.flush).expect("flush slice");
-            let released = self.table.release_slice();
+            let released = self.table.release_if_due(self.flush.disk_bytes());
             let step = sealed + released + f.appended_bytes + u64::from(f.gaps_crossed);
             total += step;
             if step == 0 || !self.table.demote_due() {

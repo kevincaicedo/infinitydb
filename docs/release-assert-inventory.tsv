@@ -296,6 +296,7 @@ I	2	crates/inf-log/src/fs.rs	expect	offset fits usize	u64 → usize is lossless 
 I	1	crates/inf-log/src/fs.rs	expect	prealloc fits usize	u64 → usize is lossless on every supported (64-bit) target
 I	1	crates/inf-log/src/fs/sim.rs	assert_eq	direct length {len} is not {align}-aligned	the simulator's O_DIRECT oracle: a misaligned direct transfer is the ADR-0091 invariant the sim exists to catch (DST-only drive)
 I	1	crates/inf-log/src/fs/sim.rs	assert_eq	direct offset {offset} is not {align}-aligned	the simulator's O_DIRECT oracle: a misaligned direct transfer is the ADR-0091 invariant the sim exists to catch (DST-only drive)
+C	1	crates/inf-log/src/fs/sim.rs	expect	an armed device	a test's own control of the simulated disk (DST-only drive): `bins/inf-sim/src/extent_window/lane_rows/still_device.rs:fill`, its caller in a run, boots its rig over a leg that arms the model
 I	1	crates/inf-log/src/fs/sim.rs	expect	ino_of resolved the inode	sim-fs inode / fd table invariants (DST-only drive; handles pin their inodes)
 I	1	crates/inf-log/src/fs/sim.rs	expect	length fits usize	u64 → usize is lossless on every supported (64-bit) target
 I	3	crates/inf-log/src/fs/sim.rs	expect	offset fits usize	u64 → usize is lossless on every supported (64-bit) target

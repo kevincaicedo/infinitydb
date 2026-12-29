@@ -98,7 +98,7 @@ impl Rig {
     }
 
     /// One turn of the cell: a seal step, a round if one is due, a release
-    /// step. Whether anything moved.
+    /// step where one is due. Whether anything moved.
     pub fn turn(&mut self) -> bool {
         let sealed = if self.table.demote_due() { self.table.seal_slice() } else { 0 };
         let round = self.table.flush_pending(&self.flush);
@@ -107,7 +107,7 @@ impl Rig {
         if round {
             self.run_round();
         }
-        sealed + self.table.release_slice() > 0 || round
+        sealed + self.table.release_if_due(self.flush.disk_bytes()) > 0 || round
     }
 
     /// Executes the staged round as the cell's writer does, then its effects.
@@ -126,6 +126,13 @@ impl Rig {
             assert!(turns < 10_000, "an idle cell never comes to rest");
         }
         turns
+    }
+
+    /// [`idle`](Self::idle), then lets all that is flushed go, as under pressure:
+    /// what the budget would hold is cold.
+    pub fn idle_cold(&mut self) {
+        self.idle();
+        while self.table.release_slice() > 0 {}
     }
 
     /// One `SET` of a new key: its address, or the address a refused one
