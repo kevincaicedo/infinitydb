@@ -27,6 +27,7 @@ mod own_order;
 mod pump_state;
 mod room_waits;
 mod settings;
+mod still_device;
 mod thin_copy;
 mod walk;
 mod walk_cut;

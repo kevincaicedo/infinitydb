@@ -285,6 +285,20 @@ struct StallModel {
     episode_dur_ns: u64,
     /// Plain writes drawn so far — the wedge cadence's counter.
     plain_writes: u64,
+    /// No barrier, and no write of the kinds `still` names, begins before this
+    /// ([`SimDisk::stand_still_until`]).
+    stands_until: u64,
+    still: Still,
+}
+
+/// What a device that stands still leaves unanswered ([`SimDisk::stand_still_until`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Still {
+    /// Its barriers, an fdatasync and a write-through write: a drive that takes
+    /// writes into its cache and answers no flush.
+    Barriers,
+    /// Its plain writes too.
+    WritesToo,
 }
 
 impl StallModel {
@@ -297,6 +311,8 @@ impl StallModel {
             next_episode_at: 0,
             episode_dur_ns: 0,
             plain_writes: 0,
+            stands_until: 0,
+            still: Still::Barriers,
         };
         model.arm_next_episode();
         model
@@ -306,7 +322,7 @@ impl StallModel {
     /// of the seeded stream, the call order, and the injected `now_ns` —
     /// no ambient time or entropy (L7).
     fn schedule(&mut self, now_ns: u64) -> u64 {
-        let start = now_ns.max(self.device_free_at);
+        let start = now_ns.max(self.device_free_at).max(self.stands_until);
         let mut service_ns = self.cfg.base_ns;
         if self.cfg.tail_permille > 0
             && self.rng.next_below(1_000) < u64::from(self.cfg.tail_permille)
@@ -336,6 +352,7 @@ impl StallModel {
     /// the flush unit. A stall episode still wedges it (the whole device
     /// is wedged), which is what keeps the model honest about tails.
     fn schedule_through(&mut self, now_ns: u64, len: u64) -> u64 {
+        let now_ns = now_ns.max(self.stands_until);
         let due = self.schedule_off_timeline(now_ns, self.cfg.through_base_ns);
         due.max(self.schedule_transfer(now_ns, len, self.cfg.write_bytes_per_s))
     }
@@ -344,6 +361,10 @@ impl StallModel {
     /// off-timeline draw as write-through over `write_base_ns`, then the
     /// byte timeline (ADR-0088 D8).
     fn schedule_write(&mut self, now_ns: u64, len: u64) -> u64 {
+        let now_ns = match self.still {
+            Still::Barriers => now_ns,
+            Still::WritesToo => now_ns.max(self.stands_until),
+        };
         let due = self.schedule_off_timeline(now_ns, self.cfg.write_base_ns);
         let due = due.max(self.schedule_transfer(now_ns, len, self.cfg.write_bytes_per_s));
         self.plain_writes += 1;
@@ -1186,6 +1207,19 @@ impl SimDisk {
     #[must_use]
     pub fn schedule_fsync(&self, now_ns: u64) -> Option<u64> {
         self.state.borrow_mut().stall.as_mut().map(|model| model.schedule(now_ns))
+    }
+
+    /// The device answers nothing `still` names that is asked of it from now
+    /// on before `until_ns`: a stall whose instant the test names, where an
+    /// episode's is drawn. What was asked before ends as it was drawn. It
+    /// needs an armed model, and a class the model times at 0 passes.
+    ///
+    /// # Panics
+    /// Panics on a disk with no model.
+    pub fn stand_still_until(&self, until_ns: u64, still: Still) {
+        let mut state = self.state.borrow_mut();
+        let model = state.stall.as_mut().expect("an armed device");
+        (model.stands_until, model.still) = (until_ns, still);
     }
 
     /// Draws one write-through barrier's absolute completion time
@@ -2628,6 +2662,26 @@ mod stall_tests {
             worst_service >= 50_000_000,
             "no episode engaged across ~6 sim-seconds (worst {worst_service} ns)"
         );
+    }
+
+    #[test]
+    fn a_device_that_stands_still_ends_nothing_it_names_before_its_time() {
+        let cfg = StallConfig {
+            base_ns: 100,
+            write_base_ns: 10,
+            through_base_ns: 20,
+            ..StallConfig::instant()
+        };
+        let disk = SimDisk::with_stall(SimDiskConfig::default(), cfg, 7);
+        assert_eq!(disk.schedule_fsync(0), Some(100), "before the stall");
+        disk.stand_still_until(5_000, Still::Barriers);
+        assert_eq!(disk.schedule_write(1_000, 1), Some(1_010), "a write passes");
+        disk.stand_still_until(5_000, Still::WritesToo);
+        assert_eq!(disk.schedule_write(1_000, 1), Some(5_010));
+        assert_eq!(disk.schedule_write_through(1_000, 1), Some(5_020));
+        assert_eq!(disk.schedule_fsync(1_000), Some(5_100));
+        assert_eq!(disk.schedule_fsync(1_000), Some(5_200), "the next waits behind it");
+        assert_eq!(disk.schedule_write(6_000, 1), Some(6_010), "behind the stall");
     }
 
     #[test]

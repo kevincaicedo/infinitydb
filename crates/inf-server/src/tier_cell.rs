@@ -1452,7 +1452,10 @@ impl<F: SegmentFs + Clone> TierCell<F> {
         // turn's, after every namespace was visited.
         let sealed = if table.demote_due() { table.seal_slice() } else { 0 };
         let advanced = advance_round(table, t, stats, now_us);
-        let released = table.release_if_due(t.tier_file_bytes().used);
+        // Canary: the head waits for the round in flight, so on a device that stands still it
+        // stays below what the budget holds back.
+        let waits = cfg!(inf_canary_held_head_waits_for_the_round) && t.flush.round_active();
+        let released = if waits { 0 } else { table.release_if_due(t.tier_file_bytes().used) };
         if (sealed | released) > 0 {
             units += 1 + ((sealed + released) / 4096) as u32;
         }

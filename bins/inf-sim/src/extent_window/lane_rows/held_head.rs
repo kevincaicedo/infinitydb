@@ -11,7 +11,7 @@ use inf_foundation::rng::Entropy;
 use super::walk_room::{key, table};
 use super::*;
 
-const NS: &[u8] = b"held";
+pub(super) const NS: &[u8] = b"held";
 /// So many that most of a life's values are the last of their keys, and stand below
 /// the mutable region.
 const KEYS: u64 = 2048;
@@ -24,7 +24,7 @@ const HELD: u64 = 2 << 20;
 
 type Model = BTreeMap<u64, Vec<u8>>;
 
-fn select(rig: &mut Rig) -> usize {
+pub(super) fn select(rig: &mut Rig) -> usize {
     let user = rig.connect(OWNER);
     assert_eq!(rig.call(user, &[b"INF.NS", b"USE", NS]), OK);
     user

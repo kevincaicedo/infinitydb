@@ -2159,6 +2159,10 @@ ordered_rows=(
   "inf_canary_held_head_deaf_to_disk crate-test inf-store test:tiered_residency a_pressed_disk_takes_the_files_the_budget_would_hold the head stands on a pressed disk"
   "inf_canary_held_head_deaf_to_disk crate-test inf-sim lib a_head_far_behind_the_flush_meets_a_checkpoint_a_cut_and_a_pressed_disk the head's step on a pressed disk"
   "inf_canary_held_head_deaf_to_need crate-test inf-store test:tiered_residency a_long_write_finds_room_under_a_budget_that_is_not_full rests below"
+  # ADR-0053 D1: what the budget holds behind the flush is on the disk, so a writer has its room
+  # whatever the device does. Planted, the head waits for the flush round in flight, which on a
+  # device that answers no barrier does not end.
+  "inf_canary_held_head_waits_for_the_round crate-test inf-sim lib a_device_that_stands_still_refuses_no_write_for_what_the_budget_holds HELD-FROM-A-WAITING-WRITER"
   # The hold a boot mints is the description of the directory it locked, so its rings keep the
   # lock (ADR-0222 D1, D3). Planted, the hold is another open of the directory, with no lock on
   # it: the fourth ring of a killed node keeps nothing.
