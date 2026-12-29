@@ -36,7 +36,6 @@ impl DurableScenario {
 #[cfg(test)]
 mod tests {
     use super::{BARRIER_NS, DurableScenario, SegmentIoMode};
-    use crate::combined::{CombinedScenario, run_combined_scenario};
 
     /// The arm is the shipped shape but for the one time of its class.
     #[test]
@@ -52,22 +51,6 @@ mod tests {
             };
             assert_eq!(std::mem::replace(time, was), BARRIER_NS, "seed {seed}");
             assert_eq!(format!("{arm:?}"), format!("{own:?}"), "seed {seed}");
-        }
-    }
-
-    /// The combined driver judges a refused boot itself: no cut of these lives
-    /// leaves a log that claims a loss. On the shipped device its sweep met a
-    /// planted claim in one seed of 15,000 before the hold and in none with it.
-    #[test]
-    fn a_combined_life_over_a_slow_barrier_claims_no_loss() {
-        for seed in [0xD5EE_0028, 0xD5EE_0086, 0xD5EE_00C6] {
-            let durable = DurableScenario {
-                mem_writers: CombinedScenario::m2_combined(seed).durable.mem_writers,
-                ..DurableScenario::m2_slow_barrier(seed)
-            };
-            let scenario = CombinedScenario { durable, ..CombinedScenario::m2_combined(seed) };
-            let report = run_combined_scenario(&scenario);
-            assert!(report.ok(), "seed {seed:#x}: {:?}", report.violations);
         }
     }
 }

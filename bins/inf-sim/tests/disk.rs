@@ -258,10 +258,12 @@ fn the_reorder_window_is_closed_on_the_instant_device_and_open_on_write_reorder(
 #[test]
 fn every_driver_tier_scenario_arms_the_reorder_window() {
     use inf_sim::durable::build_disk;
-    use inf_sim::{DurableScenario, TieredScenario};
+    use inf_sim::{CombinedScenario, DurableScenario, TieredScenario};
     let rows: Vec<(&str, DurableScenario)> = vec![
         ("m2-durable", DurableScenario::m2_durable(1)),
         ("m2-slow-barrier", DurableScenario::m2_slow_barrier(1)),
+        ("m2-combined", CombinedScenario::m2_combined(1).durable),
+        ("m2-combined-slow-barrier", CombinedScenario::m2_combined_slow_barrier(1).durable),
         ("m2-clean-stop", DurableScenario::m2_clean_stop(1)),
         ("m2-device-budget", DurableScenario::m2_device_budget(1)),
         ("m2-mode-transition", DurableScenario::m2_mode_transition(1)),

@@ -78,7 +78,19 @@ pub struct CombinedScenario {
 impl CombinedScenario {
     #[must_use]
     pub fn m2_combined(seed: u64) -> CombinedScenario {
-        let mut durable = DurableScenario::m2_durable(seed);
+        CombinedScenario::over(DurableScenario::m2_durable(seed))
+    }
+
+    /// [`Self::m2_combined`]'s lives on the device of
+    /// [`DurableScenario::m2_slow_barrier`], for this driver's own judge of a
+    /// refused boot: the hold (ADR-0277) leaves too few frames behind one sync
+    /// on the reference device for a planted false loss claim to reach it.
+    #[must_use]
+    pub fn m2_combined_slow_barrier(seed: u64) -> CombinedScenario {
+        CombinedScenario::over(DurableScenario::m2_slow_barrier(seed))
+    }
+
+    fn over(mut durable: DurableScenario) -> CombinedScenario {
         durable.mem_writers = 3;
         CombinedScenario {
             durable,

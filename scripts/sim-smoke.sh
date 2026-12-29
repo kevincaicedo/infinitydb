@@ -132,6 +132,7 @@ rows=(
   "m2-ckpt-refused"
   "m2-recycle"
   "m2-combined"
+  "m2-combined-slow-barrier"
   "m2-ns-create-window"
   "m2-ns-drop-window"
   "m2-ns-ddl-race"

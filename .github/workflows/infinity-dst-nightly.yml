@@ -3,7 +3,8 @@
 # Every night: (1) 12k m2-durable + 4k m2-combined seeds sweep on the
 # stall device (device-stall service time makes the group-commit / everysec
 # pathologies sim-visible), 3k of m2-durable's seeds on a device whose log
-# barrier outlasts a turn (m2-slow-barrier), and m2-durable's 12k seeds run
+# barrier outlasts a turn (m2-slow-barrier) and 3k of m2-combined's on the
+# same device (m2-combined-slow-barrier), and m2-durable's 12k seeds run
 # m45-ddl-cut (the INF.IDX programs' power cuts), (2) the curated seed corpus replays at full size,
 # (3) a fleet of fresh m0/m1/boot-storm seeds (derived from the run id —
 # recorded in the log, replayable verbatim) runs with determinism
@@ -393,6 +394,20 @@ jobs:
             grep -q " violations=0 " /tmp/combined-sweep/manifest-shard-$i.txt || {
               echo "combined sweep shard $i has violations" | tee -a /tmp/fleet.log
               grep VIOLATION /tmp/combined-sweep/results-shard-$i.txt | head -5 >> /tmp/failures.txt || true
+              fail=1
+            }
+          done
+          # The first 3,000 of them on the slow barrier, as `just durable-sweep`
+          # runs it.
+          for i in 0 1 2 3 4 5 6 7; do
+            ./target/release/inf-sim --scenario m2-combined-slow-barrier --sweep 3000 --seed "$base" \
+              --shard "$i/8" --out /tmp/combined-slow-sweep >> /tmp/fleet.log 2>&1 &
+          done
+          wait
+          for i in 0 1 2 3 4 5 6 7; do
+            grep -q " violations=0 " /tmp/combined-slow-sweep/manifest-shard-$i.txt || {
+              echo "combined slow-barrier sweep shard $i has violations" | tee -a /tmp/fleet.log
+              grep VIOLATION /tmp/combined-slow-sweep/results-shard-$i.txt | head -5 >> /tmp/failures.txt || true
               fail=1
             }
           done
