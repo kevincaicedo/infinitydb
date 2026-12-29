@@ -391,6 +391,8 @@ pub(super) struct StagedApply {
     token: FabricToken,
     cmd: u8,
     program: bool,
+    /// [`asks_for_expiry`] of its argv.
+    expiry: bool,
     /// Offset of the flat argv block in the stage scratch.
     off: u32,
     /// The hash of `argv[1]` when the op carries one, computed here for the
@@ -515,7 +517,7 @@ pub(super) fn flush_parse_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone
         let ks = shared.store.borrow();
         if let Some(store) = ks.db(usize::from(conn_cx.db)) {
             for e in stage.iter().filter(|e| e.has_key) {
-                store.probe_prefetch(e.hash);
+                ask_found(store, e.hash, e.expiry);
             }
             for e in stage.iter().filter(|e| e.has_key) {
                 store.prefetch_doc_root(e.hash);
@@ -662,15 +664,16 @@ fn stage_or_handle_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
             let argv = table.lay(args);
             let db = u16::from(cmd >> 4);
             let first = argv.get(1).map(|key| shared.hasher.hashed(key).hash());
+            let expiry = asks_for_expiry(argv.len());
             // Phase 1 at stage time: the index probe lines get the rest of the
             // drain window to arrive.
             if let Some(hash) = first
                 && let Some(store) = shared.store.borrow().db(usize::from(db))
             {
-                store.prefetch(hash.get());
+                ask_probe(store, hash.get(), expiry);
             }
             let off = stage_argv_block(stage_bytes, argv);
-            stage.push(StagedApply { from, token, cmd, program, off, first, db });
+            stage.push(StagedApply { from, token, cmd, program, expiry, off, first, db });
         }
         // A batch inside a batch: nothing executes, so no order barrier —
         // dropped whole and counted (F-L18-06).
@@ -720,13 +723,13 @@ pub(super) fn flush_apply_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone
     }
     {
         let ks = shared.store.borrow();
-        let keyed = || stage.iter().filter_map(|e| Some((e.first?.get(), e.db)));
-        for (hash, db) in keyed() {
+        let keyed = || stage.iter().filter_map(|e| Some((e.first?.get(), e.db, e.expiry)));
+        for (hash, db, expiry) in keyed() {
             if let Some(store) = ks.db(usize::from(db)) {
-                store.probe_prefetch(hash);
+                ask_found(store, hash, expiry);
             }
         }
-        for (hash, db) in keyed() {
+        for (hash, db, _) in keyed() {
             if let Some(store) = ks.db(usize::from(db)) {
                 store.prefetch_doc_root(hash);
             }
@@ -840,9 +843,10 @@ mod apply_stage_tests {
     use inf_store::{KeyspaceSeed, StoreConfig};
 
     use super::{
-        CellId, Nanos, NodeInfo, NoopObserver, ReplyStream, ServerPlane, StagedReply,
+        CellId, EXPIRY_ASKS, Nanos, NodeInfo, NoopObserver, ReplyStream, ServerPlane, StagedReply,
         flush_apply_stage, handle_fabric_op, stage_or_handle, staged_outcome,
     };
+    use crate::plane::wire_rig::{Rig, frame};
 
     fn plane() -> ServerPlane<NoopObserver, crate::StdSegmentFs> {
         let fabric = Mesh::new(2, MeshConfig::default()).remove(0);
@@ -927,6 +931,33 @@ mod apply_stage_tests {
             (*token, format!("{:?}", staged_outcome(scratch.as_bytes(), reply)))
         };
         staged.iter().map(answer).collect()
+    }
+
+    /// Both stages ask the expiry schedule twice for a write that names a value
+    /// and a deadline, and never for a `GET`, a `SET` of a value alone or a
+    /// command of no key: each of a batch's two.
+    #[test]
+    fn a_batch_asks_the_expiry_schedule_for_its_writes_alone() {
+        let write: Vec<&[u8]> = vec![b"SET", b"k", b"v", b"PX", b"5000"];
+        let asks = || EXPIRY_ASKS.with(|asks| asks.replace((0, 0)));
+        let plain: [Vec<&[u8]>; 3] = [vec![b"SET", b"k", b"v"], vec![b"GET", b"k"], vec![b"PING"]];
+        let commands = [write, vec![b"SETEX", b"k", b"5", b"v"]].map(|argv| (argv, 2));
+        for (argv, asked) in commands.into_iter().chain(plain.map(|argv| (argv, 0))) {
+            asks();
+            let batch = frames(&[(0x02, argv.clone()), (0x02, argv.clone())]);
+            assert_eq!(replies(&plane(), true, &batch).len(), 2);
+            assert_eq!(asks(), (asked, asked), "an origin's {:?}", argv[0]);
+            let mut rig = Rig::new(1);
+            rig.cells[0].plane.shared.parse_prefetch.set(true);
+            rig.accept(0, 9);
+            rig.rounds(2);
+            let staged = rig.cells[0].plane.parse_stage_commands();
+            asks();
+            rig.send(0, 9, &frame(&argv).repeat(2));
+            rig.rounds(4);
+            assert_eq!(rig.cells[0].plane.parse_stage_commands() - staged, 2, "{:?}", argv[0]);
+            assert_eq!(asks(), (asked, asked), "a client's {:?}", argv[0]);
+        }
     }
 
     /// A batch answers as its commands do one by one, in order: each `GET` and
