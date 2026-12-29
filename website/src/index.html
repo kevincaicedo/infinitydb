@@ -84,7 +84,7 @@
 <div class="f-head"><span class="pix">03</span><span class="eyebrow">The log spine</span></div>
 <h3>The log is the database.</h3>
 <p class="f-p">Every durable change is first an append to a per-core log. A cache is that log switched off. A durable store is the log plus an index. A queue is the log read forward. One mechanism, made correct once.</p>
-<div class="f-hood"><div class="eyebrow">Under the hood</div><p class="mono">Per-cell segments with CRC32C batch frames. Group commit: one write per loop iteration. Fuzzy checkpoints in bounded slices, with no fork() and no stop-the-world.</p></div>
+<div class="f-hood"><div class="eyebrow">Under the hood</div><p class="mono">Per-cell segments with CRC32C batch frames. Group commit: one write per loop iteration. Fuzzy checkpoints in bounded slices, with no fork().</p></div>
 <div class="lawtag mono">L2 · The log is the database</div>
 </div>
 <div class="f-fig">{{fig:log}}</div>
