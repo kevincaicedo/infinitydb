@@ -3420,6 +3420,21 @@ fn oversized_durable_write_refuses_typed_and_never_livelocks() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Fails where `c` has no reply once `beside` has had `commands` answered: a
+/// command that waits for good is named by its test, not by the harness's hang.
+fn replies_within(c: &TcpStream, beside: &mut TcpStream, commands: u32, what: &str) {
+    c.set_nonblocking(true).expect("nonblocking");
+    for _ in 0..commands {
+        if c.peek(&mut [0]).is_ok() {
+            c.set_nonblocking(false).expect("blocking");
+            return;
+        }
+        beside.write_all(&cmd(&[b"PING"])).expect("write");
+        read_exactly(beside, b"+PONG\r\n");
+    }
+    panic!("{what}: no reply after {commands} commands were answered beside it");
+}
+
 /// A durable `SETRANGE` is estimated by the longer of the stored value and the
 /// offset it declares (ADR-0083 D2): a gap no staging ring holds is refused
 /// before any effect, on the key's own cell and across the fabric, and one that
@@ -3435,11 +3450,13 @@ fn a_durable_setrange_is_admitted_by_the_offset_it_declares() {
     drop(c);
 
     let mut c = connect_use(&node, b"gap");
+    let mut beside = node.connect();
     for cell in 0..2u16 {
         let key = key_for_cell(2, cell);
         c.write_all(&cmd(&[b"SET", &key, b"kept"])).expect("write");
         read_exactly(&mut c, b"+OK\r\n");
         c.write_all(&cmd(&[b"SETRANGE", &key, b"100000", b"x"])).expect("write");
+        replies_within(&c, &mut beside, 20_000, "an offset past the ring");
         let line = read_line(&mut c);
         assert!(
             line.starts_with(b"-ERR write exceeds durable log staging capacity"),
