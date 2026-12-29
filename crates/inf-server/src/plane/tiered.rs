@@ -277,11 +277,14 @@ type Displaced = Option<(LogicalAddr, usize, u32)>;
 /// them), so a concurrent write, delete, compaction relocation or
 /// promotion may have moved the slot underneath it — and the store
 /// answers a stale address with a panic, correctly (`Index::replace`).
+/// A cold place kept over a wait for room is the other that may be stale
+/// (ADR-0278 D9).
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum WriteGuard {
     /// No suspension separates the resolve from the write.
     Current,
-    /// The resolve suspended after its verification: re-verify the
+    /// A suspension followed the verification, the resolve's own for an
+    /// extent or a wait for room with a cold place kept: re-verify the
     /// slot under the write's own borrow — the guard `delete_one`
     /// already had.
     Reverify,

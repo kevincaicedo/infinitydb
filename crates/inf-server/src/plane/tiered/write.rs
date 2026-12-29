@@ -131,10 +131,11 @@ fn attempt_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let Some(table) = ks.tiered_store_mut(ns) else {
         return Err(WriteBlock::Reply(error_bytes(shared, proto, ERR_NS_DROPPED)));
     };
-    // The resolve suspended after it verified `old` (an extent's fetch):
-    // whether that record still stands is asked in this borrow, which no
-    // await separates from the apply below. The other arms returned in the
-    // borrow that verified them and pay nothing.
+    // The command suspended after `old` was verified, for an extent's fetch or
+    // for room with a cold place kept (ADR-0278 D9): whether that record still
+    // stands is asked in this borrow, which no await separates from the apply
+    // below. The other arms returned in the borrow that verified them and pay
+    // nothing.
     if guard == WriteGuard::Reverify
         && !old.is_some_and(|(addr, _, _)| table.still_at(key, hash, addr))
     {
