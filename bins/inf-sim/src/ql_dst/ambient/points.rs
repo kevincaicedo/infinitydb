@@ -198,12 +198,10 @@ impl Strikes {
         for (at, point) in POINTS.iter().enumerate() {
             let (num, den) = point.odds;
             let mut stream = SplitMix64::new(self.seed ^ (self.arms << 32) ^ (at as u64 + 1));
-            #[cfg_attr(not(inf_canary_ambient_reseeds), allow(unused_mut))]
             let mut seed = stream.next_u64();
             // The plant: a count of the process is in the seed, so a seed's
             // second run draws other strikes.
-            #[cfg(inf_canary_ambient_reseeds)]
-            {
+            if cfg!(inf_canary_ambient_reseeds) {
                 static DRAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 seed ^= DRAWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
