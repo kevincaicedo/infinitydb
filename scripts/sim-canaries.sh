@@ -1322,7 +1322,7 @@ ordered_rows=(
   # (ADR-0223 D15). Planted, the walking index is measured alone, and the second build converges:
   # the schedule's store then holds a document its converged indexes cannot hold together.
   "inf_canary_alias_members_share_walk crate-test inf-store test:index_maint_meter an_alias_member_measures_on_its_own_meter an alias member's diff walk shared the key's meter"
-  # m45-ambient (DRR M4.5-E5-ambient): a refusal whose strike is credited to no span is an answer
+  # m45-ambient: a refusal whose strike is credited to no span is an answer
   # with no cause; and a storm with nothing armed is right in every reply and tree, which only the
   # shard's count of strikes sees.
   "inf_canary_ambient_blames_nothing m45-ambient amb-line: --sweep 8 --seed 0xD5EE0000"
