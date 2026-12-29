@@ -6,12 +6,15 @@
 //! (`amb-tree`, `amb-catalog`). A run's faults are its seed's.
 
 mod points;
+mod report;
 
 use inf_store::{AttachState, IndexKeyType, IndexState, NsId};
 
 use super::{Key, KeyClass, KeyState, Life, QlReport};
 use crate::index_truth;
 use points::{Command, Strikes};
+pub(super) use report::run_cli;
+pub use report::{AmbientFold, AmbientReport};
 
 const NS: &str = "qs";
 const INDEX: &str = "by_p";
@@ -22,7 +25,13 @@ const PROGRAMS: u32 = 12;
 const REFUSED: &[u8] = b"-OOM index reservation refused\r\n";
 
 /// One life of `m45-ambient`.
-pub(super) fn run(seed: u64, cells: u16) -> QlReport {
+pub(super) fn run(seed: u64, cells: u16) -> AmbientReport {
+    let mut strikes = Strikes::new(seed);
+    let ql = life(seed, cells, &mut strikes);
+    AmbientReport::of(ql, &strikes)
+}
+
+fn life(seed: u64, cells: u16, strikes: &mut Strikes) -> QlReport {
     let mut life = match Life::boot(seed, cells, 2_000_000) {
         Ok(life) => life,
         Err(why) => {
@@ -36,12 +45,10 @@ pub(super) fn run(seed: u64, cells: u16) -> QlReport {
         life.keys.push(Key { pk, class: KeyClass::Regular, state: KeyState::Absent, fields });
     }
     let Some(ns) = life.setup(NS) else { return life.finish(&[]) };
-    let mut strikes = Strikes::new(seed);
     strikes.arm();
-    storm(&mut life, ns, &mut strikes);
+    storm(&mut life, ns, strikes);
     strikes.disarm();
     quiet(&mut life, ns);
-    life.tally.struck = strikes.total.iter().sum();
     life.finish(&[])
 }
 

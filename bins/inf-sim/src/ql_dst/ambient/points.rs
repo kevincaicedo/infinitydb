@@ -5,6 +5,8 @@
 //! A point fires by its own stream, seeded at each arming from the run's
 //! seed, the point and the arming's number, so a seed's faults are its own.
 
+use std::collections::BTreeMap;
+
 use inf_foundation::fault::{self, FaultSpec};
 use inf_foundation::rng::{Entropy, SplitMix64};
 
@@ -40,7 +42,7 @@ pub(crate) struct Strikes {
     last: Vec<Option<u64>>,
     pub(crate) total: Vec<u64>,
     /// Each point's strikes with a command in flight.
-    pub(crate) under: Vec<Vec<(Command, u64)>>,
+    pub(crate) under: Vec<BTreeMap<Command, u64>>,
 }
 
 impl Strikes {
@@ -53,7 +55,7 @@ impl Strikes {
             read: vec![0; n],
             last: vec![None; n],
             total: vec![0; n],
-            under: vec![Vec::new(); n],
+            under: vec![BTreeMap::new(); n],
         }
     }
 
@@ -66,7 +68,10 @@ impl Strikes {
             let (num, den) = point.odds;
             let mut stream = SplitMix64::new(self.seed ^ (self.arms << 32) ^ (at as u64 + 1));
             let seed = stream.next_u64();
-            fault::arm(point.name, FaultSpec::Probability { num, den, seed });
+            // The plant: nothing is armed, and every reply and tree is right.
+            if !cfg!(inf_canary_ambient_vacuous) {
+                fault::arm(point.name, FaultSpec::Probability { num, den, seed });
+            }
         }
     }
 
@@ -90,10 +95,7 @@ impl Strikes {
             self.total[at] += new;
             self.last[at] = Some(step);
             for &command in in_flight {
-                match self.under[at].iter_mut().find(|(held, _)| *held == command) {
-                    Some((_, strikes)) => *strikes += new,
-                    None => self.under[at].push((command, new)),
-                }
+                *self.under[at].entry(command).or_default() += new;
             }
         }
     }
@@ -101,7 +103,8 @@ impl Strikes {
     /// Whether `point` struck in a step after `sent`.
     pub(crate) fn since(&self, point: &str, sent: u64) -> bool {
         let at = POINTS.iter().position(|p| p.name == point).expect("an armed point");
-        self.last[at].is_some_and(|step| step > sent)
+        // The plant: a strike is credited to no span.
+        !cfg!(inf_canary_ambient_blames_nothing) && self.last[at].is_some_and(|step| step > sent)
     }
 }
 
