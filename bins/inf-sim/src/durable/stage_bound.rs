@@ -745,7 +745,10 @@ fn an_edit_900_bytes_under_the_buffers_size_recovers_behind_another_write() {
     edits_near_the_buffers_size(900, true);
 }
 
+/// So near that a small edit's estimate is over the whole buffer: it does not
+/// wait for the frame slot, and the document's own bytes are judged by the
+/// room beside the other write.
 #[test]
-fn an_edit_600_bytes_under_the_buffers_size_recovers_behind_another_write() {
-    edits_near_the_buffers_size(600, true);
+fn an_edit_100_bytes_under_the_buffers_size_recovers_behind_another_write() {
+    edits_near_the_buffers_size(100, true);
 }
