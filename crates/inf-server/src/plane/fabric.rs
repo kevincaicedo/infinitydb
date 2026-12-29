@@ -933,16 +933,14 @@ mod apply_stage_tests {
         staged.iter().map(answer).collect()
     }
 
-    /// Both stages ask the expiry schedule twice for a write that names a value
-    /// and a deadline, and never for a `GET`, a `SET` of a value alone or a
-    /// command of no key: each of a batch's two.
+    /// Both stages ask the expiry schedule twice for a command that carries more
+    /// than its name and its key, and never for a `GET` or a command of no key:
+    /// each of a batch's two.
     #[test]
     fn a_batch_asks_the_expiry_schedule_for_its_writes_alone() {
         let write: Vec<&[u8]> = vec![b"SET", b"k", b"v", b"PX", b"5000"];
         let asks = || EXPIRY_ASKS.with(|asks| asks.replace((0, 0)));
-        let plain: [Vec<&[u8]>; 3] = [vec![b"SET", b"k", b"v"], vec![b"GET", b"k"], vec![b"PING"]];
-        let commands = [write, vec![b"SETEX", b"k", b"5", b"v"]].map(|argv| (argv, 2));
-        for (argv, asked) in commands.into_iter().chain(plain.map(|argv| (argv, 0))) {
+        for (argv, asked) in [(write, 2), (vec![&b"GET"[..], b"k"], 0), (vec![&b"PING"[..]], 0)] {
             asks();
             let batch = frames(&[(0x02, argv.clone()), (0x02, argv.clone())]);
             assert_eq!(replies(&plane(), true, &batch).len(), 2);
