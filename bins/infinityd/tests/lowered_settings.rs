@@ -474,6 +474,7 @@ fn tiering(c: &mut Client, name: &str) -> u64 {
 fn window_head(server: &Server) -> u64 {
     let info = Client::connect(server.port).call(&[b"INFO", b"tiering"]);
     let info = String::from_utf8(info).expect("utf8");
+    // nextest-clock: `ns` is a namespace in this field's name, no time read
     let line = info.lines().find(|line| line.starts_with("tiering_ns"));
     let line = line.unwrap_or_else(|| panic!("no tiered namespace: {info}"));
     let head = line.split([':', ',']).find_map(|field| field.strip_prefix("head="));
