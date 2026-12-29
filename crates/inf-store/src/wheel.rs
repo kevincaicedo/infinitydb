@@ -359,28 +359,8 @@ impl TtlWheel {
             self.file(fresh, self.cursor_ms);
             return Placement::Moved;
         }
-        let successor = self.pool[at as usize].next();
-        if successor != NIL && !cfg!(inf_canary_wheel_tombstone_every_removal) {
-            self.refile_as(hash, at, successor, deadline_ms);
-            return Placement::Moved;
-        }
         self.remove(hash);
         if self.file_new(hash, deadline_ms) { Placement::Moved } else { Placement::Refused }
-    }
-
-    /// Rule 3's `Moved` where node `at` has a successor: what its removal
-    /// (rule 4) and the filing leave, in one step. The removal frees the
-    /// successor's position, the filing takes that very one off the free
-    /// list, and the shard has one entry fewer to take the new one, so
-    /// nothing is allocated and nothing can be refused. The two hashes trade
-    /// nodes and no entry leaves its shard: a removal there reads the node
-    /// of each neighbour up to the next empty slot.
-    fn refile_as(&mut self, hash: u64, at: u32, successor: u32, deadline_ms: u64) {
-        let moved = self.pool[successor as usize];
-        self.members.trade((hash, at), (moved.hash, successor));
-        self.pool[at as usize] = moved;
-        self.pool[successor as usize] = Node::new(hash, deadline_ms, NIL);
-        self.file(successor, self.cursor_ms);
     }
 
     /// Unschedules `hash` in O(1) (rule 4): the successor's contents move
@@ -872,93 +852,6 @@ mod tests {
         assert!(drain_all(&mut wheel, 200).is_empty(), "a tombstone fires no callback");
         assert_eq!(wheel.tombstones(), 0, "freed when its slot drained");
         assert_eq!(wheel.audit_links(), (0, 0));
-    }
-
-    /// Rules 3 and 4 to the letter: a node that fires too late is removed,
-    /// then one is allocated and filed.
-    fn place_by_removal(wheel: &mut TtlWheel, hash: u64, deadline_ms: u64) -> Placement {
-        let filed = wheel.node_deadline(hash);
-        if filed.is_some_and(|filed| filed <= deadline_ms) {
-            return Placement::Held;
-        }
-        let moved = wheel.remove(hash);
-        match (wheel.file_new(hash, deadline_ms), moved) {
-            (true, true) => Placement::Moved,
-            (true, false) => Placement::Filed,
-            (false, _) => Placement::Refused,
-        }
-    }
-
-    /// Everything a wheel holds but where an entry stands in its shard.
-    fn state(wheel: &TtlWheel) -> impl PartialEq + core::fmt::Debug {
-        let mut entries: Vec<_> = wheel.members.entries(&wheel.pool).collect();
-        entries.sort_unstable();
-        let lists = (wheel.heads, wheel.occupied, wheel.overflow, wheel.free);
-        let counts = (wheel.nodes_in_use, wheel.tombstones, wheel.cursor_ms, wheel.live_bytes());
-        let pool: Vec<_> = wheel.pool.iter().map(|node| (node.hash, node.packed)).collect();
-        (entries, lists, counts, pool)
-    }
-
-    /// A nearer deadline that trades nodes leaves what a removal and a
-    /// filing leave (ADR-0008 A1 rules 3 and 4): the same node in the same
-    /// list for each hash, the same free list, the same outcome at a full
-    /// budget. The hashes share a shard, a fingerprint and a home, so a
-    /// successor's entry stands beside the key's own; few deadlines give
-    /// every key a successor, and a key's own tombstone among them.
-    #[test]
-    fn a_nearer_deadline_leaves_the_wheel_as_a_removal_and_a_filing_do() {
-        let budget = WheelNodesMax::new(24).expect("small");
-        let mut wheels = [TtlWheel::new(0, budget), TtlWheel::new(0, budget)];
-        let mut x: u64 = 0x9E37_79B9;
-        let mut rand = move || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
-        };
-        let (mut now, mut seen) = (0u64, BTreeMap::new());
-        for _ in 0..if cfg!(miri) { 400 } else { 40_000 } {
-            let hash = 0x2A5A_0000_0000_0000 | ((rand() % 28) << 16);
-            match rand() % 16 {
-                0 => {
-                    now += rand() % 300;
-                    let fired = wheels.each_mut().map(|wheel| drain_all(wheel, now));
-                    assert_eq!(fired[0], fired[1], "the same nodes fire, in the same order");
-                }
-                1 | 2 => {
-                    let removed = wheels.each_mut().map(|wheel| wheel.remove(hash));
-                    assert_eq!(removed[0], removed[1]);
-                }
-                _ => {
-                    let deadline = now + [40, 80, 600, 1_200, HORIZON_MS * 2][rand() as usize % 5];
-                    let [traded, stepped] = &mut wheels;
-                    let outcome = traded.place(hash, deadline);
-                    assert_eq!(outcome, place_by_removal(stepped, hash, deadline));
-                    *seen.entry(format!("{outcome:?}")).or_insert(0u32) += 1;
-                }
-            }
-            assert_eq!(state(&wheels[0]), state(&wheels[1]));
-        }
-        assert_eq!(seen.len(), 4, "each outcome is met: {seen:?}");
-    }
-
-    /// The trade moves two entries' nodes and no entry: each hash of the
-    /// shard stands where it stood, so no neighbour's node was read.
-    #[test]
-    fn a_nearer_deadline_moves_no_entry_in_its_shard() {
-        let mut wheel = wheel();
-        let hashes: Vec<u64> = (0..40).map(|i| 0x2A5A_0000_0000_0000 | (i << 16)).collect();
-        for hash in &hashes {
-            assert_eq!(wheel.place(*hash, 100_000), Placement::Filed);
-        }
-        let places = |wheel: &TtlWheel| wheel.members.places(&wheel.pool);
-        let before = places(&wheel);
-        for hash in &hashes[1..] {
-            assert_eq!(wheel.place(*hash, 50_000), Placement::Moved);
-            assert_eq!(wheel.node_deadline(*hash), Some(50_000));
-            assert_eq!(places(&wheel), before);
-        }
-        assert_eq!((wheel.tombstones(), wheel.audit_links()), (0, (0, 0)));
     }
 
     #[test]
