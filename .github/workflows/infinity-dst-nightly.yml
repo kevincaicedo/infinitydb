@@ -248,7 +248,7 @@ jobs:
         run: cargo build --release -p inf-sim --features dst --bin inf-sim
       - name: ambient sweep (2,000 seeds, as `just ambient-sweep` runs them)
         env:
-          INF_SWEEP_SHARDS: "4"
+          INF_SWEEP_SHARDS: "2"
         run: |
           # The step's exit is the sweep's verdict: pipefail reads it through tee.
           base=$(( ${{ github.run_id }} % 0xFFFFFFFF ))

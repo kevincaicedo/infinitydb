@@ -7,8 +7,9 @@ use super::points::{Command, POINTS};
 /// Seeds of a shard past which each point must have struck.
 const SHARD_SEEDS_JUDGED: u64 = 100;
 /// Seeds of a shard past which each must have struck under each command of its
-/// row: a stopping point under one verb is the rarest.
-const COMMAND_SEEDS_JUDGED: u64 = 500;
+/// row: a stopping point under one verb is the rarest, once in 100 lives. So the
+/// sweep runs in shards no smaller than this.
+const COMMAND_SEEDS_JUDGED: u64 = 1_000;
 
 /// What a life met beside its strikes: how its storms ended, and what its
 /// checks read.

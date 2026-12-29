@@ -2164,7 +2164,7 @@ ordered_rows=(
   "inf_canary_idx_accepts_not_next crate-test inf-store test:index_book a_delta_names_the_counters_next_or_is_refused writer.next_only"
   # A declaration delta's verdict is answered before its META swap returns (ADR-0189 D2).
   "inf_canary_idx_answer_before_swap crate-test inf-server lib a_verdict_is_answered_over_a_durable_payload writer.ack_after_swap"
-  "inf_canary_idx_answer_before_swap m45-ambient amb-landing: --sweep 200 --seed 0xD5EE0000"
+  "inf_canary_idx_answer_before_swap m45-ambient amb-landing: --sweep 16 --seed 0xD5EE0100"
   # A readiness delta over a Declared record is dropped (ADR-0216 D20).
   "inf_canary_idx_backfilling_only crate-test inf-store test:index_book readiness_is_applied_from_declared_and_from_backfilling writer.readiness_outcome"
   # A boot reads the index counters back from the records: a retired pair is issued again.

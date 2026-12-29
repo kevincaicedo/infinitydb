@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use inf_store::{AttachState, IndexId, IndexState, NsId};
+use inf_store::{AttachState, IndexId, IndexState, NsId, ParkedBy, StopCause};
 
 use super::points::{Command, Strikes};
 use super::verbs::NAMES;
@@ -34,6 +34,13 @@ impl IndexCopy {
 
     pub(super) fn parked(self) -> bool {
         matches!(self.state, Some(AttachState::Parked(_)))
+    }
+
+    /// Parked as a build is for its own shortage, or by the mark of the cell
+    /// that was.
+    fn parked_for_shortage(self) -> bool {
+        use ParkedBy::{Mark, Stop};
+        matches!(self.state, Some(AttachState::Parked(Mark(_) | Stop(StopCause::Shortage))))
     }
 }
 
@@ -124,7 +131,9 @@ impl Watch {
                 self.struck.remove(&(cell, name));
             }
             let was = before.is_some_and(IndexCopy::stopped);
-            if copy.stopped() && !was && !self.strikes.degraded() {
+            let served = before.is_some_and(IndexCopy::serves);
+            let build = self.strikes.parked_a_build() && !served && copy.parked_for_shortage();
+            if copy.stopped() && !was && !self.strikes.degraded() && !build {
                 let text = format!("cell {cell}'s {name} is {:?} with no strike", copy.state);
                 violations.push_named("amb-cause", text);
             }

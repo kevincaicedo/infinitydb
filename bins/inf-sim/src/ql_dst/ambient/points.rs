@@ -32,6 +32,9 @@ pub(crate) enum Does {
     /// Refuses a write or a verb, or fails a page: a line, nothing else; or
     /// closes a connection past its queue.
     Refuses,
+    /// Refuses a write; or, where a building index's share alone meets it,
+    /// parks that build and lets the write go on.
+    RefusesOrParksBuild,
     /// Stops an index on its cell; it may refuse a write too.
     Degrades,
     /// Ends the node where the catalog's writer meets it.
@@ -63,7 +66,7 @@ const WALKED: &[Command] = &[Command::Create, Command::Rebuild];
 const VERBS: &[Command] = &[Command::Create, Command::Rebuild, Command::Drop];
 
 pub(crate) const POINTS: &[Point] = &[
-    point(store::IDX_RESERVE_REFUSE, 200, Does::Refuses, &[Command::Write]),
+    point(store::IDX_RESERVE_REFUSE, 200, Does::RefusesOrParksBuild, &[Command::Write]),
     point(store::IDX_SCRATCH_REFUSE, 150, Does::Degrades, &[Command::Write]),
     point(store::IDX_BACKING_REFUSE, 400, Does::Degrades, &[Command::Write]),
     point(store::IDX_HEAP_FULL, 5_000, Does::Degrades, &[Command::Write]),
@@ -280,6 +283,12 @@ impl Strikes {
     /// Whether a strike of this round may have stopped an index.
     pub(crate) fn degraded(&self) -> bool {
         self.round.iter().any(|s| POINTS[s.point].does == Does::Degrades)
+    }
+
+    /// Whether a strike of this round may have parked a build, and no index
+    /// that serves.
+    pub(crate) fn parked_a_build(&self) -> bool {
+        self.round.iter().any(|s| POINTS[s.point].does == Does::RefusesOrParksBuild)
     }
 
     /// The round's strikes in step order, for a red life's reader.
