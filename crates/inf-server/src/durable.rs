@@ -187,14 +187,17 @@ impl FillConfig {
 
     /// The pure decision (unit-pinned; the LOG step adds the timer):
     /// hold the pending frame when the policy is on, the frame lands on
-    /// an aligned segment, its plan is `Plain` (no barrier to carry), it
-    /// is below `target_bytes` on-device, and — once the episode's clock
-    /// `since` is running — the window has not elapsed. `since == None`
-    /// is the episode's first sight: the hold starts now.
+    /// an aligned segment, its plan is `Plain` (no barrier to carry), no
+    /// sync is due over it (`due`: a due that waits for the flush that is
+    /// out plans `Plain` too), it is below `target_bytes` on-device, and —
+    /// once the episode's clock `since` is running — the window has not
+    /// elapsed. `since == None` is the episode's first sight: the hold
+    /// starts now.
     #[must_use]
     pub fn decide(
         &self,
         plan: SealPlan,
+        due: bool,
         layout: inf_log::FrameLayout,
         frame_len: u32,
         since: Option<Nanos>,
@@ -203,7 +206,7 @@ impl FillConfig {
         if !self.enabled() || layout != inf_log::FrameLayout::Aligned {
             return FillDecision::Seal;
         }
-        if plan != SealPlan::Plain || layout.padded_len(frame_len) >= self.target_bytes {
+        if due || plan != SealPlan::Plain || layout.padded_len(frame_len) >= self.target_bytes {
             return FillDecision::Seal;
         }
         match since {
@@ -1439,7 +1442,10 @@ impl<F: SegmentFs> DurableCell<F> {
         let layout =
             if rotation_due { self.rotor.next_layout() } else { self.rotor.active_layout() };
         let since = self.fill_episode.map(|episode| episode.since);
-        match self.fill.decide(plan, layout, frame_len, since, cx.now) {
+        // Canary: the hold reads the plan alone, so a frame whose sync waits
+        // for the flush that is out waits for fill as well.
+        let due = self.commit.sync_due() && !cfg!(inf_canary_fill_holds_a_due_frame);
+        match self.fill.decide(plan, due, layout, frame_len, since, cx.now) {
             FillDecision::Seal => false,
             FillDecision::Hold if self.fill_episode.is_some() => true,
             FillDecision::Hold => {
@@ -2328,7 +2334,7 @@ mod fill_tests {
         let fill = FillConfig::DESIGN_POINT;
         let t0 = Nanos::from_micros(10);
         let d = |frame_len: u32, since: Option<Nanos>, now: Nanos| {
-            fill.decide(SealPlan::Plain, FrameLayout::Aligned, frame_len, since, now)
+            fill.decide(SealPlan::Plain, false, FrameLayout::Aligned, frame_len, since, now)
         };
         assert_eq!(d(2_400, None, t0), FillDecision::Hold, "first sight: the hold starts");
         assert_eq!(d(2_400, Some(t0), t0 + Nanos::from_micros(999)), FillDecision::Hold);
@@ -2338,28 +2344,41 @@ mod fill_tests {
         assert_eq!(d((8 << 10) + 1, None, t0), FillDecision::Hold, "padded to 12 KiB: below");
         assert_eq!(d((12 << 10) + 1, None, t0), FillDecision::Seal, "padded to 16 KiB: at");
         assert_eq!(
-            FillConfig::default().decide(SealPlan::Plain, FrameLayout::Aligned, 100, None, t0),
+            FillConfig::default().decide(
+                SealPlan::Plain,
+                false,
+                FrameLayout::Aligned,
+                100,
+                None,
+                t0
+            ),
             FillDecision::Seal,
             "policy off"
         );
         assert_eq!(
-            fill.decide(SealPlan::Plain, FrameLayout::Packed, 100, None, t0),
+            fill.decide(SealPlan::Plain, false, FrameLayout::Packed, 100, None, t0),
             FillDecision::Seal,
             "no padding on a packed segment — nothing to fill against"
         );
     }
 
     /// A frame whose plan carries a barrier is never held (ADR-0089 D1;
-    /// the arm that held them was measured and `Rejected`). A waiting
-    /// frame never reaches the policy: it takes a sealable plan.
+    /// the arm that held them was measured and `Rejected`), nor one whose
+    /// due waits for the flush that is out and which so plans `Plain`. A
+    /// waiting frame never reaches the policy: it takes a sealable plan.
     #[test]
-    fn barrier_carrying_frames_are_never_held() {
+    fn barrier_carrying_and_due_frames_are_never_held() {
         let t0 = Nanos::from_micros(10);
-        for plan in [SealPlan::WriteThrough, SealPlan::LinkedFsync] {
+        for (plan, due) in [
+            (SealPlan::WriteThrough, true),
+            (SealPlan::LinkedFsync, true),
+            (SealPlan::LinkedFsync, false),
+            (SealPlan::Plain, true),
+        ] {
             assert_eq!(
-                FillConfig::DESIGN_POINT.decide(plan, FrameLayout::Aligned, 100, None, t0),
+                FillConfig::DESIGN_POINT.decide(plan, due, FrameLayout::Aligned, 100, None, t0),
                 FillDecision::Seal,
-                "{plan:?}"
+                "{plan:?}, due {due}"
             );
         }
     }

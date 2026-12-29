@@ -68,6 +68,8 @@ mod ckpt_gate;
 mod client;
 mod commit;
 #[cfg(test)]
+mod fill_hold;
+#[cfg(test)]
 mod idle;
 #[cfg(test)]
 mod lastsave;
