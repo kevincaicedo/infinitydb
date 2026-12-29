@@ -71,8 +71,10 @@ pub enum MutationEffect<'a> {
 
 impl<'a> MutationEffect<'a> {
     /// The record-v1 encoding of this effect — the encoder registry of the
-    /// milestone §3.2 seam. Inlined with the encoder behind it: a caller names
-    /// its effect, so only that variant's code is left at its site.
+    /// milestone §3.2 seam.
+    ///
+    /// Inlined with the encoder behind it: a caller names its effect, so only
+    /// that variant's code is left at its site.
     #[must_use]
     #[inline]
     pub fn record(&self) -> RecordView<'a> {
