@@ -862,6 +862,8 @@ pub(crate) struct DurableCell<F: SegmentFs> {
     /// §8.4: a terminal log-I/O error freezes the cell's durable plane
     /// (checked before fail-stop so tests can observe the frozen state).
     pub failed: bool,
+    /// What the last admission let in, of a test build.
+    pub allowance: admission::Allowance,
 }
 
 impl<F: SegmentFs> DurableCell<F> {
@@ -977,6 +979,7 @@ impl<F: SegmentFs> DurableCell<F> {
             fsyncs_last_sec: 0,
             acks_last_sec: 0,
             failed: false,
+            allowance: admission::Allowance::default(),
         }
     }
 
@@ -992,6 +995,7 @@ impl<F: SegmentFs> DurableCell<F> {
     /// estimate, so refusal here is an invariant violation, not
     /// backpressure. Returns the record's durable seq.
     pub fn stage(&mut self, effect: &MutationEffect<'_>, class: FsyncClass) -> u64 {
+        self.allowance.take(effect);
         // Canary: an effect applied under a walk is staged past its footer.
         #[cfg(inf_canary_stage_past_footer)]
         {
@@ -1025,6 +1029,7 @@ impl<F: SegmentFs> DurableCell<F> {
         class: FsyncClass,
     ) -> u64 {
         assert!(!self.failed, "staging into a failed durable cell");
+        self.allowance.take(effect);
         let _at =
             table.stage_wal(&mut self.staging, effect).expect("admission pre-checked by admit");
         self.commit.note_staged(class);

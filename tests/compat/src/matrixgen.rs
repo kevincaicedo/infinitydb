@@ -1175,7 +1175,11 @@ pub fn render() -> String {
     push("the remaining typed `-BUSY` emitters are the document exact late");
     push("admission and the tiered cold-read queue cap, both counted");
     push("(`log_admission_busy`) and expected ≈ 0 — a climbing rate is a finding,");
-    push("not designed behaviour. One more is a tiered command's: when other clients");
+    push("not designed behaviour. The first of them judges an edit in place too: a");
+    push("`JSON.NUMINCRBY`, `JSON.NUMMULTBY` or `JSON.TOGGLE` of a document whose image");
+    push("is within some 300 bytes of the staging bound below (1,500 under the longest");
+    push("key, and four more for each byte of its path) can answer it while other writes");
+    push("wait in the buffer. One more is a tiered command's: when other clients");
     push("or compaction move its key's record inside every wait of it, past 32 restarts");
     push("it answers `BUSY the key kept changing under this command's cold reads —");
     push("retry`, with nothing of that key changed. More than 32 clients that rewrite");
