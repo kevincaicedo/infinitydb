@@ -98,7 +98,7 @@ impl Rig {
     }
 
     /// One turn of the cell: a seal step, a round if one is due, a release
-    /// step. Whether anything moved.
+    /// step where one is due. Whether anything moved.
     pub fn turn(&mut self) -> bool {
         let sealed = if self.table.demote_due() { self.table.seal_slice() } else { 0 };
         let round = self.table.flush_pending(&self.flush);
@@ -107,7 +107,7 @@ impl Rig {
         if round {
             self.run_round();
         }
-        sealed + self.table.release_slice() > 0 || round
+        sealed + self.table.release_if_due(self.flush.disk_bytes()) > 0 || round
     }
 
     /// Executes the staged round as the cell's writer does, then its effects.

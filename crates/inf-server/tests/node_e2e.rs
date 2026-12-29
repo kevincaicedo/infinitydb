@@ -12005,6 +12005,10 @@ mod everysec_age;
 #[path = "node_e2e/cold_head_reads.rs"]
 mod cold_head_reads;
 
+/// What a tiered namespace keeps in memory, in a file of its own.
+#[path = "node_e2e/budget_residency.rs"]
+mod budget_residency;
+
 /// Clients that write their pipeline before they read, in a file of its own.
 #[path = "node_e2e/slow_reader.rs"]
 mod slow_reader;

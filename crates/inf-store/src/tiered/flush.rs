@@ -160,6 +160,28 @@ impl TieredTable {
         sealed
     }
 
+    /// Whether the head has to follow the flush now (ADR-0053 D1): the committed window is
+    /// within a slice of the budget, a write or a move waits for room above the head
+    /// (ADR-0257 D4), or the disk is pressed at `tier_file_bytes`, since compaction takes a file
+    /// that lies wholly below the head (ADR-0059 D1). Else the flushed records stay in memory,
+    /// and a command on one of them reads no disk.
+    #[must_use]
+    fn release_due(&self, tier_file_bytes: u64) -> bool {
+        let low = self.demote.mem_budget_bytes.saturating_sub(self.demote.slice_bytes);
+        self.space.report().committed_bytes > low
+            || self.need_above(self.space.head().to_raw())
+            || self.disk_admit.device_full
+            || self.compaction_pressure(tier_file_bytes)
+            // Canary: the head follows each flush, so a table far under its budget reads the disk.
+            || cfg!(inf_canary_release_at_flush)
+    }
+
+    /// The cell's release step: [`release_slice`](Self::release_slice) where the head has to
+    /// follow the flush, `0` where the flushed records stay.
+    pub fn release_if_due(&mut self, tier_file_bytes: u64) -> u64 {
+        if self.release_due(tier_file_bytes) { self.release_slice() } else { 0 }
+    }
+
     /// One release step (ADR-0053 D3): advances the head toward the
     /// release ceiling — the flushed watermark, clamped to the walk pin
     /// while a hybrid checkpoint walk is in flight (its watermark, or its

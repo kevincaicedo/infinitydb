@@ -691,7 +691,7 @@ impl Books {
                 rig.table.seal_slice();
             }
             let slice = rig.table.flush_slice(&mut rig.flush).expect("the slice flushes");
-            rig.table.release_slice();
+            rig.table.release_if_due(rig.flush.disk_bytes());
             if slice.gaps_crossed > 0 {
                 self.see("a hole crossed by a slice");
             }

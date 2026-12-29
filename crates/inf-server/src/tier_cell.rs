@@ -1452,7 +1452,7 @@ impl<F: SegmentFs + Clone> TierCell<F> {
         // turn's, after every namespace was visited.
         let sealed = if table.demote_due() { table.seal_slice() } else { 0 };
         let advanced = advance_round(table, t, stats, now_us);
-        let released = table.release_slice();
+        let released = table.release_if_due(t.tier_file_bytes().used);
         if (sealed | released) > 0 {
             units += 1 + ((sealed + released) / 4096) as u32;
         }

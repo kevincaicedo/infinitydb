@@ -784,6 +784,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_region_never_cut)',
     'cfg(inf_canary_registration_ignored)',
     'cfg(inf_canary_registry_dropped_at_closed)',
+    'cfg(inf_canary_release_at_flush)',
     'cfg(inf_canary_release_early)',
     'cfg(inf_canary_release_missing)',
     'cfg(inf_canary_release_moves_occupant)',

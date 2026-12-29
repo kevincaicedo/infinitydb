@@ -438,7 +438,7 @@ fn a_stalls_seal_leaves_a_commit_the_files_its_walk_counted() {
         if rig.flush.round_active() {
             rig.run_round();
         }
-        rig.table.release_slice();
+        rig.table.release_if_due(rig.flush.disk_bytes());
     }
     panic!("VACUOUS: no file was sealed for a stall beside the retry");
 }
