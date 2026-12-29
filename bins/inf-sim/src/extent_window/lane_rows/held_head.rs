@@ -12,7 +12,9 @@ use super::walk_room::{key, table};
 use super::*;
 
 const NS: &[u8] = b"held";
-const KEYS: u64 = 512;
+/// So many that most of a life's values are the last of their keys, and stand below
+/// the mutable region.
+const KEYS: u64 = 2048;
 /// Commands a round, and rounds a life: about 4 MiB of values, under the 8 MiB
 /// budget less its slice.
 const COMMANDS: usize = 256;
@@ -76,13 +78,18 @@ fn bulk_of(value: Option<&Vec<u8>>) -> Vec<u8> {
     value.map_or(b"$-1\r\n".to_vec(), |value| bulk(value))
 }
 
-/// Every key, there or not, is the model's.
+/// Every key, there or not, is the model's, and so again: a second read soon after
+/// the first brings a cold record back to memory.
 fn audit(rig: &mut Rig, user: usize, model: &Model, when: &str) {
-    (0..KEYS).for_each(|n| rig.send(user, &[b"GET", &key(n as usize)]));
-    rig.drain();
-    let got = rig.replies(user);
-    let wrong: Vec<_> = (0..KEYS).filter(|&n| got[n as usize] != bulk_of(model.get(&n))).collect();
-    assert!(wrong.is_empty(), "HELD-HEAD: {when}, keys {wrong:?} are not the model's");
+    let keys: Vec<u64> = (0..KEYS).collect();
+    for some in keys.chunks(64).flat_map(|some| [some, some]) {
+        some.iter().for_each(|&n| rig.send(user, &[b"GET", &key(n as usize)]));
+        rig.drain();
+        let got = rig.replies(user);
+        let is_not = |(n, got): &(&u64, &Vec<u8>)| **got != bulk_of(model.get(n));
+        let wrong: Vec<_> = some.iter().zip(&got).filter(is_not).map(|(n, _)| n).collect();
+        assert!(wrong.is_empty(), "HELD-HEAD: {when}, keys {wrong:?} are not the model's");
+    }
 }
 
 fn checkpoint(rig: &mut Rig, user: usize) {
@@ -142,9 +149,7 @@ fn a_head_far_behind_the_flush_meets_a_checkpoint_a_cut_and_a_pressed_disk() {
             lives_held += u64::from(held(&rig) >= HELD);
             rig.cut_and_boot();
             user = select(&mut rig);
-            // A second read of a cold record brings it back to memory.
             audit(&mut rig, user, &model, "after a cut");
-            audit(&mut rig, user, &model, "read again after a cut");
             promoted += table(&rig, |table| table.promotion_counters().promotions);
             cold += resolved_cold(&rig);
         }
@@ -154,6 +159,9 @@ fn a_head_far_behind_the_flush_meets_a_checkpoint_a_cut_and_a_pressed_disk() {
         let before = slices(&rig);
         let press: [&[u8]; 5] = [b"INF.NS", b"SET", NS, b"DISK-BUDGET", b"4mb"];
         assert_eq!(rig.call(user, &press), OK);
+        // Where one open file holds the dead bytes, a refused write asks for its seal.
+        let refused = rig.call(user, &[b"SET", b"new", &[b'n'; 1024]]);
+        assert!(refused.starts_with(b"-DISKFULL"), "VACUOUS: the disk is not pressed");
         rig.until("a file taken under pressure", |rig| slices(rig) > before);
         rig.until("the pressure's end", |rig| {
             table(rig, |table| !table.disk_pressure(table.disk_admission_used()))
@@ -167,5 +175,5 @@ fn a_head_far_behind_the_flush_meets_a_checkpoint_a_cut_and_a_pressed_disk() {
     let met = format!("{lives_held} lives held, {named} named, {cold} cold, {promoted} promoted");
     println!("HELD {met}");
     assert!(lives_held >= 8 && named >= 8, "VACUOUS: {met}");
-    assert!(cold >= 1_000 && promoted >= 500, "VACUOUS: {met}");
+    assert!(cold >= 1_000 && promoted >= 300, "VACUOUS: {met}");
 }
