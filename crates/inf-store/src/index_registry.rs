@@ -48,7 +48,7 @@ pub const INDEX_PROGRAM_MAX: usize = 4096;
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct IndexId(pub u32);
 
-/// Lifecycle state (§3.2 freeze; transitions per ADR-0075 D3). Used at
+/// Lifecycle state (transitions per ADR-0216 D2). Used at
 /// both scopes — see the module docs.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum IndexState {
@@ -144,7 +144,7 @@ pub enum IndexError {
     InvalidName,
     /// The [`INDEXES_PER_NODE_MAX`] cap (documented limit, ADR-0216 D10).
     TooManyIndexes,
-    /// An ADR-0075 D3-illegal lifecycle edge — explicit, never a silent no-op.
+    /// An ADR-0216 D2-illegal lifecycle edge — explicit, never a silent no-op.
     InvalidTransition {
         from: IndexState,
         to: IndexState,
@@ -691,8 +691,8 @@ impl IndexRegistry {
         removed
     }
 
-    /// One catalog-state transition, checked by `can_transition` (ADR-0075
-    /// D3). The rebuild edge (`Ready → Backfilling`) is not one of them:
+    /// One catalog-state transition, checked by `can_transition` (ADR-0216
+    /// D2). The rebuild edge (`Ready → Backfilling`) is not one of them:
     /// [`rebuild`](Self::rebuild) takes it with a new generation and refuses
     /// one at or below the current, because a same-generation rebuild would
     /// let stale cursors and sidecars bind the new contents.
@@ -737,7 +737,7 @@ impl IndexRegistry {
     }
 
     /// One cell-machine transition (this cell's backfill progress),
-    /// same ADR-0075 D3 edge set.
+    /// same ADR-0216 D2 edge set.
     ///
     /// # Errors
     /// `Unknown` / the explicit `InvalidTransition`.

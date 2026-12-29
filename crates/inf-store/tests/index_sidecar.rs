@@ -518,7 +518,7 @@ fn sidecar_load_and_catchup_converge_to_oracle() {
         assert_eq!(
             ks2.idx_registry().was_ready(IndexId(id)),
             Some(true),
-            "the ADR-0075 D4 hint survives the reboot"
+            "the ADR-0216 D8 hint survives the reboot"
         );
     }
     let mut loader = SidecarLoader::open(&mut ks2, now, ANCHOR);
