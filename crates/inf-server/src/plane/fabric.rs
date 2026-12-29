@@ -161,7 +161,7 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
             // Memory namespaces never queue behind durable pressure
             // (namespace isolation). `fabric_in` wakes the pump after
             // this batch.
-            if shared.diverts_to_pump(from, NsId(ns)) {
+            if shared.diverts_to_pump(from_lane, NsId(ns)) {
                 park_ns_apply(shared, from_lane, token, NsId(ns), proto, argv, program, staged);
                 return;
             }

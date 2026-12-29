@@ -343,9 +343,12 @@ fn a_flat_apply_waits_behind_the_one_its_pump_holds() {
     };
     shared.store.borrow_mut().ns_create(spec, &census).expect("a fresh flat namespace");
     shared.ns_pumps.borrow_mut()[1] = PumpState::Idle;
-    assert!(!shared.diverts_to_pump(origin, ns), "a parked pump holds nothing");
+    assert!(
+        !shared.diverts_to_pump((origin, LaneNumber::default()), ns),
+        "a parked pump holds nothing"
+    );
     shared.ns_pumps.borrow_mut()[1] = PumpState::Runs;
-    assert!(shared.diverts_to_pump(origin, ns), "divert-passed-the-pump");
+    assert!(shared.diverts_to_pump((origin, LaneNumber::default()), ns), "divert-passed-the-pump");
 }
 
 /// Makes `key`'s record cold in `shared`'s tiered table, then overwrites

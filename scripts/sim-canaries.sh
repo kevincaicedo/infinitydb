@@ -1631,7 +1631,7 @@ ordered_rows=(
   # (k = 1), over the idle-resident tool's 256 KiB control a cell, which the plain node's three
   # boots stay within. The bytes are that product at the stride the plane's layout test prints;
   # a stride that moves moves them with it.
-  "inf_canary_conn_slots_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 7040000 --control-bytes-cell 262144 --plant-row conn-tasks"
+  "inf_canary_conn_slots_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 7020000 --control-bytes-cell 262144 --plant-row conn-tasks"
   # A finished conn task's header is reclaimed once no waker names it, so a settled node holds no
   # Retired conn header (O1's leak clause). Planted, the pump keeps a clone of its own waker past
   # its return: the reset client's header stays Retired with every per-step clause green.
@@ -1865,6 +1865,9 @@ ordered_rows=(
   # Planted, the refusal is forgotten at the next refresh, which leaves a few bytes to admit: the
   # table is refused for good beside its dead bytes.
   "inf_canary_disk_refusal_forgotten crate-test inf-store test:tiered_diskfull a_refused_write_is_given_the_dead_bytes_of_its_table refused beside dead bytes"
+  # A flat durable apply goes by the pump while its lane number has a lane open, which may hold what its
+  # connection sent before. Planted, it runs inline and the earlier write lands after it.
+  "inf_canary_divert_passes_the_lane crate-test inf-sim lib a_flat_write_behind_its_own_in_a_lane_keeps_its_order later-write-lost"
   # The divert parks an origin's durable apply behind its pump while the pump is applying or
   # holds its work (ADR-0083 D1): one connection's commands take effect in the order it sent them
   # (ADR-0255 D1). Planted, the queue alone diverts, and an apply passes the one its pump holds.
@@ -2260,6 +2263,9 @@ ordered_rows=(
   # A lane whose command waited for the device goes behind one that waits for a task (ADR-0255
   # D3). Planted, it keeps its task until it is empty, which sixteen pipelines never are.
   "inf_canary_lane_keeps_task crate-test inf-sim lib a_lane_gives_its_task_up_to_one_that_waits lane-kept-task"
+  # A command that waits for staging room in a lane says nothing of its origin's pump. Planted, it says
+  # that the pump runs, which had parked idle: nothing wakes it for the origin's next command.
+  "inf_canary_lane_speaks_for_pump crate-test inf-sim lib a_wait_for_room_in_a_lane_leaves_its_origins_pump_alone pump-never-woken"
   # A command whose connection has a lane open joins it (ADR-0255 D1). Planted, the pump runs it:
   # a small write, a read and a count pass the blob write ahead of them.
   "inf_canary_lane_test_skipped crate-test inf-sim lib a_pipeline_around_a_blob_reads_as_on_one_cell pipeline-reordered"

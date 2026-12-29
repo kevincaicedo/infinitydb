@@ -187,6 +187,17 @@ enum Located {
     Fail(&'static str),
 }
 
+/// How much of a cold record its reader needs.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ColdNeed {
+    /// All of it: its value is served, copied or promoted.
+    Record,
+    /// Its key, length and version, which its key window holds: a window of
+    /// one or two frames and not the pool's four, as `SCAN` reads to name a
+    /// key (ADR-0055 D4). Beside a flush, a longer read waits longer.
+    Head,
+}
+
 /// Whether a verified cold fetch feeds the ADR-0085 promotion hook.
 /// Reads do; the write funnels' resolves never do — a write's
 /// `overwrite` already copies to the tail, so promoting first would
@@ -211,6 +222,24 @@ impl PromoteOnCold {
             return PromoteOnCold::ReadInline;
         }
         self
+    }
+}
+
+impl ColdNeed {
+    /// The bytes the first window is planned to hold.
+    fn first_len(self) -> usize {
+        match self {
+            ColdNeed::Record => TieredTable::RECORD_HEADER_LEN,
+            ColdNeed::Head => TieredTable::KEY_PREFIX_LEN,
+        }
+    }
+
+    /// The bytes needed of a record of `len` bytes.
+    fn part_of(self, len: usize) -> usize {
+        match self {
+            ColdNeed::Record => len,
+            ColdNeed::Head => len.min(TieredTable::KEY_PREFIX_LEN),
+        }
     }
 }
 
@@ -462,6 +491,7 @@ fn read_window<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     ns: NsId,
     at: LogicalAddr,
     len: usize,
+    need: ColdNeed,
 ) -> Result<ColdPlan, &'static str> {
     let tier = shared.tier.borrow();
     let Some(t) = tier.as_ref().and_then(|t| t.ns(ns)) else {
@@ -470,7 +500,11 @@ fn read_window<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let Some(cold) = tier.as_ref().and_then(|t| t.cold.clone()) else {
         return Err(ERR_COLD_IO);
     };
-    let Some((fd, key, offset, frames, skip)) = t.plan_cold_read(at, len) else {
+    let planned = match need {
+        ColdNeed::Record => t.plan_cold_read(at, len),
+        ColdNeed::Head => t.plan_cold_prefix(at, len),
+    };
+    let Some((fd, key, offset, frames, skip)) = planned else {
         // A slot is repointed before its file leaves the catalog.
         debug_assert!(false, "cold slot outside every catalogued file");
         return Err(ERR_COLD_IO);
@@ -574,7 +608,10 @@ async fn resolve<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, S: 
     let located = match look(shared, ns, key, hash) {
         Ok(Located::Ram(inline)) => return Ok(Resolved::Ram(inline)),
         Ok(located) => located,
-        Err(cold) => locate_cold(shared, ns, cold, hash, promote.at_seat::<S>()).await,
+        Err(cold) => {
+            let sought = seek_cold(shared, ns, cold, ColdNeed::Record).await;
+            serve_sought(shared, ns, hash, sought, promote.at_seat::<S>())
+        }
     };
     Ok(match located {
         Located::Miss => Resolved::Miss,
@@ -606,8 +643,57 @@ fn note_read_failed<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     }
 }
 
+/// What a finished search answers a reader of the whole record.
+fn serve_sought<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    ns: NsId,
+    hash: u64,
+    sought: Sought,
+    promote: PromoteOnCold,
+) -> Located {
+    match sought {
+        Sought::Read { addr, image } => serve_cold_image(shared, ns, hash, addr, image, promote),
+        Sought::Settled(located) => located,
+    }
+}
+
+/// Finds the record that a write displaces without its value, `None` for an
+/// absent key: a cold one is read as far as its key alone.
+async fn displaced<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    ns: NsId,
+    key: &[u8],
+    hash: u64,
+) -> Result<Displaced, &'static str> {
+    let located = match look(shared, ns, key, hash) {
+        Ok(located) => located,
+        Err(cold) => match seek_cold(shared, ns, cold, ColdNeed::Head).await {
+            Sought::Read { addr, image } => return Ok(Some(displaced_cold(addr, &image))),
+            Sought::Settled(located) => located,
+        },
+    };
+    Ok(match located {
+        Located::Miss => None,
+        Located::Ram(inline) => {
+            let ks = shared.store.borrow();
+            let table = ks.tiered_store(ns).expect("resolved on this table");
+            let parts = table.record(inline.addr());
+            Some((inline.addr(), parts.encoded_len, parts.version))
+        }
+        Located::Cold { addr, image } => Some(displaced_cold(addr, &image)),
+        Located::Reference { addr, version, encoded_len, .. } => Some((addr, encoded_len, version)),
+        Located::Fail(line) => return Err(line),
+    })
+}
+
+/// The place of the cold record at `addr`, whose first bytes are `head`.
+fn displaced_cold(addr: LogicalAddr, head: &[u8]) -> (LogicalAddr, usize, u32) {
+    let len = TieredTable::record_len_from_header(head);
+    (addr, len, TieredTable::record_version_from_header(head))
+}
+
 /// Finds one key's record: RAM hit, verified cold fetch, or miss — the S08
-/// hardened loop. What a write that does not need the old value asks.
+/// hardened loop. What a read that opens no extent asks.
 async fn locate<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
@@ -617,7 +703,10 @@ async fn locate<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 ) -> Located {
     match look(shared, ns, key, hash) {
         Ok(located) => located,
-        Err(cold) => locate_cold(shared, ns, cold, hash, promote).await,
+        Err(cold) => {
+            let sought = seek_cold(shared, ns, cold, ColdNeed::Record).await;
+            serve_sought(shared, ns, hash, sought, promote)
+        }
     }
 }
 
@@ -699,21 +788,22 @@ enum Fetched {
     Fail(&'static str),
 }
 
-/// Reads `candidate`'s record, its header's window first and the remainder
-/// after, asking after each read whether the record still stands.
+/// Reads `candidate`'s record, as much of it as `need` says: its header's
+/// window first and the remainder after, asking after each read whether the
+/// record still stands.
 async fn fetch_candidate<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
     search: &KeySearch<'_>,
     candidate: &ColdCandidate,
+    need: ColdNeed,
 ) -> Fetched {
     let mut image: Vec<u8> = Vec::new();
-    // The header's length until a window has named the record's.
-    let mut total = TieredTable::RECORD_HEADER_LEN;
+    // What the first window must hold, until it has named the record's length.
+    let mut total = need.first_len();
     while image.len() < total {
-        let at = candidate.at(image.len());
-        let ColdPlan { wait, frames, skip } = match read_window(shared, ns, at, total - image.len())
-        {
+        let (at, left) = (candidate.at(image.len()), total - image.len());
+        let ColdPlan { wait, frames, skip } = match read_window(shared, ns, at, left, need) {
             Ok(window) => window,
             Err(line) => return Fetched::Fail(line),
         };
@@ -735,7 +825,7 @@ async fn fetch_candidate<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
             return Fetched::Behind;
         }
         let held = frames as usize * inf_log::TIER_FRAME_DATA - skip;
-        match done.bytes(|window| take_window(window, skip, held, &mut image)) {
+        match done.bytes(|window| take_window(window, skip, held, need, &mut image)) {
             Some(len) => total = len,
             None => return Fetched::Fail(ERR_COLD_IO),
         }
@@ -743,53 +833,71 @@ async fn fetch_candidate<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     Fetched::Image(image)
 }
 
-/// Appends to `image` what a landed window holds of its record: `held` bytes
-/// at most, past `skip`. Returns the record's length, or `None` when a frame
-/// fails its CRC.
-fn take_window(window: &[u8], skip: usize, held: usize, image: &mut Vec<u8>) -> Option<usize> {
+/// Appends to `image` what a landed window holds of the part of its record
+/// that `need` names: `held` bytes at most, past `skip`. Returns that part's
+/// length, or `None` when a frame fails its CRC.
+fn take_window(
+    window: &[u8],
+    skip: usize,
+    held: usize,
+    need: ColdNeed,
+    image: &mut Vec<u8>,
+) -> Option<usize> {
     if image.is_empty() {
         inf_log::tier_extract(window, skip, TieredTable::RECORD_HEADER_LEN, image).ok()?;
-        let total = TieredTable::record_len_from_header(image);
+        let total = need.part_of(TieredTable::record_len_from_header(image));
         image.reserve_exact(total - image.len());
         // The extract replaces what it is given: the header is read again.
         inf_log::tier_extract(window, skip, total.min(held), image).ok()?;
         return Some(total);
     }
-    let total = TieredTable::record_len_from_header(image);
+    let total = need.part_of(TieredTable::record_len_from_header(image));
     let mut piece = Vec::new();
     inf_log::tier_extract(window, skip, (total - image.len()).min(held), &mut piece).ok()?;
     image.extend_from_slice(&piece);
     Some(total)
 }
 
+/// Where the search past RAM ended.
+enum Sought {
+    /// At the key's cold record: what was read of it, as asked.
+    Read { addr: LogicalAddr, image: Vec<u8> },
+    /// Without one: a miss, a failure, or a record in RAM by then.
+    Settled(Located),
+}
+
 /// The search past RAM: a cold candidate is read, and its bytes settle it.
 /// Each turn excludes one record for good or spends a restart, and a restart
 /// needs another command or MAINTAIN to have moved the record. A read that
 /// fails is counted.
-async fn locate_cold<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+async fn seek_cold<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
     ColdSearch { mut search, mut candidate }: ColdSearch<'_>,
-    hash: u64,
-    promote: PromoteOnCold,
-) -> Located {
+    need: ColdNeed,
+) -> Sought {
     let mut restarts: u8 = 0;
     let failed = |line| {
         note_read_failed(shared, ns);
-        Located::Fail(line)
+        Sought::Settled(Located::Fail(line))
     };
     loop {
-        match fetch_candidate(shared, ns, &search, &candidate).await {
+        match fetch_candidate(shared, ns, &search, &candidate, need).await {
             Fetched::Image(image) => {
-                let record_key = TieredTable::decode_record(&image).key;
+                let Some(record_key) = TieredTable::key_from_prefix(&image) else {
+                    debug_assert!(false, "what either need reads holds the record's key");
+                    return failed(ERR_COLD_IO);
+                };
                 if let Some(addr) = search.read(candidate, record_key) {
-                    return serve_cold_image(shared, ns, hash, addr, image, promote);
+                    return Sought::Read { addr, image };
                 }
             }
             #[cfg(not(inf_canary_promoted_extent_inline))]
-            Fetched::Ram(addr) => return locate_ram(shared, ns, addr),
+            Fetched::Ram(addr) => return Sought::Settled(locate_ram(shared, ns, addr)),
             #[cfg(inf_canary_promoted_extent_inline)]
-            Fetched::Ram(addr) => return Located::Ram(InlineAddr::unchecked(addr)),
+            Fetched::Ram(addr) => {
+                return Sought::Settled(Located::Ram(InlineAddr::unchecked(addr)));
+            }
             Fetched::Gone => {
                 restarts += 1;
                 if restarts > KEY_RESTARTS_MAX {
@@ -803,7 +911,7 @@ async fn locate_cold<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
             Fetched::Fail(line) => return failed(line),
         }
         candidate = match seek(shared, ns, &search) {
-            Ok(located) => return located,
+            Ok(located) => return Sought::Settled(located),
             Err(next) => next,
         };
     }

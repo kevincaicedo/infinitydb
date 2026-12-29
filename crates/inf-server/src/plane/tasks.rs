@@ -437,6 +437,7 @@ mod tests {
         const CELLS: u16 = 4;
         const MIB_BYTES: u64 = 1_048_576;
         const MIB: f64 = MIB_BYTES as f64;
+        const PAGES_A_MIB: f64 = 256.0;
         // The row's fixed terms: pinned receive pools, mesh ring slots, each cell's ring as
         // mapped, 512 submissions and 1,024 completions (ADR-0179 A1), and the per-node
         // remainder.
@@ -524,14 +525,14 @@ mod tests {
             + REMAINDER_BYTES_NODE) as f64;
         let cell = tasks + gate + holds + streams_bytes;
         let bill = (fixed + (u64::from(CELLS) * cell) as f64) / MIB;
-        // To 0.001 MiB, a quarter of the page VmRSS moves by, and up: a bill of
-        // whole pages rounded down would refuse the node that reads it exactly.
-        let threshold = (bill * 1_000.0).ceil() / 1_000.0;
+        // The bill's whole pages. VmRSS is whole pages, so a reading is over the bill exactly
+        // where it is over these; a decimal rounded up would let a page past at some strides.
+        let threshold = (bill * PAGES_A_MIB).floor() / PAGES_A_MIB;
         println!(
             "the_idle_bill_and_its_plants_follow_the_strides: tasks {tasks} B, gate {gate} B, \
              hold table {holds} B, producer slots {producer} B ({} B a slot), step routes \
              {steps} B ({routes} x {leaf} + {branch} B) a cell, bill {bill:.3} MiB, \
-             threshold {threshold:.3}",
+             threshold {threshold}",
             super::super::stream_producer::PRODUCER_SLOT_BYTES,
         );
         let gates = include_str!("../../../../docs/milestones/m1-gates.toml");
@@ -543,12 +544,6 @@ mod tests {
         assert!(
             (written - threshold).abs() < 1e-9,
             "empty_idle_rss's threshold {written} is not the bill's {threshold} at these strides"
-        );
-        // Rounding moves no verdict: VmRSS is whole pages, and none lies between the two.
-        let pages = |mib: f64| (mib * MIB / 4_096.0) as u64;
-        assert!(
-            pages(written) == pages(bill),
-            "a VmRSS reading lies between the threshold {written} and the bill {bill:.4}"
         );
         let sum = format!("Σ {bill:.3} MiB");
         assert!(gates.contains(&sum), "the bill's comment does not read `{sum}` at these strides");

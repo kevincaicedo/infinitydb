@@ -32,7 +32,7 @@ use crate::resp::{connect, request};
 /// (ADR-0233 D8), the reply hold table, the streams' tables and the fabric
 /// drain's rooms (ADR-0229 D9). The bill's test in `inf-server` computes it from
 /// the strides and refuses another figure here, so it moves with them alone.
-const NAMED_RESERVES_BYTES_CELL: u64 = 16_150_064;
+const NAMED_RESERVES_BYTES_CELL: u64 = 16_129_456;
 
 /// What a load writes: `SET`s, one a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
