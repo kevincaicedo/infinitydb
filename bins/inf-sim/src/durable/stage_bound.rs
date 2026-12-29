@@ -14,11 +14,11 @@ use inf_wire::{COMMANDS, CmdFlags};
 use super::park::{Quiet, STEPS_MAX};
 use super::{DurableScenario, MiniClient};
 
-const OK: &[u8] = b"+OK\r\n";
+pub(super) const OK: &[u8] = b"+OK\r\n";
 
 /// The scenario's own ring is the shipped one, 4 MiB: what ended a node ends
 /// this one, by the same commands.
-fn scenario() -> DurableScenario {
+pub(super) fn scenario() -> DurableScenario {
     DurableScenario {
         cells: 2,
         io_mode: SegmentIoMode::Buffered,
@@ -32,7 +32,7 @@ fn scenario() -> DurableScenario {
     }
 }
 
-fn stats(quiet: &Quiet, cell: usize) -> inf_server::DurableStats {
+pub(super) fn stats(quiet: &Quiet, cell: usize) -> inf_server::DurableStats {
     quiet.node.plane(cell).durable_stats().expect("the cell's durable plane")
 }
 
@@ -40,7 +40,7 @@ fn staged_total(quiet: &Quiet) -> u64 {
     (0..2).map(|cell| stats(quiet, cell).records_appended).sum()
 }
 
-fn step_until(quiet: &mut Quiet, what: &str, reached: impl Fn(&Quiet) -> bool) {
+pub(super) fn step_until(quiet: &mut Quiet, what: &str, reached: impl Fn(&Quiet) -> bool) {
     for _ in 0..STEPS_MAX {
         if reached(quiet) {
             return;
@@ -51,7 +51,7 @@ fn step_until(quiet: &mut Quiet, what: &str, reached: impl Fn(&Quiet) -> bool) {
 }
 
 /// A client of cell `home` bound to the namespace of `class`, new or not.
-fn client_of(quiet: &mut Quiet, home: usize, class: &[u8]) -> MiniClient {
+pub(super) fn client_of(quiet: &mut Quiet, home: usize, class: &[u8]) -> MiniClient {
     let mut client = MiniClient::connect(&mut quiet.node, home);
     let create: &[&[u8]] = &[b"INF.NS", b"CREATE", class, b"MODE", b"durable", b"FSYNC", class];
     quiet.call(&mut client, create, "CREATE");
@@ -60,7 +60,11 @@ fn client_of(quiet: &mut Quiet, home: usize, class: &[u8]) -> MiniClient {
 }
 
 /// Sends `commands` in one pipeline and takes their replies.
-fn pipeline(quiet: &mut Quiet, client: &mut MiniClient, commands: &[&[&[u8]]]) -> Vec<Vec<u8>> {
+pub(super) fn pipeline(
+    quiet: &mut Quiet,
+    client: &mut MiniClient,
+    commands: &[&[&[u8]]],
+) -> Vec<Vec<u8>> {
     for argv in commands {
         client.send(&mut quiet.node, argv);
     }
@@ -188,7 +192,7 @@ const LEFT: usize = 210;
 const FRAMING: usize = 44;
 
 /// The next reply of `client`.
-fn answered(quiet: &mut Quiet, client: &mut MiniClient) -> Vec<u8> {
+pub(super) fn answered(quiet: &mut Quiet, client: &mut MiniClient) -> Vec<u8> {
     for _ in 0..STEPS_MAX {
         quiet.step();
         if let Some(reply) = client.recv(&mut quiet.node) {
@@ -200,7 +204,7 @@ fn answered(quiet: &mut Quiet, client: &mut MiniClient) -> Vec<u8> {
 
 /// Holds the one frame slot of `{h}`'s owner by the barrier of a write of
 /// `always`, so what is staged next stays in the buffer. Returns the owner.
-fn hold_the_frame_slot(quiet: &mut Quiet, always: &mut MiniClient) -> usize {
+pub(super) fn hold_the_frame_slot(quiet: &mut Quiet, always: &mut MiniClient) -> usize {
     let before = [0, 1].map(|cell| stats(quiet, cell).records_appended);
     assert_eq!(quiet.call(always, &[b"SET", b"{h}", b"v"], "SET"), OK);
     let wrote = |cell: &usize| stats(quiet, *cell).records_appended > before[*cell];
@@ -210,6 +214,18 @@ fn hold_the_frame_slot(quiet: &mut Quiet, always: &mut MiniClient) -> usize {
     always.send(&mut quiet.node, &[b"SET", b"{h}", b"v"]);
     step_until(quiet, "frame-not-out", |quiet| stats(quiet, owner).frames_in_flight_now == 1);
     owner
+}
+
+/// The value whose `SET` at `key` leaves `left` bytes of the empty buffer of
+/// cell `owner`.
+pub(super) fn value_that_leaves(quiet: &Quiet, owner: usize, key: &[u8], left: usize) -> Vec<u8> {
+    let capacity = stats(quiet, owner).staging_capacity_bytes as usize;
+    let record = |value: usize| {
+        let value = &vec![b'f'; value][..];
+        inf_log::MutationEffect::StringSet { ns: inf_log::NsId(16), key, value }.encoded_len()
+    };
+    let room = capacity - FRAMING - left;
+    vec![b'f'; room - (record(room) - room)]
 }
 
 /// Runs `argv` with [`LEFT`] bytes of the buffer left and no frame to free
@@ -225,13 +241,7 @@ fn waits_for_its_whole_bound(setup: &[&[&[u8]]], argv: &[&[u8]]) -> Vec<u8> {
         assert_eq!(quiet.call(&mut client, argv, "setup"), OK);
     }
     let owner = hold_the_frame_slot(&mut quiet, &mut always);
-    let capacity = stats(&quiet, owner).staging_capacity_bytes as usize;
-    let record = |value: usize| {
-        let (key, value) = (&b"{h}fill"[..], &vec![b'f'; value][..]);
-        inf_log::MutationEffect::StringSet { ns: inf_log::NsId(16), key, value }.encoded_len()
-    };
-    let room = capacity - FRAMING - LEFT;
-    let fill = vec![b'f'; room - (record(room) - room)];
+    let fill = value_that_leaves(&quiet, owner, b"{h}fill", LEFT);
     filler.send(&mut quiet.node, &[b"SET", b"{h}fill", &fill]);
     step_until(&mut quiet, "buffer-not-filled", |quiet| stats(quiet, owner).records_staged == 1);
 
@@ -620,6 +630,36 @@ fn every_write_of_the_registry_recovers_what_it_left() {
             );
         }
     }
+}
+
+/// A plain `SET` is staged from its arguments, and the key it wrote had a
+/// deadline. The record says nothing of it: at replay the `StringSet` clears
+/// it, so the deadline does not come back with the older records.
+#[test]
+fn a_plain_set_clears_a_deadline_that_a_restart_does_not_bring_back() {
+    let scenario = scenario();
+    let mut quiet = Quiet::boot_scenario(&scenario, 0);
+    let mut client = client_of(&mut quiet, 0, b"always");
+    let own = [&b"{h}set"[..], b"{h}pexpire"];
+    let far = key_of("far", "h");
+    let keys = [own[0], own[1], &far];
+    for key in keys {
+        assert_eq!(quiet.call(&mut client, &[b"SET", key, b"old", b"EX", b"100"], "SET"), OK);
+        assert_eq!(quiet.call(&mut client, &[b"PEXPIRE", key, b"50000"], "PEXPIRE"), b":1\r\n");
+        assert_eq!(quiet.call(&mut client, &[b"SET", key, b"new"], "SET"), OK);
+    }
+    let dated: &[&[u8]] = &[b"SET", b"{h}dated", b"old", b"EX", b"100"];
+    assert_eq!(quiet.call(&mut client, dated, "SET"), OK);
+
+    let mut quiet = quiet.cut_and_reboot(&scenario);
+    let mut client = MiniClient::connect(&mut quiet.node, 0);
+    assert_eq!(quiet.call(&mut client, &[b"INF.NS", b"USE", b"always"], "USE"), OK);
+    for key in keys {
+        assert_eq!(quiet.call(&mut client, &[b"GET", key], "GET"), b"$3\r\nnew\r\n");
+        assert_eq!(quiet.call(&mut client, &[b"PEXPIRETIME", key], "PEXPIRETIME"), b":-1\r\n");
+    }
+    let kept = quiet.call(&mut client, &[b"PTTL", b"{h}dated"], "PTTL");
+    assert!(!kept.starts_with(b":-"), "VACUOUS: no deadline outlives a restart: {kept:?}");
 }
 
 /// Every command that edits, replaces or removes the document `k`, and some

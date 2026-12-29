@@ -348,7 +348,9 @@ What every `JSON.*` command shares; it makes each with a path `partial` at least
 
 Durable namespaces under log-staging pressure **pace** (the reply is
 delayed while the command stays suspended) instead of erroring — every
-path, local and fabric-routed (ADR-0083 D1). Redis has no equivalent
+path, local and fabric-routed (ADR-0083 D1). That wait has no bound yet while
+other writes keep the buffer full ([deployment](deployment.md), *Durable writes
+that outrun the disk*). Redis has no equivalent
 surface (no durable log). Mainstream Redis clients do not auto-retry
 `-BUSY`, which is why refusal is not the design response to pressure;
 the remaining typed `-BUSY` emitters are the document exact late
@@ -413,17 +415,25 @@ second, a write can stay unsafe for several seconds. A write that may not be
 lost belongs in an `FSYNC always` namespace.
 
 A killed process loses the `everysec` records that are still in its memory, the
-**process-crash** exposure. Under the frame-fill policy (M4.5-S39a, ADR-0089;
-on by default at `--fill-window-us 1000` since the third amendment of
-2026-08-22 — the rerun at the shipping K = 1 / 4 MiB; 0 turns it off) a
-barrier-less frame on an aligned segment may hold un-sealed for up to the
-window before it reaches the device, so the exposure is about 1 ms of writes
-per cell and the log write in flight, where Redis's AOF buffer reaches the page
-cache every event loop. It is longer while a frame waits for something else:
+**process-crash** exposure. Under the frame-fill policy (ADR-0277; on by default
+at `--fill-window-us 1000`, 0 turns it off) a frame that nothing waits for may
+hold un-sealed for up to the window before it is written, on either barrier
+class, so the exposure is about 1 ms of writes per cell and the log write in
+flight, where Redis's AOF buffer reaches the page cache every event loop. A cell
+with nothing else to do wakes on a whole millisecond, so there it is under 2 ms.
+It is longer while a frame waits for something else:
 for the log writes in flight before a flush or a new segment, or for the
 flushes of large values written beside it, which on a slow disk can take
 seconds. The fill window adds at most its own length to the power-loss window;
 `always` acks are never held (their frames carry the barrier the ack waits on).
+
+That one log write can hold much. A cell on the FLUSH class has one out at a time,
+three on the FUA class. While they last, `everysec` writes are answered and wait in
+the next staging buffer, and then go out as one frame. So where the disk or a busy
+machine is slow to take a write, a kill can lose all that a cell answered since the
+last one that ended: at most the buffers it has, two of `--log-staging-mib` on the
+FLUSH class and four on the FUA class, 4 MiB each by default. No limit in time
+stands beside that yet (ADR-0263 D2 is not built). `always` loses no acked write.
 
 On the FLUSH class (a device the probe ruled `flush`, or `--device-probe off`
 with no model) a due barrier frame on a packed segment may wait, bounded, for

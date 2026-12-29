@@ -143,17 +143,11 @@ struct Args {
     /// qd4` (`--seal-pace probe`); `Some(Some(n))` = `n` barriers/s per
     /// device (`--seal-pace N`).
     seal_pace: Option<Option<u64>>,
-    /// M4.5-S39a (ADR-0089): the frame-fill policy on aligned segments —
-    /// the hold window in µs (1 000 = the design point; 0 = off) and the
-    /// on-device target in KiB (16). **Default 1 000 by the third
-    /// amendment (2026-08-22):** after the second amendment reverted it
-    /// (the first A/B ran at K = 3 / 2 MiB and its falsifier fired as
-    /// written), the predeclared rerun at the shipping K = 1 / 4 MiB
-    /// passed every clause — 8 of 8 pairs ≥ baseline, padding 10–17 % →
-    /// 7–10 %, zero stalls in sixteen offered legs
-    /// (`.artifacts/m4.5/review3/`).
+    /// The frame-fill policy's hold window in µs (ADR-0277 D1; 0 = off).
     fill_window_us: u64,
-    fill_target_kib: u32,
+    /// One target for both segment layouts; none given, each has its own
+    /// (ADR-0277 D2).
+    fill_target_kib: Option<u32>,
     /// M4.5-S43 (ADR-0092): the FLUSH-class group hold's window in µs
     /// (0 = off, the shipped default until the reference-box A/B; 250 =
     /// the measured arm). Inert on the FUA class by construction.
@@ -256,7 +250,7 @@ impl Default for Args {
             device_write_mbps: None,
             seal_pace: None,
             fill_window_us: 1_000,
-            fill_target_kib: 16,
+            fill_target_kib: None,
             // M4.5-S43 (ADR-0092, campaign K 2026-08-26): the FLUSH-class
             // group hold ships at the measured arm's window — 250 µs; `0`
             // is the off arm; inert under the FUA class (rule 3).
@@ -436,12 +430,13 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--fill-target-kib" => {
-                args.fill_target_kib = take("--fill-target-kib")?
+                let kib = take("--fill-target-kib")?
                     .parse()
                     .map_err(|e| format!("--fill-target-kib: {e}"))?;
-                if !(4..=1024).contains(&args.fill_target_kib) {
+                if !(4..=1024).contains(&kib) {
                     return Err("--fill-target-kib is 4..=1024 (one block to the FUA bound)".into());
                 }
+                args.fill_target_kib = Some(kib);
             }
             "--flush-group-window-us" => {
                 args.flush_group_window_us = take("--flush-group-window-us")?
@@ -515,7 +510,7 @@ fn parse_args() -> Result<Args, String> {
                      [--conn-default-ns NAME] [--doc-path-cache-size N] \
                      [--frames-in-flight auto|K] \
                      [--barrier-class flush|fua] [--device-write-mbps N] [--seal-pace probe|N] \
-                     [--fill-window-us 1000] [--fill-target-kib 16] \
+                     [--fill-window-us 1000] [--fill-target-kib N] \
                      [--flush-group-window-us 250] [--device-probe auto|off] \
                      [--probe-seconds 1] [--log-staging-mib 4] \
                      [--shutdown-timeout-ms {}] [--shutdown-checkpoint on|off] \
@@ -1592,12 +1587,14 @@ fn cell_main(
                 seal_barriers_per_s: seal_barriers_per_s / u64::from(args.cells.get()),
                 provenance: *provenance,
             },
-            // M4.5-S39a (ADR-0089, third amendment): the fill policy at
-            // the design point by default; `--fill-window-us 0` is the
-            // pre-S39a cadence (the baseline arm).
-            fill: inf_server::FillConfig {
-                window: inf_foundation::time::Nanos::from_micros(args.fill_window_us),
-                target_bytes: args.fill_target_kib << 10,
+            // ADR-0277 D2: the fill policy at the design point by default;
+            // `--fill-window-us 0` is one frame a turn (the baseline arm).
+            fill: {
+                let window = inf_foundation::time::Nanos::from_micros(args.fill_window_us);
+                let design = inf_server::FillConfig::DESIGN_POINT;
+                args.fill_target_kib.map_or(inf_server::FillConfig { window, ..design }, |kib| {
+                    inf_server::FillConfig::at(window, kib << 10)
+                })
             },
             // M4.5-S43 (ADR-0092, campaign K): the FLUSH-class group hold —
             // 250 µs by default since 2026-08-26, `0` the off arm.

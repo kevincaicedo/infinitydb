@@ -134,46 +134,17 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
             staged.push((from, token, reply));
         }
         Op::ApplyNs { token, cmd, ns, args, program, lane, .. } => {
-            let from_lane = (from, lane);
-            // Named-namespace apply (ADR-0015 D1): the namespace
-            // travels as an explicit id; the owner resolves class and
-            // semantics authoritatively (never trusting the origin).
             let mut table = ArgvTable::new();
             let argv = table.lay(args);
-            // The codec admits it and no origin sends it, as for an `Apply`.
-            if argv.is_empty() {
-                staged.push((from, token, StagedReply::Refused));
-                return;
-            }
-            let proto = if cmd & 0x0F == 3 { Protocol::Resp3 } else { Protocol::Resp2 };
-            // ADR-0115: an internal row on an unmarked frame is unknown —
-            // decided here, before the pump can park it.
-            if !program && lookup(argv[0]).is_some_and(|m| m.flags.contains(CmdFlags::INTERNAL)) {
-                let start = scratch.len();
-                let reply = scratch.open();
-                crate::exec::unknown_command_reply(argv, proto, reply);
-                let outcome = reply.outcome();
-                staged.push((from, token, StagedReply::Bytes(start, scratch.len(), outcome)));
-                return;
-            }
-            // FIFO is the apply-order currency: a tiered apply, or a durable
-            // one behind its origin's pump, joins the pump (ADR-0083 D1).
-            // Memory namespaces never queue behind durable pressure
-            // (namespace isolation). `fabric_in` wakes the pump after
-            // this batch.
-            if shared.diverts_to_pump(from_lane, NsId(ns)) {
-                park_ns_apply(shared, from_lane, token, NsId(ns), proto, argv, program, staged);
-                return;
-            }
-            // A scattered `DBSIZE` leg on a memory namespace (the tiered
-            // and pressured shapes were diverted above): a typed count.
+            // A scattered `DBSIZE` leg on a memory namespace (the tiered and
+            // pressured shapes go to the pump): a typed count.
             if argv.len() == 1
                 && argv[0].eq_ignore_ascii_case(b"DBSIZE")
+                && !shared.diverts_to_pump((from, lane), NsId(ns))
                 && let Some(n) = {
                     let store = shared.store.borrow();
-                    store
-                        .ns_get_by_id(NsId(ns))
-                        .map(|_| store.ns_store(NsId(ns)).map_or(0, |s| s.len() as i64))
+                    let held = || store.ns_store(NsId(ns)).map_or(0, |s| s.len() as i64);
+                    store.ns_get_by_id(NsId(ns)).map(|_| held())
                 }
             {
                 let now = shared.now.get();
@@ -190,43 +161,8 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
                 staged.push((from, token, StagedReply::Int(n)));
                 return;
             }
-            let read = NsApplyRead::of(shared, NsId(ns), argv);
-            let gate = ApplyGate::on_watermark(read);
-            let start = scratch.len();
-            let reply = scratch.open();
-            let (outcome, opened) =
-                under_mark(shared, token, MarkStore::Ns(NsId(ns)), program, || {
-                    shared.execute_ns_owned(from, argv, read, gate, proto, NsId(ns), program, reply)
-                });
-            #[cfg(not(feature = "doc"))]
-            let _ = opened;
-            #[cfg(feature = "doc")]
-            if let Some((stream, length)) = opened {
-                debug_assert!(matches!(outcome, NsApplyOutcome::Reply), "a read is never gated");
-                reply.clear();
-                staged.push((from, token, StagedReply::Stream(stream, length)));
-                return;
-            }
-            match outcome {
-                // An `always` write's verdict waits on the watermark: the
-                // `gated` task publishes it.
-                NsApplyOutcome::Gated(seq) => {
-                    let verdict = GatedVerdict::new(shared, token, seq, reply.detach());
-                    shared.gated.settle(from, verdict);
-                }
-                NsApplyOutcome::Reply => {
-                    // The error, or a reply not gated, leaves at once.
-                    let outcome = reply.outcome();
-                    staged.push((from, token, StagedReply::Bytes(start, scratch.len(), outcome)));
-                }
-                // Staging pressure: nothing executed or staged — the
-                // apply parks on the pump and paces instead of refusing
-                // with `-BUSY` (M4.5-S27, ADR-0083 D1).
-                NsApplyOutcome::Park => {
-                    reply.clear();
-                    park_ns_apply(shared, from_lane, token, NsId(ns), proto, argv, program, staged);
-                }
-            }
+            let to = (NsId(ns), lane);
+            handle_apply_ns(shared, from, token, cmd, to, program, argv, None, scratch, staged);
         }
         // A batch inside a batch: the plane's own bound (F-L18-06).
         Op::Batch { ops } => drop_nested_batch(shared, ops),
@@ -259,6 +195,91 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
                 }
                 Err(_) => staged.push((from, token, StagedReply::Refused)),
             }
+        }
+    }
+}
+
+/// The `Op::ApplyNs` body of [`handle_fabric_leaf`], callable per staged entry as
+/// [`handle_apply`] is.
+#[allow(clippy::too_many_arguments)] // the FABRIC-IN drain context, not an API surface
+fn handle_apply_ns<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    from: CellId,
+    token: FabricToken,
+    cmd: u8,
+    (ns, lane): (NsId, LaneNumber),
+    program: bool,
+    argv: &[&[u8]],
+    first: Option<HashedKey<'_>>,
+    scratch: &mut ReplyStream,
+    staged: &mut Vec<(CellId, FabricToken, StagedReply)>,
+) {
+    let from_lane = (from, lane);
+    // Canary: a staged apply does not ask for the pump again when it runs, so
+    // it passes one of its connection that parked since.
+    let passes = cfg!(inf_canary_staged_apply_passes_the_pump) && first.is_some();
+    // Named-namespace apply (ADR-0015 D1): the namespace
+    // travels as an explicit id; the owner resolves class and
+    // semantics authoritatively (never trusting the origin).
+    // The codec admits it and no origin sends it, as for an `Apply`.
+    if argv.is_empty() {
+        staged.push((from, token, StagedReply::Refused));
+        return;
+    }
+    let proto = if cmd & 0x0F == 3 { Protocol::Resp3 } else { Protocol::Resp2 };
+    let read = NsApplyRead::of(shared, ns, argv);
+    // ADR-0115: an internal row on an unmarked frame is unknown —
+    // decided here, before the pump can park it.
+    if !program && read.meta().is_some_and(|m| m.flags.contains(CmdFlags::INTERNAL)) {
+        let start = scratch.len();
+        let reply = scratch.open();
+        crate::exec::unknown_command_reply(argv, proto, reply);
+        let outcome = reply.outcome();
+        staged.push((from, token, StagedReply::Bytes(start, scratch.len(), outcome)));
+        return;
+    }
+    // FIFO is the apply-order currency: a tiered apply, or a durable
+    // one behind its origin's pump, joins the pump (ADR-0083 D1).
+    // Memory namespaces never queue behind durable pressure
+    // (namespace isolation). `fabric_in` wakes the pump after
+    // this batch.
+    if !passes && shared.diverts_to_pump(from_lane, ns) {
+        park_ns_apply(shared, from_lane, token, ns, proto, argv, program, staged);
+        return;
+    }
+    let gate = ApplyGate::on_watermark(read);
+    let start = scratch.len();
+    let reply = scratch.open();
+    let (outcome, opened) = under_mark(shared, token, MarkStore::Ns(ns), program, || {
+        shared.execute_ns_owned(from, argv, first, read, gate, proto, ns, program, reply)
+    });
+    #[cfg(not(feature = "doc"))]
+    let _ = opened;
+    #[cfg(feature = "doc")]
+    if let Some((stream, length)) = opened {
+        debug_assert!(matches!(outcome, NsApplyOutcome::Reply), "a read is never gated");
+        reply.clear();
+        staged.push((from, token, StagedReply::Stream(stream, length)));
+        return;
+    }
+    match outcome {
+        // An `always` write's verdict waits on the watermark: the
+        // `gated` task publishes it.
+        NsApplyOutcome::Gated(seq) => {
+            let verdict = GatedVerdict::new(shared, token, seq, reply.detach());
+            shared.gated.settle(from, verdict);
+        }
+        NsApplyOutcome::Reply => {
+            // The error, or a reply not gated, leaves at once.
+            let outcome = reply.outcome();
+            staged.push((from, token, StagedReply::Bytes(start, scratch.len(), outcome)));
+        }
+        // Staging pressure: nothing executed or staged — the
+        // apply parks on the pump and paces instead of refusing
+        // with `-BUSY` (M4.5-S27, ADR-0083 D1).
+        NsApplyOutcome::Park => {
+            reply.clear();
+            park_ns_apply(shared, from_lane, token, ns, proto, argv, program, staged);
         }
     }
 }
@@ -398,7 +419,24 @@ pub(super) struct StagedApply {
     /// The hash of `argv[1]` when the op carries one, computed here for the
     /// batch's prefetch and joined to the copied key when the op runs.
     first: Option<KeyHash>,
-    db: u16,
+    to: StagedStore,
+}
+
+/// The store a staged apply runs on.
+#[derive(Clone, Copy)]
+enum StagedStore {
+    Db(u16),
+    Ns(NsId, LaneNumber),
+}
+
+impl StagedStore {
+    /// The store in RAM, whose lines the batch asks for: none for a tiered one.
+    fn ram(self, keyspace: &inf_store::Keyspace) -> Option<&inf_store::CellStore> {
+        match self {
+            StagedStore::Db(db) => keyspace.db(usize::from(db)),
+            StagedStore::Ns(ns, _) => keyspace.ns_store(ns),
+        }
+    }
 }
 
 /// Flat-encode `argv` into the stage scratch (the `OwnedCmd` layout:
@@ -660,20 +698,14 @@ fn stage_or_handle_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
         // (ADR-0120 D2, rare by construction) runs inline behind the stage
         // like any other order barrier.
         Op::Apply { token, cmd, args, program, .. } if args.len() <= MAX_INLINE_APPLY_ARGS => {
-            let mut table = ArgvTable::new();
-            let argv = table.lay(args);
-            let db = u16::from(cmd >> 4);
-            let first = argv.get(1).map(|key| shared.hasher.hashed(key).hash());
-            let expiry = asks_for_expiry(argv.len());
-            // Phase 1 at stage time: the index probe lines get the rest of the
-            // drain window to arrive.
-            if let Some(hash) = first
-                && let Some(store) = shared.store.borrow().db(usize::from(db))
-            {
-                ask_probe(store, hash.get(), expiry);
-            }
-            let off = stage_argv_block(stage_bytes, argv);
-            stage.push(StagedApply { from, token, cmd, program, expiry, off, first, db });
+            let to = StagedStore::Db(u16::from(cmd >> 4));
+            stage_apply(shared, (from, token, cmd, program), to, args, stage, stage_bytes);
+        }
+        Op::ApplyNs { token, cmd, ns, args, program, lane, .. }
+            if ns_apply_stages(shared, NsId(ns), args) =>
+        {
+            let to = StagedStore::Ns(NsId(ns), lane);
+            stage_apply(shared, (from, token, cmd, program), to, args, stage, stage_bytes);
         }
         // A batch inside a batch: nothing executes, so no order barrier —
         // dropped whole and counted (F-L18-06).
@@ -688,10 +720,55 @@ fn stage_or_handle_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
         | Op::StreamResult { .. }
         | Op::IdxLeg { .. }
         | Op::QueryOp { .. }) => {
-            flush_apply_stage(shared, stage, stage_bytes, scratch, staged);
+            // Canary: an op that is not staged runs before those staged.
+            if !cfg!(inf_canary_unstaged_op_passes_the_stage) {
+                flush_apply_stage(shared, stage, stage_bytes, scratch, staged);
+            }
             handle_fabric_leaf(shared, now, from, other, scratch, staged, orphans);
         }
     }
+}
+
+/// What a named apply may carry and be staged: the flat copy of a larger one
+/// costs more than the misses it hides, as in the parse stage. A `SET` of a
+/// 512-byte value carries some 540 bytes.
+const NS_STAGE_MAX_BYTES: usize = 1024;
+
+/// Whether a named apply is staged with its drain's others. One of its name
+/// alone has no key to ask for, and a tiered namespace's goes to its origin's
+/// pump, which copies it again and asks the store for nothing here. What is
+/// not staged runs in its turn.
+fn ns_apply_stages<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    ns: NsId,
+    args: inf_fabric::ApplyArgs<'_>,
+) -> bool {
+    (2..=MAX_INLINE_APPLY_ARGS).contains(&args.len())
+        && args.iter().map(<[u8]>::len).sum::<usize>() <= NS_STAGE_MAX_BYTES
+        && !shared.store.borrow().is_tiered(ns)
+}
+
+/// Stages one apply: its argv copied flat, its first key hashed, the lines of
+/// that key's index probe asked for, which have the rest of the drain to arrive.
+fn stage_apply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    (from, token, cmd, program): (CellId, FabricToken, u8, bool),
+    to: StagedStore,
+    args: inf_fabric::ApplyArgs<'_>,
+    stage: &mut Vec<StagedApply>,
+    stage_bytes: &mut Vec<u8>,
+) {
+    let mut table = ArgvTable::new();
+    let argv = table.lay(args);
+    let first = argv.get(1).map(|key| shared.hasher.hashed(key).hash());
+    let expiry = asks_for_expiry(argv.len());
+    if let Some(hash) = first
+        && let Some(store) = to.ram(&shared.store.borrow())
+    {
+        ask_probe(store, hash.get(), expiry);
+    }
+    let off = stage_argv_block(stage_bytes, argv);
+    stage.push(StagedApply { from, token, cmd, program, expiry, off, first, to });
 }
 
 /// FABRIC-IN's end (ADR-0212 D7): each pair whose charges settled in the
@@ -723,22 +800,27 @@ pub(super) fn flush_apply_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone
     }
     {
         let ks = shared.store.borrow();
-        let keyed = || stage.iter().filter_map(|e| Some((e.first?.get(), e.db, e.expiry)));
-        for (hash, db, expiry) in keyed() {
-            if let Some(store) = ks.db(usize::from(db)) {
+        let keyed = || stage.iter().filter_map(|e| Some((e.first?.get(), e.to, e.expiry)));
+        for (hash, to, expiry) in keyed() {
+            if let Some(store) = to.ram(&ks) {
                 ask_found(store, hash, expiry);
             }
         }
-        for (hash, db, _) in keyed() {
-            if let Some(store) = ks.db(usize::from(db)) {
+        for (hash, to, _) in keyed() {
+            if let Some(store) = to.ram(&ks) {
                 store.prefetch_doc_root(hash);
             }
         }
     }
     let mut argv_buf: [&[u8]; MAX_INLINE_APPLY_ARGS] = [b""; MAX_INLINE_APPLY_ARGS];
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        let named = stage.iter().filter(|e| matches!(e.to, StagedStore::Ns(..))).count();
+        shared.named_batches.set(shared.named_batches.get() + u64::from(named > 1));
+    }
     // Canary: an op is given the hash of the op staged before it.
     let mut before: Option<KeyHash> = None;
-    for e in stage.iter() {
+    for (at, e) in stage.iter().enumerate() {
         let argc = read_argv_block(stage_bytes, e.off, &mut argv_buf);
         let argv = &argv_buf[..argc];
         let first = e.first.map(|own| {
@@ -748,7 +830,20 @@ pub(super) fn flush_apply_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone
             };
             shared.hasher.rejoin(argv[1], hash)
         });
-        handle_apply(shared, e.from, e.token, e.cmd, e.program, argv, first, scratch, staged);
+        let (from, token, cmd, program) = (e.from, e.token, e.cmd, e.program);
+        match e.to {
+            StagedStore::Db(_) => {
+                handle_apply(shared, from, token, cmd, program, argv, first, scratch, staged);
+            }
+            // Canary: a batch's second named apply is neither run nor answered.
+            StagedStore::Ns(..) if at == 1 && cfg!(inf_canary_staged_ns_apply_lost) => {}
+            StagedStore::Ns(ns, lane) => {
+                let to = (ns, lane);
+                handle_apply_ns(
+                    shared, from, token, cmd, to, program, argv, first, scratch, staged,
+                );
+            }
+        }
     }
     stage.clear();
     stage_bytes.clear();

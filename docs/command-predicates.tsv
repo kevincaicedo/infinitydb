@@ -181,7 +181,6 @@ S6	1	crates/inf-server/src/json.rs	tests::run
 S6	1	crates/inf-server/src/plane.rs	ServerPlane::needs_fabric
 S6	1	crates/inf-server/src/plane/cell_loop.rs	ServerPlane::run_parsed
 S6	1	crates/inf-server/src/plane/dispatch.rs	is_conn_state
-S6	1	crates/inf-server/src/plane/fabric.rs	handle_fabric_leaf
 S6	1	crates/inf-server/src/plane/scatter.rs	ns_run_local
 S6	1	crates/inf-server/src/plane/shared.rs	NsApplyRead::of
 S6	1	crates/inf-server/src/plane/shared.rs	Shared::execute_owned_into

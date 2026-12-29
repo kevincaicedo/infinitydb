@@ -338,10 +338,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         }
         #[cfg(feature = "doc")]
         if let Some(admission) = self.node.doc_log_admission.take()
-            && admission.passed > 0
-            && let Some(cell) = self.durable.borrow().as_ref()
+            && let Some(cell) = self.durable.borrow_mut().as_mut()
         {
-            cell.allowance.let_in(admission.passed);
+            if admission.passed > 0 {
+                cell.allowance.let_in(admission.passed);
+            }
+            cell.frame_refused |= admission.refused;
         }
         #[cfg(feature = "doc")]
         if self.observe_stream(origin, scope, argv, now) {
@@ -818,7 +820,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         #[cfg(not(feature = "doc"))]
         let arg_reserve = arg_bytes;
         let mut est = 64usize.saturating_add(arg_reserve);
-        let store = ks.ns_store(ns);
+        let image = |key: &[u8]| {
+            ks.ns_store(ns).and_then(|store| store.log_image_bytes(key, now)).unwrap_or(0)
+        };
         // Per-key reserve mirrors `stage_durable_effects` by effect class
         // (M4.5-S27, ADR-0083 D2). `stage()` treats a post-admission refusal
         // as an invariant violation, so the estimate must bound the staged
@@ -826,7 +830,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         // must not charge it: with the old blanket `+image`, a DEL of a
         // near-capacity value could never be admitted (a park livelock), and a
         // replace-SET was double-billed.
-        for key in extract_keys_slices(meta, argv) {
+        for key in extract_keys_iter(meta, argv) {
             let per_key = match meta.id {
                 // Delete effect only: `Delete { ns, key }` (+96 framing).
                 CommandId::Del | CommandId::Unlink | CommandId::Getdel => key.len() + 96,
@@ -851,8 +855,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
                         .and_then(|a| std::str::from_utf8(a).ok())
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0);
-                    let image = store.and_then(|s| s.log_image_bytes(key, now)).unwrap_or(0);
-                    key.len() + 96 + image.max(offset)
+                    key.len() + 96 + image(key).max(offset)
                 }
                 // Read-modify default (APPEND, INCR-family, COPY, expiry
                 // rewrites, doc writes): charges the current image and the
@@ -860,10 +863,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
                 // text of a number, which neither bounds (`1e308` stores 309
                 // bytes).
                 _ => {
-                    let image = store.and_then(|s| s.log_image_bytes(key, now)).unwrap_or(0);
                     let computed = meta.value == ValueSpec::Computed;
                     let text = if computed { inf_wire::F64_DISPLAY_MAX } else { 0 };
-                    key.len() + 96 + image.max(text)
+                    key.len() + 96 + image(key).max(text)
                 }
             };
             est = est.saturating_add(per_key);
@@ -909,9 +911,18 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         argv: &[&[u8]],
         class: FsyncClass,
     ) -> Option<u64> {
-        let mut ks = self.store.borrow_mut();
         let mut durable = self.durable.borrow_mut();
         let cell = durable.as_mut().expect("emission requires the durable plane");
+        // The reply was no error: what a plain `SET` left is what it carried,
+        // so the store is not asked for it. Its `StringSet` clears at replay
+        // the deadline the key may have had.
+        if let Some((key, value)) = meta.plain_set(argv) {
+            let set = MutationEffect::StringSet { ns, key, value };
+            #[cfg(any(debug_assertions, feature = "test-support"))]
+            self.judge_plain_set((ns, key), &set);
+            return Some(cell.stage(&set, class));
+        }
+        let mut ks = self.store.borrow_mut();
         let mut store = ks.ns_store_mut(ns)?;
         let now = self.now.get();
         let anchor = self.wall_anchor();
@@ -919,8 +930,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
 
         #[cfg(feature = "doc")]
         if crate::json::is_json_write(meta.id) {
-            let keys = extract_keys_slices(meta, argv);
-            let key = *keys.first()?;
+            let key = extract_keys_iter(meta, argv).next()?;
             let scratch = self.node.doc_log.borrow();
             match &scratch.intent {
                 crate::json::DocLogIntent::None => {}
@@ -1000,8 +1010,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             return last;
         }
 
-        let keys = extract_keys_slices(meta, argv);
-        for (nth, key) in keys.iter().enumerate() {
+        for (nth, key) in extract_keys_iter(meta, argv).enumerate() {
             let carried = match meta.value.carried(nth, argv) {
                 // Canary: a position stages whatever its key holds.
                 _ if cfg!(inf_canary_stage_value_not_carried) => None,
@@ -1056,6 +1065,29 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         last
     }
 
+    /// The guard of a plain `SET`'s record, in debug and `test-support` builds:
+    /// it is, byte for byte, what its key's image in the store encodes to. So
+    /// every such write of every test and every simulated seed judges it.
+    #[cfg(any(debug_assertions, feature = "test-support"))]
+    fn judge_plain_set(&self, (ns, key): (NsId, &[u8]), made: &MutationEffect<'_>) {
+        let (mut carried, mut read) = (Vec::new(), Vec::new());
+        made.record().encode_into(&mut carried);
+        let mut ks = self.store.borrow_mut();
+        let mut store = ks.ns_store_mut(ns);
+        let image =
+            store.as_mut().and_then(|store| store.log_full_image(key, None, self.now.get()));
+        if let Some(LogFullImage::String(image)) = image {
+            MutationEffect::StringSet { ns, key, value: image.value }
+                .record()
+                .encode_into(&mut read);
+            if let Some(at_unix_ms) = image.expire_at_ms {
+                let deadline = MutationEffect::ExpireAt { ns, at_unix_ms, key };
+                deadline.record().encode_into(&mut read);
+            }
+        }
+        assert!(carried == read, "a plain write's record is not its key's image");
+    }
+
     /// Owner-side named-namespace apply (the `ApplyNs` handler): admission,
     /// execution, emission — and for `always` writes the deferred-reply
     /// verdict (the fabric reply waits for this cell's fsync watermark).
@@ -1067,6 +1099,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         &self,
         from: CellId,
         argv: &[&[u8]],
+        first: Option<HashedKey<'_>>,
         read: NsApplyRead,
         gate: ApplyGate<Watermark>,
         proto: Protocol,
@@ -1124,7 +1157,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         self.execute_owned_into(
             ExecOrigin::Fabric(from),
             argv,
-            None,
+            first,
             proto,
             0,
             0,
@@ -1217,11 +1250,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         #[cfg(feature = "doc")]
         if crate::json::is_json_write(meta.id) {
             let late = admission == LogAdmission::Oversized;
-            let key_len = || extract_keys_slices(meta, argv).first().map_or(0, |key| key.len());
+            let key_len = || extract_keys_iter(meta, argv).next().map_or(0, |key| key.len());
             let verdict = self.settle_admission(doc_admission(cell, admission, key_len));
             if let DurableAdmission::Admit = verdict {
                 let (budget, record_max) = cell.staging_limits();
-                let admission = DocLogAdmission { budget, record_max, late, passed: 0 };
+                let admission =
+                    DocLogAdmission { budget, record_max, late, passed: 0, refused: false };
                 self.node.doc_log_admission.set(Some(admission));
             }
             return verdict;

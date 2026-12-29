@@ -62,11 +62,14 @@ where
 const SALT: u64 = 0xD15A_7C40_0001;
 
 fn drawn(seed: u64, booted: Nanos, cell: u16) -> DispatchPath {
-    let boot = SplitMix64::new(seed ^ SALT).next_u64() ^ booted.0;
-    match SplitMix64::new(boot ^ u64::from(cell) << 48).next_u64() & 1 {
-        0 => DispatchPath::Long,
-        _ => DispatchPath::Short,
-    }
+    if drawn_bit(SALT, seed, booted, cell) { DispatchPath::Short } else { DispatchPath::Long }
+}
+
+/// One bit for `cell` at the boot that stands at `booted`, of the stream that
+/// `salt` names.
+pub(crate) fn drawn_bit(salt: u64, seed: u64, booted: Nanos, cell: u16) -> bool {
+    let boot = SplitMix64::new(seed ^ salt).next_u64() ^ booted.0;
+    SplitMix64::new(boot ^ u64::from(cell) << 48).next_u64() & 1 == 1
 }
 
 /// Whether this thread's run is one of a pair, so its nets keep a history.

@@ -26,7 +26,7 @@ pub enum TimerRole {
     /// The everysec tick: armed once the cell's durable plane exists, then
     /// its own successor a second later, from the delivery's time.
     Everysec,
-    /// The fill hold's window (ADR-0089): armed at an episode's first hold,
+    /// The fill hold's window (ADR-0277): armed at an episode's first hold,
     /// cancelled at its issue.
     FillHold,
     /// The FLUSH-class group hold's window (ADR-0092): the same shape.

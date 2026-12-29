@@ -39,7 +39,7 @@ const BLOBS: &[&[u8]] =
     &[b"MEM-BUDGET", b"3mb", b"BLOB-THRESHOLD", b"4kb", b"TIER-IO-MODE", b"buffered"];
 
 fn filled(scenario: DurableScenario) -> DurableScenario {
-    let fill = inf_server::FillConfig { window: Nanos::from_millis(50), target_bytes: 64 << 10 };
+    let fill = inf_server::FillConfig::at(Nanos::from_millis(50), 64 << 10);
     DurableScenario { fill, frames_in_flight: 1, ..scenario }
 }
 

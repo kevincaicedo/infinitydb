@@ -294,8 +294,17 @@ async fn apply_flat_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
     loop {
         let gate = ApplyGate::on_watermark(read);
         let mut reply = OpenReply::new(shared.take_reply_buf());
-        let applied =
-            shared.execute_ns_owned(from, argv, read, gate, proto, ns, program, reply.reply());
+        let applied = shared.execute_ns_owned(
+            from,
+            argv,
+            None,
+            read,
+            gate,
+            proto,
+            ns,
+            program,
+            reply.reply(),
+        );
         let reply = reply.finish();
         match applied {
             NsApplyOutcome::Park => {

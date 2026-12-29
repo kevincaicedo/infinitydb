@@ -189,6 +189,7 @@ fn durable_full_fits(cx: &ConnCx, key: &[u8], idoc: &[u8]) -> Result<(), ReplyEr
         // (`log_admission_busy`): same typed reply, same
         // invisible-to-staging pre-check shape.
         cx.node.log_admission_busy.set(cx.node.log_admission_busy.get() + 1);
+        cx.node.doc_log_admission.set(Some(DocLogAdmission { refused: true, ..admission }));
         return Err(ReplyError::Line(crate::durable::STAGING_BUSY_ERROR));
     }
     cx.node.doc_log_admission.set(Some(DocLogAdmission { passed: whole, ..admission }));
@@ -2315,6 +2316,7 @@ mod tests {
             record_max,
             late: false,
             passed: 0,
+            refused: false,
         }));
         cx
     }
