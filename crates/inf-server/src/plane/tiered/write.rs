@@ -131,10 +131,11 @@ fn attempt_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let Some(table) = ks.tiered_store_mut(ns) else {
         return Err(WriteBlock::Reply(error_bytes(shared, proto, ERR_NS_DROPPED)));
     };
-    // The resolve suspended after it verified `old` (an extent's fetch):
-    // whether that record still stands is asked in this borrow, which no
-    // await separates from the apply below. The other arms returned in the
-    // borrow that verified them and pay nothing.
+    // The command suspended after `old` was verified, for an extent's fetch or
+    // for room with a cold place kept (ADR-0278 D9): whether that record still
+    // stands is asked in this borrow, which no await separates from the apply
+    // below. The other arms returned in the borrow that verified them and pay
+    // nothing.
     if guard == WriteGuard::Reverify
         && !old.is_some_and(|(addr, _, _)| table.still_at(key, hash, addr))
     {
@@ -967,7 +968,9 @@ pub(super) async fn set_cmd<O: PlaneObserver + 'static, F: SegmentFs + Clone + '
     // Conditional SETs resolve first; the write helper re-resolves per
     // attempt, so the condition is re-evaluated with it.
     let asks = Asks { nx, xx, get: get_old };
-    let terms = Terms { plain_set: asks == Asks::default(), ..terms };
+    // Canary: a SET that asks for the old record leaves its pump too.
+    let plain_set = asks == Asks::default() || cfg!(inf_canary_asking_set_leaves);
+    let terms = Terms { plain_set, ..terms };
     let outcome = write_conditional(shared, ns, terms, proto, asks, &argv[1..3]).await;
     let mut reply = OpenReply::new(shared.take_reply_buf());
     let mut w = RespWriter::new(reply.reply(), proto);

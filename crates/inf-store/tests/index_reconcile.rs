@@ -313,7 +313,7 @@ impl Node {
     fn stage_image(&mut self, ns: NsId, key: &[u8]) {
         let now = self.now();
         let mut store = self.ks.ns_store_mut(ns).expect("registered");
-        match store.log_full_image(key, now) {
+        match store.log_full_image(key, None, now) {
             Some(LogFullImage::JsonDoc(decision)) => {
                 let (value, deadline) = full_of(decision);
                 self.stage_document(ns, key, value, deadline);
@@ -322,6 +322,7 @@ impl Node {
                 let value = image.value.to_vec();
                 self.stage(&RecordView::StringPostImage { ns, key, value: &value });
             }
+            Some(LogFullImage::NotCarried) => unreachable!("no value was carried"),
             None => self.stage(&RecordView::Delete { ns, key }),
         }
     }

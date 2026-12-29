@@ -1330,6 +1330,9 @@ ordered_rows=(
   "inf_canary_apply_subscriptions_kept crate-test inf-server lib an_apply_s_context_holds_no_box an apply's context holds a box"
   # An op's arguments are a view of its frame: every length is read before the view exists.
   "inf_canary_args_unchecked_tail crate-test inf-fabric lib a_frame_cut_in_any_argument_is_refused args cut at"
+  # A SET with NX or XX stays on its pump while its cold record is read (ADR-0278 D9). Planted, it leaves
+  # for a lane as a plain one does.
+  "inf_canary_asking_set_leaves crate-test inf-sim lib a_set_with_a_condition_stays_on_its_pump condition-left-its-pump"
   # A call on an index state its edge does not leave asserts in a debug build and is counted in a
   # release one, which the simulator is: every cell's count and cell 0's `INFO` line read 0.
   # Planted, each attach table's first install makes one such call: both read 1.
@@ -1634,7 +1637,7 @@ ordered_rows=(
   # (k = 1), over the idle-resident tool's 256 KiB control a cell, which the plain node's three
   # boots stay within. The bytes are that product at the stride the plane's layout test prints;
   # a stride that moves moves them with it.
-  "inf_canary_conn_slots_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 7020000 --control-bytes-cell 262144 --plant-row conn-tasks"
+  "inf_canary_conn_slots_doubled binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 7040000 --control-bytes-cell 262144 --plant-row conn-tasks"
   # A finished conn task's header is reclaimed once no waker names it, so a settled node holds no
   # Retired conn header (O1's leak clause). Planted, the pump keeps a clone of its own waker past
   # its return: the reset client's header stays Retired with every per-step clause green.
@@ -2205,7 +2208,7 @@ ordered_rows=(
   "inf_canary_idx_shape_keeps_dropping crate-test inf-server lib a_dropping_record_leaves_at_the_first_swap writer.dropping_removed"
   # An export's index section replaces the writer's book (ADR-0215 D3).
   "inf_canary_idx_snapshot_wins crate-test inf-server lib no_export_reaches_the_index_catalog writer.snapshot_inert"
-  # The same plant under ADR-0075 A1's races, cut at every step and booted from the disk: each
+  # The same plant under ADR-0216 D2's and D20's races, cut at every step and booted from the disk: each
   # race's barred record comes back.
   "inf_canary_idx_snapshot_wins crate-test inf-sim lib a_retired_index_stays_retired_through_every_cut writer.no_resurrect"
   "inf_canary_idx_snapshot_wins crate-test inf-sim lib an_index_never_declared_reaches_no_catalog_through_any_cut writer.no_phantom"
@@ -2961,6 +2964,14 @@ ordered_rows=(
   "inf_canary_probe_exit_ignored crate-test inf-bench test:gate_exit m2_only_always_probes_and_enforces_measured_dispositions WRONG_EXIT:"
   "inf_canary_probe_label_wrong crate-test inf-bench test:gate_exit m2_only_always_probes_and_enforces_measured_dispositions WRONG_LABEL:"
   "inf_canary_probe_never_plateau crate-test inf-bench test:gate_exit m2_only_always_probes_and_enforces_measured_dispositions runs read PLATEAU:"
+  # An owner runs a statement's legs, an index's or a namespace's change, a node setting and a checkpoint's
+  # request as it reads them, so each waits at its origin for its connection's own commands in a durable
+  # namespace (ADR-0278 D1). Planted, none waits: it passes the write, or the read, that its owner's pump holds.
+  "inf_canary_program_passes_its_own crate-test inf-sim lib a_config_set_waits_for_its_connections_parked_write program-passed-its-own"
+  "inf_canary_program_passes_its_own crate-test inf-sim lib a_drop_waits_for_its_connections_blob_write program-passed-its-own"
+  "inf_canary_program_passes_its_own crate-test inf-sim lib a_point_statement_shows_its_connections_parked_write program-passed-its-own"
+  "inf_canary_program_passes_its_own crate-test inf-sim lib a_statement_shows_no_older_value_than_the_read_before_it older-than-the-read"
+  "inf_canary_program_passes_its_own crate-test inf-sim lib every_other_program_waits_for_its_connections_parked_write program-passed-its-own"
   # Every admit's refusal is counted once on the live lane, none in a replay (ADR-0227 D8, D19).
   # Planted, the add sits on the replay's arm: the live refusals read 0, the replay's 1.
   "inf_canary_prospect_refused_on_replay crate-test inf-store test:index_prospect every_admit_refusal_is_counted_once unequal to the refused admits"
@@ -3548,8 +3559,10 @@ ordered_rows=(
   # occupant's word again and a spent step names the new stream.
   "inf_canary_reply_generation_reused_early crate-test inf-server lib a_spent_identity_never_names_its_slots_next_occupant a spent word answers Stale"
   # Only `JSON.GET`'s whole form opens a stream (ADR-0229 D2, I31). Planted, the open ignores the
-  # form, so a remote `JSON.GET k $` streams the whole document where its owner answers the array.
+  # form, so a remote `JSON.GET k $`, or one of several paths, streams the whole document where its
+  # owner answers the array or the object.
   "inf_canary_reply_get_form_unread crate-test inf-server lib a_remote_json_get_of_a_path_is_the_local_reply a path's reply is the local reply"
+  "inf_canary_reply_get_form_unread crate-test inf-server lib a_remote_json_get_of_several_paths_is_the_local_reply a path's reply is the local reply"
   # The head is the oldest dispatched command, so a held one behind it reads nothing (ADR-0229 D10).
   # Planted, a held command reads as the client's while the head waits on its owner.
   "inf_canary_reply_held_is_destination crate-test inf-server lib a_held_command_beside_a_full_window_stops_no_emit head-wait"
@@ -4021,6 +4034,9 @@ ordered_rows=(
   # A ring holds the data directory from before its first request (ADR-0222 D3). Planted, it
   # registers nothing and is still given a pin.
   "inf_canary_ring_unpinned crate-test inf-runtime/uring test:owner_hold the_lock_outlives_the_holds_descriptor_in_the_ring_and_ends_with_it the ring alone holds the directory"
+  # Who waits for the staging's room is woken before the turn's seal (ADR-0083 D1). Planted, after it too: every
+  # waiter takes the empty buffer first, and a write that reads its cold record again meets a full one each time.
+  "inf_canary_room_wakes_after_seal crate-test inf-sim lib a_write_that_reads_again_after_a_wait_for_room_ends read-again-without-end"
   # A frame's checksum is carried from one build slice to the next (ADR-0225 D2). Planted,
   # each slice starts its sum over: a frame built in two slices seals another checksum.
   "inf_canary_root_build_sum_restarts crate-test inf-log test:root_vectors root_frame_vectors WRITES ANOTHER FRAME"
@@ -4240,11 +4256,20 @@ ordered_rows=(
   # A spent meter stays spent for every index after (ADR-0223 D15). Planted, the next index
   # evaluates on what the refused charge left.
   "inf_canary_spent_unlatched crate-test inf-store lib a_spent_meter_stays_spent a spent meter charged again"
+  # A position whose command carried a value and wrote it stages it (ADR-0098 D4). Planted, it is
+  # staged by none, and a restart does not give the value back.
+  "inf_canary_stage_carried_lost crate-test inf-sim lib every_write_of_the_registry_recovers_what_it_left write-not-recovered"
   # An apply and its records are one poll, so an image's end is past every effect the
   # walk captured (ADR-0221 D1). Planted, the `everysec` effects applied under a walk
   # stage in the first poll after its footer's push.
   "inf_canary_stage_past_footer crate-test inf-sim lib everysec_an_image_is_named_once_the_durable_log_completes_it captured past durable"
   "inf_canary_stage_past_footer crate-test inf-sim lib everysec_a_loaded_index_is_its_tables captured past durable"
+  # A position stages the value its command carried there or nothing (ADR-0098 D4), which is what
+  # its admission charged. Planted, it stages whatever the key holds: a refused `NX` its old
+  # value, a key named twice its last value at each place, and the cell's allowance is passed.
+  "inf_canary_stage_value_not_carried crate-test inf-sim lib a_refused_nx_stages_nothing_of_the_old_value staged past its admission"
+  "inf_canary_stage_value_not_carried crate-test inf-sim lib a_key_named_many_times_is_staged_as_it_was_carried staged past its admission"
+  "inf_canary_stage_value_not_carried crate-test inf-sim lib a_key_with_no_value_beside_it_stages_nothing staged past its admission"
   # Only a published stage applies (ADR-0223 D5, I8): a stage whose record was not written is
   # dropped at the commit-half. Planted, the commit-half applies an unpublished image stage.
   "inf_canary_stage_without_publish crate-test inf-store test:index_prospect a_stage_whose_record_is_not_written_applies_nothing an unpublished stage applies nothing"

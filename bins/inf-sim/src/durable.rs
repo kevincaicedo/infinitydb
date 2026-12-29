@@ -80,6 +80,8 @@ mod park;
 mod pool_wait;
 mod run;
 mod second_life;
+#[cfg(test)]
+mod stage_bound;
 mod stop_tick;
 mod tier_budget;
 mod timers;

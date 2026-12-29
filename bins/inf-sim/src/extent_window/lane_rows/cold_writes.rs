@@ -189,7 +189,8 @@ fn two_writes_of_one_cold_key_displace_it_once() {
     assert_eq!(rig.call(first, &[b"SET", &cold[0], b"one"]), OK);
     let one_death = dead(&rig) - before;
     assert!(one_death > 0, "VACUOUS: a cold record's death is not counted");
-    let others: [(&[&[u8]], u64, &[u8], &[&[u8]]); 3] = [
+    type Words<'a> = &'a [&'a [u8]];
+    let others: [(Words, u64, &[u8], Words); 3] = [
         (&[b"SET", &cold[1], b"two"], 2, OK, &[b"$3\r\none\r\n", b"$3\r\ntwo\r\n"]),
         (&[b"DEL", &cold[2]], 1, b":1\r\n", &[b"$3\r\none\r\n", NIL]),
         (&[b"SETNX", &cold[3], b"two"], 1, b":0\r\n", &[b"$3\r\none\r\n"]),
@@ -334,6 +335,32 @@ fn a_write_that_waits_for_room_reads_its_record_once() {
         let read = rig.call(writers[0], &[b"GET", key]);
         let left = [n, n + cold.len()].map(|n| bulk(&[b'0' + n as u8; 3000]));
         assert!(left.contains(&read), "lost-update: key {n}");
+    }
+    rig.finish();
+}
+
+/// A `SET` with `NX` or `XX` stays on its pump while its key's cold record is
+/// read, and what stands behind it waits (ADR-0278 D9).
+#[test]
+fn a_set_with_a_condition_stays_on_its_pump() {
+    let mut rig = Rig::new(2, EVERYSEC, b"4kb", None);
+    let cold = cold_keys(&mut rig, 2, "cold", 2);
+    let [writer, other] = rig.users(ORIGIN, 2)[..] else { unreachable!("two users") };
+    let rows: [(&[u8], &[u8], &[u8]); 2] = [(b"NX", NIL, b"old"), (b"XX", OK, b"new")];
+    for (n, (condition, reply, left)) in rows.into_iter().enumerate() {
+        rig.withhold(None, Some(is_tier_file));
+        rig.send(writer, &[b"SET", &cold[n], b"new", condition]);
+        rig.settle();
+        rig.send(other, &[b"SET", &owned("warm", n), b"1"]);
+        rig.settle();
+        assert_eq!(lanes(&rig), (0, 0), "condition-left-its-pump: {}", condition.escape_ascii());
+        let owed = (rig.clients[writer].owed, rig.clients[other].owed);
+        assert_eq!(owed, (1, 1), "VACUOUS: the pump read no cold record");
+        rig.withhold(None, None);
+        rig.drain();
+        assert_eq!(rig.replies(writer), [reply]);
+        assert_eq!(rig.replies(other), [OK]);
+        assert_eq!(rig.call(other, &[b"GET", &cold[n]]), bulk(left));
     }
     rig.finish();
 }

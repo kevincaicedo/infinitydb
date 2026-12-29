@@ -1159,7 +1159,7 @@ fn utoa(mut magnitude: u64, negative: bool, buf: &mut [u8; 20]) -> &[u8] {
 /// cell: a RESP3 `JSON.NUMINCRBY` reply of `1e300` is 301 digits, so a
 /// release `expect` that the display fits would be a claim about the
 /// caller that client-supplied numbers falsify.
-pub(crate) const F64_DISPLAY_MAX: usize = 336;
+pub const F64_DISPLAY_MAX: usize = 336;
 
 /// `fmt::Write` sink for double formatting: a stack buffer sized to the
 /// worst case above, so `format` is total for every `f64`.

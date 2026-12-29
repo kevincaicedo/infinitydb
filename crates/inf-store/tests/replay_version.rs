@@ -204,11 +204,12 @@ impl Node {
     fn stage_images(&mut self, keys: &[&[u8]]) {
         for key in keys {
             let now = self.now();
-            let owned = match self.store().log_full_image(key, now) {
+            let owned = match self.store().log_full_image(key, None, now) {
                 Some(LogFullImage::String(image)) => {
                     Some((Value::String(image.value.to_vec()), image.expire_at_ms))
                 }
                 Some(LogFullImage::JsonDoc(decision)) => Some(full_of(decision)),
+                Some(LogFullImage::NotCarried) => unreachable!("no value was carried"),
                 None => None,
             };
             match owned {

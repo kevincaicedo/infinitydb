@@ -862,6 +862,8 @@ pub(crate) struct DurableCell<F: SegmentFs> {
     /// §8.4: a terminal log-I/O error freezes the cell's durable plane
     /// (checked before fail-stop so tests can observe the frozen state).
     pub failed: bool,
+    /// What the last admission let in, of a test build.
+    pub allowance: admission::Allowance,
 }
 
 impl<F: SegmentFs> DurableCell<F> {
@@ -977,6 +979,7 @@ impl<F: SegmentFs> DurableCell<F> {
             fsyncs_last_sec: 0,
             acks_last_sec: 0,
             failed: false,
+            allowance: admission::Allowance::default(),
         }
     }
 
@@ -992,6 +995,7 @@ impl<F: SegmentFs> DurableCell<F> {
     /// estimate, so refusal here is an invariant violation, not
     /// backpressure. Returns the record's durable seq.
     pub fn stage(&mut self, effect: &MutationEffect<'_>, class: FsyncClass) -> u64 {
+        self.allowance.take(effect);
         // Canary: an effect applied under a walk is staged past its footer.
         #[cfg(inf_canary_stage_past_footer)]
         {
@@ -1025,6 +1029,7 @@ impl<F: SegmentFs> DurableCell<F> {
         class: FsyncClass,
     ) -> u64 {
         assert!(!self.failed, "staging into a failed durable cell");
+        self.allowance.take(effect);
         let _at =
             table.stage_wal(&mut self.staging, effect).expect("admission pre-checked by admit");
         self.commit.note_staged(class);
@@ -1508,6 +1513,10 @@ impl<F: SegmentFs> DurableCell<F> {
         let end = slot.base().advance(slot.len());
         let covered = self.commit.watermark().map_or(0, |lsn| lsn.to_u64());
         let lease = self.staging.seal(slot.first_record_lsn(), covered, slot.layout());
+        // Canary: who waits for room is woken to the empty buffer too.
+        if cfg!(inf_canary_room_wakes_after_seal) {
+            self.drained.wake_all(());
+        }
         debug_assert_eq!(lease.frame_len(), slot.len(), "sealed bytes match the reservation");
         // A pending ckpt-begin marker rides this frame: its LSN is now
         // real (ADR-0221 D9).
@@ -1569,6 +1578,8 @@ impl<F: SegmentFs> DurableCell<F> {
         self.write_stall_hist.record(now.saturating_sub(frame.submitted_at).as_micros());
         self.coalesce_ack_points();
         self.staging.release(frame.lease);
+        // Before the turn's seal: woken after it, every waiter would take the
+        // empty buffer ahead of one that reads its cold record again, each time.
         self.drained.wake_all(());
         match frame.barrier {
             FrameBarrier::None => {}

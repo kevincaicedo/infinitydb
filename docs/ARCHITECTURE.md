@@ -636,6 +636,13 @@ wait on durability and their admission may pause), pub/sub, namespace
 changes, checkpoint requests, and, on a node with more than one cell,
 whole-keyspace commands such as `SCAN` and `DBSIZE`.
 
+An owner runs its part of a statement, of an index or namespace change, of a
+node setting and of a checkpoint request as it reads it, ahead of the commands
+its apply pump or a lane still holds. So the pump dispatches one of these only
+when every command its connection sent to another cell in a durable namespace is
+answered: it never passes one of them. Commands in a memory namespace or a
+numbered database wait nowhere at their owner, and hold nothing back.
+
 ### A durable SET
 
 Take `SET k v` on a connection bound to a namespace created with
@@ -718,11 +725,11 @@ A `SET` that asks nothing (no `NX`, `XX` or `GET`) leaves too, where its key's
 record is cold: it reads the record's head in a lane, and the pump goes on. It
 leaves while fewer than 16 lanes of the cell are open, so a task is free for it,
 and while fewer than 8 of them, or than the reads the cell's cold queue has in
-flight (`COLD-READ-QD`), were opened so: extents keep half of the tasks. Else it
-reads on its pump, which holds what stands behind it. The write looks at its key
-again in the step it takes effect in, so it displaces the record that stands
-then; one that waits for staging room keeps the place of the cold record it read
-and asks only whether it still stands.
+flight at most (`COLD-READ-QD`), were opened so: extents keep half of the tasks.
+Else it reads on its pump, which holds what stands behind it. The write looks at
+its key again in the step it takes effect in, so it displaces the record that
+stands then; one that waits for staging room keeps the place of the cold record
+it read and asks only whether it still stands.
 
 A command in a lane keeps its credit until its reply, so the origin holds some
 back. A blob write its arguments show goes at most 128 at a time toward one
@@ -1042,8 +1049,9 @@ When staging is full, durable writes wait for space instead of failing
 never fit one staging buffer, less the frame header and trailer, is refused
 up front with the non-retryable `ERR write exceeds durable log staging
 capacity`. Admission uses a conservative estimate of the record's size; a
-JSON write is checked against its exact encoded size when it executes, and
-gets `ERR document too large for durable log staging`.
+JSON write is checked against its exact encoded size when it executes, with
+the record of an expiry it need not have, and gets `ERR document too large for
+durable log staging`.
 
 ### Group commit and the durable watermark
 

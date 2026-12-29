@@ -69,9 +69,9 @@ use inf_store::{
     SlotRouter, TrimAllowance, WallAnchor,
 };
 use inf_wire::{
-    ArgvRef, CmdFlags, CommandId, ConnParser, ErrorPassthrough, OpenReply, OwnedReply, Parsed,
-    ParserLimits, Protocol, ReplyBuf, ReplyOutcome, ReplyStream, RespWriter, SuccessView,
-    ZeroByteReply, arity_ok, extract_keys, lookup,
+    ArgvRef, Carried, CmdFlags, CommandId, ConnParser, ErrorPassthrough, OpenReply, OwnedReply,
+    Parsed, ParserLimits, Protocol, ReplyBuf, ReplyOutcome, ReplyStream, RespWriter, SuccessView,
+    ValueSpec, ZeroByteReply, arity_ok, extract_keys, lookup,
 };
 
 mod beside;
@@ -157,8 +157,8 @@ pub(crate) use conn::{Confirming, MessageFrame};
 use credit::{FanLegs, FanReserve, PlaneFabric, PointOp, PubFanArgv};
 pub use credit::{MeshConfigRefused, checked_mesh_config};
 use dispatch::{
-    CountedLegs, Dispatched, Drained, DrainedWindow, LegWindow, Legs, OrderedLegs, PendingReply,
-    Window, close_after_reply, is_scatter, pump, render_outcome, send_windowed,
+    CountedLegs, Dispatched, Drained, DrainedWindow, LegWindow, Legs, OrderedLegs, OwnDone,
+    PendingReply, Window, close_after_reply, is_scatter, pump, render_outcome, send_windowed,
 };
 use fabric::{
     StagedApply, flush_apply_stage, flush_parse_stage, handle_fabric_op, parse_stageable,
