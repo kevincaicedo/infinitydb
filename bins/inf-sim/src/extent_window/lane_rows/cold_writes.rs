@@ -189,7 +189,8 @@ fn two_writes_of_one_cold_key_displace_it_once() {
     assert_eq!(rig.call(first, &[b"SET", &cold[0], b"one"]), OK);
     let one_death = dead(&rig) - before;
     assert!(one_death > 0, "VACUOUS: a cold record's death is not counted");
-    let others: [(&[&[u8]], u64, &[u8], &[&[u8]]); 3] = [
+    type Words<'a> = &'a [&'a [u8]];
+    let others: [(Words, u64, &[u8], Words); 3] = [
         (&[b"SET", &cold[1], b"two"], 2, OK, &[b"$3\r\none\r\n", b"$3\r\ntwo\r\n"]),
         (&[b"DEL", &cold[2]], 1, b":1\r\n", &[b"$3\r\none\r\n", NIL]),
         (&[b"SETNX", &cold[3], b"two"], 1, b":0\r\n", &[b"$3\r\none\r\n"]),
