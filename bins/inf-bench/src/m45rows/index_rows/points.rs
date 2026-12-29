@@ -490,6 +490,12 @@ mod tests {
         assert!(matches!(row([bound, of([0.04; 2])]).verdict, Verdict::Void(_)));
         let plain = Judge::at("ql_point_p99_ms", bar, P99_BUDGET_PERCENT);
         assert!(matches!(plain.row(small()).verdict, Verdict::Void(_)));
+        // The distance is the pair's own, whatever the reading beside it: a
+        // small one passes by no wobble of a leg that is slower than it.
+        for (value, pair) in [(0.30, [0.50, 0.90]), (0.04, [0.40, 1.60])] {
+            let beside = Reading { value, control: Control::Pair(pair), ..small() };
+            assert!(matches!(row([beside, of([0.04; 2])]).verdict, Verdict::Void(_)));
+        }
         // A leg with no sample has no p99, and the other's is not the row's.
         let unread = Reading { value: 0.0, ..of([0.4; 2]) };
         assert!(matches!(row([unread, of([0.9; 2])]).verdict, Verdict::Invalid(_)));

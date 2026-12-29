@@ -526,11 +526,9 @@ impl Judge {
     }
 
     fn stands_clear(self, reading: &Reading) -> bool {
-        let clear = |apart| {
-            let worse = self.bar.worse(reading.value, 2.0 * apart);
-            self.bar.margin(worse) >= self.budget_percent / 100.0
-        };
-        self.a_tail && reading.control.apart_percent().is_some_and(clear)
+        let Control::Pair([first, second]) = reading.control else { return false };
+        let worse = self.bar.worse(reading.value, 2.0 * (first - second).abs());
+        self.a_tail && self.bar.margin(worse) >= self.budget_percent / 100.0
     }
 
     /// The judge of a leg read alone: it has no pair for a smoke's noise to

@@ -449,12 +449,11 @@ impl Bar {
         }
     }
 
-    /// `value`, `percent` worse.
-    fn worse(self, value: f64, percent: f64) -> f64 {
-        let by = 1.0 + percent / 100.0;
+    /// `value`, worse by `distance` of its own unit.
+    fn worse(self, value: f64, distance: f64) -> f64 {
         match self.side {
-            Side::AtLeast => value / by,
-            Side::AtMost => value * by,
+            Side::AtLeast => value - distance,
+            Side::AtMost => value + distance,
         }
     }
 }
@@ -495,17 +494,12 @@ impl Control {
         }
     }
 
-    /// How far apart a pair reads.
-    fn apart_percent(self) -> Option<f64> {
-        let Control::Pair([first, second]) = self else { return None };
-        Some((first - second).abs() / first.min(second) * 100.0)
-    }
-
     /// Why nothing read beside this control decides.
     fn moved(self, budget_percent: f64) -> Option<String> {
         match self {
-            Control::Pair(_) => {
-                self.apart_percent().filter(|apart| *apart > budget_percent).map(|apart| {
+            Control::Pair([first, second]) => {
+                let apart = (first - second).abs() / first.min(second) * 100.0;
+                (apart > budget_percent).then(|| {
                     format!("the control pair reads {apart:.2} % apart, budget {budget_percent} %")
                 })
             }
