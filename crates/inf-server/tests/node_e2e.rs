@@ -259,6 +259,9 @@ struct NodeExtras {
     maxclients: Option<u32>,
     /// The directory each ring holds, where it is not the log's.
     held: Option<std::path::PathBuf>,
+    /// Takes, as each cell ends, the batches of two named applies or more it
+    /// ran ([`ServerPlane::named_apply_batches`]).
+    named_batches: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// One command a cell executed, as its observer saw it: the cell, the cell a
@@ -1182,6 +1185,7 @@ impl Node {
                         std::thread::sleep(Duration::from_millis(1));
                     },
                 );
+                extras.named_batches.fetch_add(plane.named_apply_batches(), Ordering::Relaxed);
                 let end = dir_marks::CellEnd::read(i as u16, plane.durable_stats(), at_default);
                 // A hard end leaves reads and writes over the plane's memory, and a closed
                 // ring ends none: freed, it takes their bytes (ADR-0222 D4).
@@ -1819,6 +1823,81 @@ fn cross_cell_with_apply_prefetch_matches_inline_semantics() {
     read_exactly(&mut client, b":1\r\n");
 
     node.stop();
+}
+
+/// The same of named namespaces, as `infinityd` ships: what one connection
+/// sends to a memory and to a durable namespace of the other cell runs in
+/// batches there, answers in the order it was sent and is found after a
+/// restart.
+#[test]
+fn named_applies_run_in_batches_and_answer_in_order() {
+    const ROUNDS: usize = 200;
+    let dir = temp_data_dir("named-batches");
+    let extras = NodeExtras::default();
+    let node = Node::start_cfg_default(
+        2,
+        Some(dir.clone()),
+        CkptTrigger::Manual,
+        Default::default(),
+        Vec::new(),
+        true,
+        false,
+        false,
+        None,
+        inf_log::SegmentIoMode::Buffered,
+        None,
+        Default::default(),
+        None,
+        None,
+        None,
+        Vec::new(),
+        extras.clone(),
+    );
+    let mut client = node.connect();
+    let every: [&[u8]; 7] =
+        [b"INF.NS", b"CREATE", b"every", b"MODE", b"durable", b"FSYNC", b"everysec"];
+    for create in [&[&b"INF.NS"[..], b"CREATE", b"cache", b"MODE", b"memory"][..], &every] {
+        client.write_all(&cmd(create)).expect("write");
+        read_exactly(&mut client, b"+OK\r\n");
+    }
+    // One of the two is of the cell the connection is not on.
+    let keys = [key_for_cell(2, 0), key_for_cell(2, 1)];
+    let large = vec![b'v'; 3_000];
+    for name in [&b"cache"[..], b"every"] {
+        let mut client = connect_use(&node, name);
+        let (mut pipeline, mut want) = (Vec::new(), Vec::new());
+        for round in 0..ROUNDS {
+            let value = round.to_string();
+            for key in &keys {
+                pipeline.extend(cmd(&[b"SET", key, value.as_bytes()]));
+                pipeline.extend(cmd(&[b"INCR", key]));
+                pipeline.extend(cmd(&[b"SET", key, b"refused", b"NX"]));
+                pipeline.extend(cmd(&[b"GET", key]));
+                pipeline.extend(cmd(&[b"SET", key, &large]));
+                pipeline.extend(cmd(&[b"STRLEN", key]));
+                pipeline.extend(cmd(&[b"SET", key, value.as_bytes()]));
+                let next = (round + 1).to_string();
+                want.extend(format!("+OK\r\n:{next}\r\n$-1\r\n").as_bytes());
+                want.extend(format!("${}\r\n{next}\r\n", next.len()).as_bytes());
+                want.extend(b"+OK\r\n:3000\r\n+OK\r\n");
+            }
+        }
+        client.write_all(&pipeline).expect("write");
+        read_exactly(&mut client, &want);
+    }
+    node.stop_synced();
+    let batches = extras.named_batches.load(Ordering::Relaxed);
+    assert!(batches > 0, "VACUOUS: no drain held two named applies");
+
+    let node = Node::start_durable(2, &dir);
+    let mut client = connect_use(&node, b"every");
+    let last = (ROUNDS - 1).to_string();
+    for key in &keys {
+        client.write_all(&cmd(&[b"GET", key])).expect("write");
+        read_exactly(&mut client, format!("${}\r\n{last}\r\n", last.len()).as_bytes());
+    }
+    node.stop();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
