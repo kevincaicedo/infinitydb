@@ -38,9 +38,9 @@ impl TierBudgets {
         let (sum, memory) = self.read();
         (self.over() && !before).then(|| {
             format!(
-                "WARNING: the tiered namespaces may keep {sum} bytes in memory (cells x (MEM-BUDGET \
-                 + MAINTAIN-SLICE), each namespace), and this process may take {memory}: lower a \
-                 budget with INF.NS SET (INFO tiering_budget_over_memory:1)"
+                "WARNING: the tiered namespaces may keep {sum} bytes in memory (cells x \
+                 (MEM-BUDGET + MAINTAIN-SLICE), each namespace), and this process may take \
+                 {memory}: lower a budget with INF.NS SET (INFO tiering_budget_over_memory:1)"
             )
         })
     }
