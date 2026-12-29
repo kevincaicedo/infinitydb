@@ -154,7 +154,7 @@ pub struct DurableConfig {
 /// on-device or `window` elapses since the LOG step first saw it; the
 /// window is timer-armed, so an idle park never outlives it. A frame with
 /// a barrier is never held: an `always` ack waits on it, and the arm that
-/// held such frames was measured and `Rejected` (ADR-0089 D2).
+/// held such frames was measured and `Rejected` (ADR-0277, Rejected).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct FillConfig {
     /// Hold bound since the first LOG step that saw the pending frame.
@@ -255,8 +255,8 @@ pub enum FillDecision {
 /// state, and `LogWritten` sees 1–2-record plain frames because the
 /// FLUSH slot's busy window seals arrivals at once and covers them with
 /// the *next* barrier; a trickle of one never holds) — bounded by
-/// `window`, timer-armed. Write-through plans are never held: ADR-0089's arm B
-/// measured that shape on the FUA class (p50 ÷ barrier 1.84–1.89) and
+/// `window`, timer-armed. Write-through plans are never held: ADR-0277 records an arm that
+/// held them on the FUA class (p50 ÷ barrier 1.84–1.89), and
 /// the FUA class stays byte-identical. Off by default until the
 /// reference-box A/B (ADR-0092 D4).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]

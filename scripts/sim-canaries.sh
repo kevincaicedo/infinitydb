@@ -624,7 +624,7 @@ rows=(
   # row registers and fills after the serve mark: the census counts each
   # as an assembly violation, and the census verdict reads the count.
   "inf_canary_serve_mark_first m0-smoke cap-assembly-violated"
-  # ADR-0089, ADR-0092 D1: a hold arms its window, so a parked loop wakes
+  # ADR-0277, ADR-0092 D1: a hold arms its window, so a parked loop wakes
   # to seal it. Planted, each hold's episode holds its owner's arm cancelled
   # at the build and arms nothing: TM3 reads a held frame's park outliving
   # its window on both hold legs, and the binary's owning cell reads one
