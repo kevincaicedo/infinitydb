@@ -240,7 +240,7 @@ fn every_other_program_waits_for_its_connections_parked_write() {
 /// a third cell, or one of the client's own cell behind it lets no statement by.
 #[test]
 fn a_statement_waits_for_the_last_of_its_own() {
-    for (cell, first) in [(2, true), (1, false)] {
+    for (cell, first) in [(2, true), (1, true), (1, false)] {
         let mut own = Own::new(3, OWNER);
         let (write, point) = (own.write(NEW), own.point());
         let other = owned_by(3, cell, "other", 0);
