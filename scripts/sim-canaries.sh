@@ -1999,6 +1999,10 @@ ordered_rows=(
   # A fetch reads one record (ADR-0237 D8.5): its reply's reader refuses a page whose frontier
   # or item is at another position than the record it named. Planted, such a page passes.
   "inf_canary_fetch_reply_off_record crate-test inf-fabric lib a_fetch_reply_is_one_record_at_its_position_under_a_closed_end right: Err(FetchOffRecord)"
+  # ADR-0063 D3: a refused write is remembered while a file holds the bytes it needs. Planted, a file
+  # above the head, which the budget holds in memory (ADR-0053 D1), counts as none: the refusal is
+  # forgotten, the head rests, and the owner is told that nothing is left to give.
+  "inf_canary_file_in_memory_called_nothing crate-test inf-store test:tiered_residency a_refused_write_has_the_head_pass_the_file_that_holds_its_bytes FORGOTTEN"
   # A JSONPath filter's verdict is the predicate VM's, every test's work on the command's
   # meter, and no persisted program holds the filter op (ADR-0246 D1, D3). Planted: a second
   # evaluator judges `<` as `<=`; a test's fuel goes uncharged; a test runs uncapped; a

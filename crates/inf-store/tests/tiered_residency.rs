@@ -5,7 +5,7 @@
 #[path = "support/room_rig.rs"]
 mod room_rig;
 
-use inf_store::TieredLookup;
+use inf_store::{CompactionWork, MAX_KEY_LEN, OpError, TierFileBytes, TieredLookup};
 use room_rig::{OVERHEAD, PAGE, Rig};
 
 /// The window of every table here, its budget and one slice of a page.
@@ -82,4 +82,50 @@ fn a_pressed_disk_takes_the_files_the_budget_would_hold() {
     rig.table.note_flush_device_full();
     let released = rig.table.release_if_due(rig.flush.disk_bytes());
     assert!(released > 0, "the head stands on a full device");
+}
+
+/// A write that the disk budget refused, though not at 7/8 of it, is remembered until the
+/// head is past the file that has its bytes, and compaction takes that file (ADR-0063 D3):
+/// nobody is told that nothing is left to give while the file lies in memory.
+#[test]
+fn a_refused_write_has_the_head_pass_the_file_that_holds_its_bytes() {
+    let len = PAGE as usize - OVERHEAD;
+    let mut rig = Rig::new(WINDOW, 250);
+    rig.pages_to(0, WINDOW / 2);
+    rig.idle();
+    rig.commit_seal(1);
+    for key in 1..=5 {
+        let at = inf_foundation::LogicalAddr::from_raw(u64::from(key) * PAGE).expect("in range");
+        rig.delete_at(key, at, len);
+    }
+    let file = &rig.table.live_set().files()[0];
+    let (end, dead) = (file.base + file.data_len, file.dead_bytes);
+    assert_eq!(dead, 5 * PAGE, "VACUOUS: the file's dead bytes");
+    assert_eq!(rig.table.space().head().to_raw(), 0, "VACUOUS: the head moved before");
+
+    // Half a page is left below the line of new bytes, and a page is asked for.
+    let refresh = |rig: &mut Rig| {
+        let standing = TierFileBytes::standing(rig.flush.disk_bytes());
+        rig.table.refresh_disk_admission(standing);
+    };
+    rig.table.set_disk_budget((rig.gross() + PAGE / 2).div_ceil(19) * 20);
+    refresh(&mut rig);
+    let (key, value) = ([b'k'; MAX_KEY_LEN], vec![b'v'; len]);
+    let refused = rig.table.insert(&key, &value, rig.hasher.hash(&key));
+    assert!(matches!(refused, Err(OpError::DiskFull(_))), "VACUOUS: {refused:?}");
+    assert!(rig.table.disk_full().is_some() || rig.table.compaction_pressure(0), "VACUOUS");
+    assert!(!rig.table.disk_pressure(rig.flush.disk_bytes()), "VACUOUS: 7/8 are used");
+
+    // The cell's turns: its release step, the look at the disk, compaction's question.
+    let taken = (0..2 * WINDOW).any(|_| {
+        rig.turn();
+        refresh(&mut rig);
+        let used = rig.flush.disk_bytes();
+        let pressure = rig.table.compaction_pressure(used);
+        let work = rig.table.compaction_work(&rig.flush, pressure, 1 << 30);
+        matches!(work, CompactionWork::Read { .. })
+    });
+    let (head, told) = (rig.table.space().head().to_raw(), rig.table.compact_idle_pressure());
+    assert!(taken, "FORGOTTEN: the head rests at {head} below {end}, {dead} bytes dead");
+    assert_eq!(told, 0, "the owner is told that nothing is left to give");
 }
