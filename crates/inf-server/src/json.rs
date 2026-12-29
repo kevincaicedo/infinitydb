@@ -179,6 +179,11 @@ fn durable_full_fits(cx: &ConnCx, key: &[u8], idoc: &[u8]) -> Result<(), ReplyEr
     if whole > admission.record_max {
         return Err(ReplyError::Line("ERR document too large for durable log staging"));
     }
+    // Canary: a document the buffer has no room for goes on, and is not logged.
+    if whole > admission.budget && cfg!(inf_canary_log_doc_late_check_ignored) {
+        cx.node.doc_log_admission.set(None);
+        return Ok(());
+    }
     if whole > admission.budget {
         // Counted with the owner-side admission refusals
         // (`log_admission_busy`): same typed reply, same
