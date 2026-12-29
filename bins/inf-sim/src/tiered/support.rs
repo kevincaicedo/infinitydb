@@ -558,7 +558,7 @@ pub(super) fn walk_cells(
         keys: Vec<Vec<u8>>,
         set: BTreeSet<Vec<u8>>,
     }
-    // The namespace's `CREATE` (`MEM-BUDGET 3mb`) sets no `COLD-READ-QD`, so
+    // The namespace's `CREATE` (`MEM-BUDGET 2mb`) sets no `COLD-READ-QD`, so
     // each cell's cold host runs at a budget-only spec's.
     let qd = u64::from(inf_store::TierSpec::for_budget(3 << 20).cold_read_qd);
     assert!(
