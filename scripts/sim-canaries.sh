@@ -1516,8 +1516,11 @@ ordered_rows=(
   "inf_canary_ckpt_begin_gate crate-test inf-sim lib always_an_image_is_named_once_the_durable_log_completes_it captured past durable"
   "inf_canary_ckpt_begin_gate crate-test inf-sim lib everysec_held_a_loaded_index_is_its_tables captured past durable"
   "inf_canary_ckpt_begin_gate crate-test inf-sim lib everysec_held_a_cold_blob_keeps_its_extent captured past durable"
-  # The same read by the commit's observer in the sweep's own scenario.
-  "inf_canary_ckpt_begin_gate m2-durable ckpt-captured --seed 0xD5EE0087"
+  # The same read by the commit's observer in the sweep's own scenarios. On the reference
+  # device the footer's barrier ends within the swap's, but for a stall: red in 2 seeds of
+  # 15,000, of which this is one. On the slow one it ends after them.
+  "inf_canary_ckpt_begin_gate m2-durable ckpt-captured --seed 0xd5ee1fcd"
+  "inf_canary_ckpt_begin_gate m2-slow-barrier ckpt-captured --seed 0xd5ee0003"
   # A rename discharges nothing (ADR-0221 D4). Planted, it answers what began the attempt,
   # an abandon after it finds none to hand back, and the abandoned attempt reads as the
   # last checkpoint.
@@ -2126,7 +2129,7 @@ ordered_rows=(
   # its record (ADR-0177 D3). Planted, it publishes every filled front, so a remote `always`
   # write is acknowledged before it is durable and the power cut loses it. The lane seed's cut
   # meets no such ack; this named seed's does.
-  "inf_canary_gated_ignores_watermark m2-durable DURABILITY --seed 0xc1000c"
+  "inf_canary_gated_ignores_watermark m2-durable DURABILITY --seed 0xd5ee007b"
   # The same plant on a peer's credits' worth of remote `always` writes while the owner's
   # fsync is held: no barrier completes, so at every seed the acks are read under the hold.
   "inf_canary_gated_ignores_watermark m0-capacity acked-under-hold --close-leg gated-hold"
@@ -4473,13 +4476,17 @@ ordered_rows=(
   # ADR-0253 D1: a barrier makes durable what stood on its file when it was sent, and the
   # ledger credits it with that prefix alone. Planted, a sync is credited with the prefix
   # written at its end, so a frame that landed while it was at the device is acknowledged under
-  # it, and the cut at this seed takes an acknowledged `always` write.
-  "inf_canary_sync_covers_late_writes m2-durable DURABILITY --seed 0xd5ee0030"
+  # it, and the cut at these seeds takes an acknowledged `always` write.
+  "inf_canary_sync_covers_late_writes m2-durable DURABILITY --seed 0xd5ee017c"
+  "inf_canary_sync_covers_late_writes m2-slow-barrier DURABILITY --seed 0xd5ee003a"
   # A boot that refuses for lost covered data is a violation, for no scenario's disk loses any
   # (ADR-0031 D4). Planted, a frame is stamped with bytes that landed while the sync was at the
-  # device; the cut at each seed takes them and keeps the frame.
-  "inf_canary_sync_covers_late_writes m2-durable LOSS-CLAIMED --seed 0xd5ee009e"
-  "inf_canary_sync_covers_late_writes m2-combined LOSS-CLAIMED --seed 0xd5ee09de"
+  # device; the cut at each seed takes them and keeps the frame. It takes two frames behind one
+  # sync, which the hold merges (ADR-0277): red in one seed of 15,000 on the reference device,
+  # this one, and in none of m2-combined's, whose driver is read on the slow barrier instead.
+  "inf_canary_sync_covers_late_writes m2-durable LOSS-CLAIMED --seed 0xd5ee22dd"
+  "inf_canary_sync_covers_late_writes m2-slow-barrier LOSS-CLAIMED --seed 0xd5ee000e"
+  "inf_canary_sync_covers_late_writes crate-test inf-sim lib a_combined_life_over_a_slow_barrier_claims_no_loss LOSS-CLAIMED of an honest disk"
   # The flat table of a pool's chunks: planted, a trim leaves its room whole.
   "inf_canary_table_never_cut crate-test inf-store lib a_trim_cuts_a_table_under_a_quarter_full a trim's pop on a budget of"
   # ADR-0038 D5: an interned document's reads walk its key table, each entry charged:

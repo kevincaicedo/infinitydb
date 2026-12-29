@@ -85,6 +85,7 @@ mod park;
 mod pool_wait;
 mod run;
 mod second_life;
+mod slow_barrier;
 #[cfg(test)]
 mod stage_bound;
 mod stop_tick;
