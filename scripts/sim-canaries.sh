@@ -4483,10 +4483,10 @@ ordered_rows=(
   # (ADR-0031 D4). Planted, a frame is stamped with bytes that landed while the sync was at the
   # device; the cut at each seed takes them and keeps the frame. It takes two frames behind one
   # sync, which the hold merges (ADR-0277): red in one seed of 15,000 on the reference device,
-  # this one, and in none of m2-combined's, whose driver is read on the slow barrier instead.
+  # this one, and in none of m2-combined's, so its driver is read on the slow barrier.
   "inf_canary_sync_covers_late_writes m2-durable LOSS-CLAIMED --seed 0xd5ee22dd"
   "inf_canary_sync_covers_late_writes m2-slow-barrier LOSS-CLAIMED --seed 0xd5ee000e"
-  "inf_canary_sync_covers_late_writes crate-test inf-sim lib a_combined_life_over_a_slow_barrier_claims_no_loss LOSS-CLAIMED of an honest disk"
+  "inf_canary_sync_covers_late_writes m2-combined-slow-barrier LOSS-CLAIMED --seed 0xd5ee0028"
   # The flat table of a pool's chunks: planted, a trim leaves its room whole.
   "inf_canary_table_never_cut crate-test inf-store lib a_trim_cuts_a_table_under_a_quarter_full a trim's pop on a budget of"
   # ADR-0038 D5: an interned document's reads walk its key table, each entry charged:

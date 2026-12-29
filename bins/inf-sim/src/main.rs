@@ -323,8 +323,13 @@ fn main() {
     // on one node; its own runner — power cuts, the composed oracles, the
     // sweep mode). `--plant` does not apply (its planted bugs are source
     // mutations, per the S14 demonstrations).
-    if scenario_name == "m2-combined" {
-        run_m2_combined(seed, determinism, sweep.as_ref());
+    let combined: Option<fn(u64) -> CombinedScenario> = match scenario_name.as_str() {
+        "m2-combined" => Some(CombinedScenario::m2_combined),
+        "m2-combined-slow-barrier" => Some(CombinedScenario::m2_combined_slow_barrier),
+        _ => None,
+    };
+    if let Some(shape) = combined {
+        run_combined(&scenario_name, shape, seed, determinism, sweep.as_ref());
         return;
     }
     // The M4-S04 steel-thread scenario (tiered lifecycle + cold reads
@@ -1676,15 +1681,19 @@ fn run_durable(
 /// the shared durable runner (per-seed results + a manifest,
 /// `violations=0` gate);
 /// any failing seed replays byte-identically via `--seed`.
-fn run_m2_combined(seed: u64, determinism: Verify, sweep: Option<&Sweep>) {
-    let run_one = |seed: u64| -> inf_sim::CombinedReport {
-        run_combined_scenario(&CombinedScenario::m2_combined(seed))
-    };
+fn run_combined(
+    scenario_name: &str,
+    shape: fn(u64) -> CombinedScenario,
+    seed: u64,
+    determinism: Verify,
+    sweep: Option<&Sweep>,
+) {
+    let run_one = |seed: u64| -> inf_sim::CombinedReport { run_combined_scenario(&shape(seed)) };
 
     let Some(sweep) = sweep else {
         let exit = driver::run_single(seed, determinism, run_one, |report| {
             println!(
-                "inf-sim: scenario m2-combined seed {seed:#x}: {} commands, {} steps, {} keys \
+                "inf-sim: scenario {scenario_name} seed {seed:#x}: {} commands, {} steps, {} keys \
                  audited, {} memory keys audited, {} required ops, {} allowed-lost, {} published, \
                  {} delivered, stall-max-always {} ms, trace {} bytes, hash {:#018x}",
                 report.commands_done,
@@ -1712,7 +1721,7 @@ fn run_m2_combined(seed: u64, determinism: Verify, sweep: Option<&Sweep>) {
         std::process::exit(exit.code());
     };
 
-    std::process::exit(driver::run_sweep("m2-combined", sweep, CombinedFold, run_one).code());
+    std::process::exit(driver::run_sweep(scenario_name, sweep, CombinedFold, run_one).code());
 }
 
 /// `m4-tiered`'s shard: demotion, cold reads, blobs, refusals and both
@@ -2679,7 +2688,7 @@ impl DurableFold {
     }
 }
 
-/// `m2-combined`'s shard counts nothing beyond the driver's: its published
+/// The combined runner's shard counts nothing beyond the driver's: its published
 /// and delivered counts ride the `sim_seconds=` line.
 struct CombinedFold;
 
