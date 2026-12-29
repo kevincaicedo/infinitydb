@@ -250,6 +250,9 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
         };
         (spec.log_class(), TieredNs::of(&ks, ns))
     };
+    if class.is_some() || tiered.is_some() {
+        pending.note_durable(ns);
+    }
     // In a namespace of extents a command that sends to more than one cell
     // goes once nothing of its connection is un-replied elsewhere (ADR-0255
     // D3): each of its ops is then its connection's first at that owner,
@@ -494,6 +497,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
 /// documented; Redis reports process-start time).
 pub(super) async fn program_ckpt<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
+    _own: OwnDone,
     proto: Protocol,
     id: CommandId,
     argv: &[&[u8]],
@@ -598,13 +602,10 @@ async fn wait_for_ckpt<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stati
 pub(super) async fn program_ns_ddl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
-    origin: ExecOrigin,
+    _own: OwnDone,
     proto: Protocol,
-    id: u64,
-    db: u16,
     argv: &[&[u8]],
 ) -> OwnedReply {
-    let _ = (origin, id, db);
     let Some(control) = shared.control.borrow().clone() else {
         return error_reply(
             shared,

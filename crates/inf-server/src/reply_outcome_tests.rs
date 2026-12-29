@@ -527,6 +527,7 @@ fn reply_outcome_config_set_invalid_is_the_reply() {
             let pending = dispatch_scatter(
                 shared,
                 &units,
+                OwnDone::for_test(),
                 (&mut window, KEY),
                 CommandId::Config,
                 ORIGIN,
