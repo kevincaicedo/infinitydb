@@ -239,43 +239,6 @@ use crate::recover::{DocReplayStats, RecoverPhase, Recovery, RecoveryProgress};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
 
-/// Whether a batch's passes ask for a staged command's place in the expiry
-/// schedule too, by its argument count. A name and a key alone are most often
-/// a read, which never looks there; a write that names a value or a deadline
-/// has more. A wrong guess costs a hint, never an answer.
-#[inline]
-pub(super) fn asks_for_expiry(argc: usize) -> bool {
-    argc > 2
-}
-
-/// A batch's first pass over a staged command's key: the lines its probe reads.
-#[inline]
-pub(super) fn ask_probe(store: &inf_store::CellStore, hash: u64, expiry: bool) {
-    store.prefetch(hash);
-    if expiry {
-        #[cfg(test)]
-        EXPIRY_ASKS.with(|asks| asks.set((asks.get().0 + 1, asks.get().1)));
-        store.prefetch_expiry(hash);
-    }
-}
-
-/// The second pass: the lines the probe's entry names, once the first's are in.
-#[inline]
-pub(super) fn ask_found(store: &inf_store::CellStore, hash: u64, expiry: bool) {
-    if expiry {
-        #[cfg(test)]
-        EXPIRY_ASKS.with(|asks| asks.set((asks.get().0, asks.get().1 + 1)));
-        store.probe_prefetch_expiry(hash);
-    }
-    store.probe_prefetch(hash);
-}
-
-#[cfg(test)]
-thread_local! {
-    /// The commands either pass asked the expiry schedule for, on this thread.
-    pub(crate) static EXPIRY_ASKS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
-}
-
 /// One local fast-path command staged by the parse-batch prefetch (M2.5
 /// Phase H, ADR-0029 lever 2 — the ADR-0005 pipeline shape on the batch the
 /// parse loop naturally provides): argv flat-copied into the stage scratch,
@@ -289,8 +252,6 @@ pub(super) struct StagedParse {
     /// `hasher.hash(argv[1])` when the command carries a key.
     hash: u64,
     has_key: bool,
-    /// [`asks_for_expiry`] of its argv.
-    expiry: bool,
     /// The parse loop's lookup of `argv[0]`, which the flush's index
     /// bracket reads instead of a second one.
     meta: Option<&'static inf_wire::CommandMeta>,

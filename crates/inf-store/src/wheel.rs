@@ -43,8 +43,6 @@
 mod member;
 
 use member::Membership;
-#[cfg(test)]
-pub(crate) use member::lines_asked;
 
 use crate::limits::WHEEL_TOMBSTONES_MAX;
 
@@ -316,18 +314,6 @@ impl TtlWheel {
     fn table_bytes(&self) -> u64 {
         let fixed = size_of::<[[u32; SLOTS]; TIERS]>() + size_of::<[[u64; BITMAP_WORDS]; TIERS]>();
         fixed as u64 + self.members.fixed_bytes() + self.members.slot_bytes()
-    }
-
-    /// Asks for the line `hash`'s membership entry is looked for on.
-    #[inline]
-    pub fn prefetch(&self, hash: u64) {
-        self.members.prefetch(hash);
-    }
-
-    /// Asks for the node that entry names, once its line has come.
-    #[inline]
-    pub fn prefetch_node(&self, hash: u64) {
-        self.members.prefetch_node(hash, &self.pool);
     }
 
     /// The deadline of the node scheduling `hash`, if any.

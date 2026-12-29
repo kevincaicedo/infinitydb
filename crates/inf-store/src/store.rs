@@ -683,19 +683,6 @@ impl CellStore {
         self.index.prefetch(key_hash);
     }
 
-    /// [`prefetch`](Self::prefetch) for a key's place in the expiry schedule,
-    /// which only a write or a death of its record reads.
-    #[inline]
-    pub fn prefetch_expiry(&self, key_hash: u64) {
-        self.index.schedule().prefetch(key_hash);
-    }
-
-    /// [`probe_prefetch`](Self::probe_prefetch) for that place: its node.
-    #[inline]
-    pub fn probe_prefetch_expiry(&self, key_hash: u64) {
-        self.index.schedule().prefetch_node(key_hash);
-    }
-
     /// Unverified-probe record prefetch — §7.3 phase 2 as a standalone step
     /// (the fabric-apply staged batch, M2.5 Phase H / ADR-0005 shape): find
     /// the first fingerprint candidate and prefetch its record head lines.
