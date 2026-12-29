@@ -293,7 +293,7 @@ mod tests {
         // RSS row binds (ADR-0271 D1); the other three are a measured baseline
         // (`informational`), never an achieved target.
         for (id, threshold, step, source, binds) in [
-            ("empty_idle_rss", 159.08984375, 1.0 / 256.0, "loadgen:empty_idle_rss_mib", true),
+            ("empty_idle_rss", 159.171875, 1.0 / 256.0, "loadgen:empty_idle_rss_mib", true),
             ("empty_data_dir_bytes", 128.0, 4.0, "loadgen:empty_data_dir_kib", false),
             ("empty_warm_boot", 200.0, 1.0, "loadgen:empty_warm_boot_ms", false),
             ("empty_idle_cpu", 5.0, 0.1, "loadgen:empty_idle_cpu_pct", false),

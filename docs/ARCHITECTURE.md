@@ -721,6 +721,16 @@ another waits. An owner holds at most 128 lanes of one origin that an `APPEND`
 or a `SETRANGE` opened; the next such write answers `-TRYAGAIN too many blob
 writes wait at this key's cell`, with nothing changed.
 
+A `SET` that asks nothing (no `NX`, `XX` or `GET`) leaves too, where its key's
+record is cold: it reads the record's head in a lane, and the pump goes on. It
+leaves while fewer than 16 lanes of the cell are open, so a task is free for it,
+and while fewer than 8 of them, or than the reads the cell's cold queue has in
+flight at most (`COLD-READ-QD`), were opened so: extents keep half of the tasks.
+Else it reads on its pump, which holds what stands behind it. The write looks at
+its key again in the step it takes effect in, so it displaces the record that
+stands then; one that waits for staging room keeps the place of the cold record
+it read and asks only whether it still stands.
+
 A command in a lane keeps its credit until its reply, so the origin holds some
 back. A blob write its arguments show goes at most 128 at a time toward one
 owner, and in half of the pair's bytes; the next waits in the pair's own list,

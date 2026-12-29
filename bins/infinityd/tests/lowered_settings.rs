@@ -137,7 +137,8 @@ struct Row {
     /// defaults by themselves.
     flags_after: &'static [&'static str],
     boot: Boot,
-    /// The ends after which the boot must have made room in the RAM window.
+    /// The ends after which room must have been made in the RAM window: by the
+    /// boot after a cut, by it or the life before it after an ordered stop.
     demotes: &'static [End],
 }
 
@@ -467,6 +468,18 @@ fn tiering(c: &mut Client, name: &str) -> u64 {
     field.unwrap_or_else(|| panic!("no {name}: {info}")).trim().parse().expect("a count")
 }
 
+/// Where the RAM window of the one tiered namespace begins, a place in its
+/// record space: it moves on as records leave RAM, in whichever life, and a
+/// boot takes it up where the life before left it.
+fn window_head(server: &Server) -> u64 {
+    let info = Client::connect(server.port).call(&[b"INFO", b"tiering"]);
+    let info = String::from_utf8(info).expect("utf8");
+    let line = info.lines().find(|line| line.starts_with("tiering_ns"));
+    let line = line.unwrap_or_else(|| panic!("no tiered namespace: {info}"));
+    let head = line.split([':', ',']).find_map(|field| field.strip_prefix("head="));
+    head.unwrap_or_else(|| panic!("no head: {line}")).parse().expect("a place")
+}
+
 fn with<'a>(head: &[&'a [u8]], tail: &[&'a [u8]]) -> Vec<&'a [u8]> {
     [head, tail].concat()
 }
@@ -489,6 +502,7 @@ fn run(row: &Row, end: End) {
     }
     c.ok(&[b"INF.NS", b"USE", b"t"]);
     let model = write(&mut c, row.load);
+    let before = row.demotes.contains(&end).then(|| window_head(&first));
     if !row.lower.is_empty() {
         let mut set: Vec<&[u8]> = vec![b"INF.NS", b"SET", b"t"];
         set.extend(row.lower.iter().map(|arg| arg.as_bytes()));
@@ -507,9 +521,17 @@ fn run(row: &Row, end: End) {
         }
     };
     let second = Server::boot(&dir, after).unwrap_or_else(|e| panic!("{what}: {e}"));
-    if row.demotes.contains(&end) {
+    if let Some(before) = before {
         let steps = boot_counter(&second, "recover_node_tier_demote_steps");
-        assert!(steps > 0, "VACUOUS: {what}: the boot made no room");
+        match end {
+            End::Cut => assert!(steps > 0, "VACUOUS: {what}: the boot made no room"),
+            // The living node makes room from the moment its budget is lowered:
+            // where its stop is slow it leaves the boot none to make.
+            End::Stop => {
+                let made = window_head(&second) > before;
+                assert!(made, "VACUOUS: {what}: neither the living node nor the boot made room");
+            }
+        }
     }
     read_back(&second, row.load, &model, &format!("{what}: second life"));
     read_back(&second, row.load, &model, &format!("{what}: second life, again"));

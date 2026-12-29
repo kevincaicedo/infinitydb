@@ -277,11 +277,14 @@ type Displaced = Option<(LogicalAddr, usize, u32)>;
 /// them), so a concurrent write, delete, compaction relocation or
 /// promotion may have moved the slot underneath it — and the store
 /// answers a stale address with a panic, correctly (`Index::replace`).
+/// A cold place kept over a wait for room is the other that may be stale
+/// (ADR-0278 D9).
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum WriteGuard {
     /// No suspension separates the resolve from the write.
     Current,
-    /// The resolve suspended after its verification: re-verify the
+    /// A suspension followed the verification, the resolve's own for an
+    /// extent or a wait for room with a cold place kept: re-verify the
     /// slot under the write's own borrow — the guard `delete_one`
     /// already had.
     Reverify,
@@ -342,7 +345,7 @@ where
     let cold_before = cold_issued(shared);
     let at_resolve = LeftBy::at_resolve(meta.value);
     let (reply, staged) = loop {
-        let terms = Terms { seat, class: gate.class(), threshold, at_resolve };
+        let terms = Terms { seat, class: gate.class(), threshold, at_resolve, plain_set: false };
         match run_command(shared, ns, meta, argv, proto, terms).await? {
             TierWrite::Done(reply) => break (reply, None),
             TierWrite::Staged { reply, seq } => break (reply, Some(seq)),
@@ -657,22 +660,51 @@ fn serve_sought<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     }
 }
 
+/// Whether a write that meets its key's cold record finds a lane free to read
+/// it in (ADR-0278 D9); with none it reads on its pump, and is counted.
+fn read_lane_free<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+) -> bool {
+    // Canary: no write leaves for its read.
+    if cfg!(inf_canary_read_lane_never) {
+        return false;
+    }
+    let depth = {
+        let tier = shared.tier.borrow();
+        tier.as_ref().and_then(|t| t.cold.as_ref()).map_or(0, |cold| cold.qd_cap())
+    };
+    let depth = u32::try_from(depth).unwrap_or(u32::MAX);
+    let free = shared.ns_applies.borrow().read_lane_free(depth);
+    if !free {
+        shared.node.read_lanes_full.set(shared.node.read_lanes_full.get() + 1);
+    }
+    free
+}
+
 /// Finds the record that a write displaces without its value, `None` for an
-/// absent key: a cold one is read as far as its key alone.
-async fn displaced<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+/// absent key: a cold one is read as far as its key alone. `leaves` is the seat
+/// of a write that may read it elsewhere: the outer `Err` leaves before the
+/// read, with nothing done.
+async fn displaced<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, S: Seat>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
     key: &[u8],
     hash: u64,
-) -> Result<Displaced, &'static str> {
+    leaves: Option<S>,
+) -> Result<Result<Displaced, &'static str>, S::Leave> {
     let located = match look(shared, ns, key, hash) {
         Ok(located) => located,
-        Err(cold) => match seek_cold(shared, ns, cold, ColdNeed::Head).await {
-            Sought::Read { addr, image } => return Ok(Some(displaced_cold(addr, &image))),
-            Sought::Settled(located) => located,
-        },
+        Err(cold) => {
+            if let Some(seat) = leaves {
+                seat.read_here(|| read_lane_free(shared))?;
+            }
+            match seek_cold(shared, ns, cold, ColdNeed::Head).await {
+                Sought::Read { addr, image } => return Ok(Ok(Some(displaced_cold(addr, &image)))),
+                Sought::Settled(located) => located,
+            }
+        }
     };
-    Ok(match located {
+    Ok(Ok(match located {
         Located::Miss => None,
         Located::Ram(inline) => {
             let ks = shared.store.borrow();
@@ -682,8 +714,8 @@ async fn displaced<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         }
         Located::Cold { addr, image } => Some(displaced_cold(addr, &image)),
         Located::Reference { addr, version, encoded_len, .. } => Some((addr, encoded_len, version)),
-        Located::Fail(line) => return Err(line),
-    })
+        Located::Fail(line) => return Ok(Err(line)),
+    }))
 }
 
 /// The place of the cold record at `addr`, whose first bytes are `head`.
@@ -816,6 +848,9 @@ async fn fetch_candidate<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
             return Fetched::Fail(ERR_NS_DROPPED);
         };
         match search.standing(table, candidate) {
+            // Canary: a write displaces the record it read, standing or not.
+            #[cfg(inf_canary_displaces_what_it_read)]
+            Standing::Ram(_) | Standing::Gone if need == ColdNeed::Head => {}
             Standing::Ram(addr) => return Fetched::Ram(addr),
             Standing::Gone => return Fetched::Gone,
             Standing::Slotted => {}

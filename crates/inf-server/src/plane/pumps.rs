@@ -54,7 +54,9 @@ pub(super) async fn staging_room<O: PlaneObserver + 'static, F: SegmentFs + Clon
 /// extent (ADR-0255 D2): a command that would leaves for a lane, with
 /// nothing done, and the next entry is taken in the same step; what its
 /// connection sent after it joins the lane as the pump meets it, so one
-/// connection's commands take effect in the order it sent them. Made at
+/// connection's commands take effect in the order it sent them. A plain
+/// `SET` of a cold key leaves so to read its record, while a lane is free for
+/// that (ADR-0278 D9). Made at
 /// plane start and never ending (ADR-0177 D2): it parks
 /// when its queue drains (the flag and the emptiness check share one
 /// borrow, so an enqueue after it always finds the flag and wakes it).
@@ -97,7 +99,9 @@ fn answered<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 const ERR_BLOB_WRITES: &str = "TRYAGAIN too many blob writes wait at this key's cell";
 
 /// A command left its pump with nothing done: it opens its connection's lane,
-/// which MAINTAIN gives a task, or is refused as one judged here too many.
+/// which MAINTAIN gives a task, or is refused as one judged here too many. For
+/// one that left to read its cold record a lane was free in this step (ADR-0278
+/// D9).
 fn leave_pump<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     from: CellId,
@@ -109,6 +113,10 @@ fn leave_pump<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         by != LeftBy::Extent || states_its_read(shared, &taken),
         "read-not-stated: a command that read an extent is paced as one that reads no value"
     );
+    if by == LeftBy::Read {
+        shared.ns_applies.borrow_mut().leave_to_read(from, &shared.node, taken);
+        return;
+    }
     let judged = by == LeftBy::Judged;
     let left = shared.ns_applies.borrow_mut().leave(from, &shared.node, taken, judged);
     let Err(taken) = left else { return };
