@@ -27,10 +27,6 @@ Unsafe code is in `crlf.rs`, `group16.rs`, `crc32c.rs`, `json.rs` and
 - **`prefetch_read`**: `_mm_prefetch` is a pure hint and cannot fault on
   any pointer value (the safe wrapper is therefore sound for arbitrary
   pointers); the aarch64 body is a no-op (intrinsics unstable).
-- **`prefetch_write`**: `prefetchw`, one inline instruction a line, a hint as
-  above. It runs only behind a cached read of CPUID `8000_0001h`, ECX bit 8,
-  whose leaf is asked for only if the CPU has it. A no-op under Miri, on
-  aarch64 and elsewhere.
 
 ## `json.rs` — JSON stage-1 structural scan (M3-S05)
 

@@ -177,11 +177,6 @@ impl Default for FrameBuilder {
     }
 }
 
-/// What an append asks for ahead of the next one: 16 lines, as many as a core
-/// waits for at once. A longer record's later lines are a run the CPU follows
-/// by itself.
-const NEXT_RECORD_BYTES_MAX: usize = 1024;
-
 impl FrameBuilder {
     #[must_use]
     pub fn new() -> FrameBuilder {
@@ -239,19 +234,12 @@ impl FrameBuilder {
     #[allow(
         clippy::arithmetic_side_effects,
         reason = "bound: a record is >= 1 byte, so a count past u32::MAX is a frame past \
-                  u32::MAX bytes, which finalize's frame_len refuses before it reads the count; \
-                  encoding only grows the buffer"
+                  u32::MAX bytes, which finalize's frame_len refuses before it reads the count"
     )]
     pub fn append(&mut self, record: &RecordView<'_>) {
         assert!(!self.sealed, "append on a sealed frame (missing reset)");
-        let from = self.buf.len();
         record.encode_into(&mut self.buf);
         self.record_count += 1;
-        // The lines after it were last this buffer's frame before, long out of
-        // the cache. The next record is as long as this one more often than
-        // not: its lines arrive while its command runs.
-        let next = self.buf.as_ptr().wrapping_add(self.buf.len());
-        inf_simd::prefetch_write(next, (self.buf.len() - from).min(NEXT_RECORD_BYTES_MAX));
     }
 
     /// Seal the frame: patch the header with `first_record_lsn` (the LSN of

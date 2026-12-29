@@ -32,8 +32,7 @@ mod utf8;
 pub use crc32c::{crc32c, crc32c_update, scalar_crc32c_update};
 pub use crlf::{CrlfPositions, find_crlf, scalar_scan_crlf, scan_crlf};
 pub use group16::{
-    eq_mask16, high_bit_mask16, prefetch_read, prefetch_write, scalar_eq_mask16,
-    scalar_high_bit_mask16,
+    eq_mask16, high_bit_mask16, prefetch_read, scalar_eq_mask16, scalar_high_bit_mask16,
 };
 pub use json::{
     BlockMasks, JsonTokenCursor, json_classify_blocks, json_copy_unescaped,
