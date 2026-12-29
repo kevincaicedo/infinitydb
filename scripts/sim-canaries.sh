@@ -1331,8 +1331,8 @@ ordered_rows=(
   "inf_canary_ambient_forgets_ack m45-ambient amb-kept: --sweep 16 --seed 0xD5EE0000"
   "inf_canary_ambient_refused_applies m45-ambient amb-catalog: --sweep 8 --seed 0xD5EE0000"
   "inf_canary_ambient_reseeds m45-ambient determinism: --sweep 8 --seed 0xD5EE0000"
-  "inf_canary_ambient_vacuous m45-ambient idx_reserve_refuse: --sweep 100 --seed 0xD5EE0000"
-  "inf_canary_ambient_vacuous m45-ambient catalog_cut_after_swap: --sweep 100 --seed 0xD5EE0000"
+  "inf_canary_ambient_vacuous m45-ambient amb-struck-idx_reserve_refuse --sweep 100 --seed 0xD5EE0000"
+  "inf_canary_ambient_vacuous m45-ambient amb-struck-catalog_cut_after_swap --sweep 100 --seed 0xD5EE0000"
   # A cell's wall anchor is the Unix time of its clock's origin, whatever the setup spends
   # between the two reads (ADR-0111 D2). Planted, the wait is not counted.
   "inf_canary_anchor_wait_uncounted crate-test infinityd bin a_wait_between_the_clock_and_its_anchor_moves_no_wall_time a cell's wall time is Unix time"

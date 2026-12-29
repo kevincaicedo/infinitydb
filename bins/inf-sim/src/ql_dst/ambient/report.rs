@@ -153,7 +153,8 @@ impl crate::driver::Fold for AmbientFold {
     }
 
     /// A point that never struck, or never under one of its commands; and a
-    /// count no life met.
+    /// count no life met. A point's clause has a name the coverage line, which
+    /// counts each point by its own, does not print.
     fn shard_end_clauses(&self) -> Vec<String> {
         if self.seeds < SHARD_SEEDS_JUDGED {
             return Vec::new();
@@ -162,14 +163,14 @@ impl crate::driver::Fold for AmbientFold {
         let of = |(name, _)| format!("VACUOUS {name}: none in {} seeds", self.seeds);
         let mut owed: Vec<String> = unmet.map(of).collect();
         for (at, point) in POINTS.iter().enumerate() {
+            let clause = format!("VACUOUS amb-struck-{}", point.name);
             if self.total.get(at).is_none_or(|&strikes| strikes == 0) {
-                owed.push(format!("VACUOUS {}: no strike in {} seeds", point.name, self.seeds));
+                owed.push(format!("{clause}: no strike in {} seeds", self.seeds));
                 continue;
             }
             for command in point.under {
                 if self.seeds >= COMMAND_SEEDS_JUDGED && !self.under[at].contains_key(command) {
-                    let name = point.name;
-                    owed.push(format!("VACUOUS {name}: no strike under {command:?}"));
+                    owed.push(format!("{clause}: no strike under {command:?}"));
                 }
             }
         }
