@@ -54,7 +54,9 @@ pub(super) async fn staging_room<O: PlaneObserver + 'static, F: SegmentFs + Clon
 /// extent (ADR-0255 D2): a command that would leaves for a lane, with
 /// nothing done, and the next entry is taken in the same step; what its
 /// connection sent after it joins the lane as the pump meets it, so one
-/// connection's commands take effect in the order it sent them. Made at
+/// connection's commands take effect in the order it sent them. A plain
+/// `SET` of a cold key leaves so to read its record, while a lane is free for
+/// that (ADR-0278 D9). Made at
 /// plane start and never ending (ADR-0177 D2): it parks
 /// when its queue drains (the flag and the emptiness check share one
 /// borrow, so an enqueue after it always finds the flag and wakes it).

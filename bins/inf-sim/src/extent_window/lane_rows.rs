@@ -24,6 +24,7 @@ mod lane_numbers;
 mod origin;
 mod own_order;
 mod pump_state;
+mod room_waits;
 mod settings;
 mod thin_copy;
 mod walk;

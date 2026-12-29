@@ -469,9 +469,10 @@ pub struct NodeState {
     pub fabric_parked_refused: Cell<u64>,
     /// The lanes of blob writes and reads at this cell (ADR-0255 D3; cell
     /// scope): those opened (`blob_lanes_opened`), the turns a lane with more
-    /// commands gave to one that waited (`blob_lane_turns`), and the `APPEND`s
-    /// and `SETRANGE`s answered `-TRYAGAIN` past the cap an origin has of
-    /// lanes they open (`blob_writes_refused`).
+    /// commands gave to one that waited (`blob_lane_turns`; a lane opened for a
+    /// cold record's read gives and takes them too), and the `APPEND`s and
+    /// `SETRANGE`s answered `-TRYAGAIN` past the cap an origin has of lanes
+    /// they open (`blob_writes_refused`).
     pub blob_lanes_opened: Cell<u64>,
     pub blob_lane_turns: Cell<u64>,
     pub blob_writes_refused: Cell<u64>,

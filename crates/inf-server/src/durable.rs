@@ -1547,6 +1547,10 @@ impl<F: SegmentFs> DurableCell<F> {
         let covered = self.commit.watermark().map_or(0, |lsn| lsn.to_u64());
         let lease = self.staging.seal(slot.first_record_lsn(), covered, slot.layout());
         self.frame_refused = false;
+        // Canary: who waits for room is woken to the empty buffer too.
+        if cfg!(inf_canary_room_wakes_after_seal) {
+            self.drained.wake_all(());
+        }
         debug_assert_eq!(lease.frame_len(), slot.len(), "sealed bytes match the reservation");
         // A pending ckpt-begin marker rides this frame: its LSN is now
         // real (ADR-0221 D9).
@@ -1608,6 +1612,8 @@ impl<F: SegmentFs> DurableCell<F> {
         self.write_stall_hist.record(now.saturating_sub(frame.submitted_at).as_micros());
         self.coalesce_ack_points();
         self.staging.release(frame.lease);
+        // Before the turn's seal: woken after it, every waiter would take the
+        // empty buffer ahead of one that reads its cold record again, each time.
         self.drained.wake_all(());
         match frame.barrier {
             FrameBarrier::None => {}
