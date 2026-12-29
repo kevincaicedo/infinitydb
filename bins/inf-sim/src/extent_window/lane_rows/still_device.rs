@@ -32,6 +32,8 @@ struct Met {
     longest_ns: u64,
     /// What the budget held behind the flush as the stall began, and at its end.
     held: [u64; 2],
+    /// The same as the first writer was refused.
+    held_at_refusal: Option<u64>,
 }
 
 /// Head, flush and tail; all 0 before the first record.
@@ -86,6 +88,9 @@ fn fill(seed: u64, at: u64) -> Met {
             }
         }
         let [head, flushed, tail] = ends(&rig);
+        if met.refused > 0 && met.held_at_refusal.is_none() {
+            met.held_at_refusal = Some(flushed - head);
+        }
         match still_until {
             None if tail >= at => {
                 rig.disk.stand_still_until(now + STILL_NS, Still::Barriers);
@@ -111,7 +116,8 @@ fn a_device_that_stands_still_refuses_no_write_for_what_the_budget_holds() {
             println!("STILL-DEVICE {begins}, seed {seed}: {met:?}");
             assert!(met.held[0] >= 2 * SLICE, "VACUOUS: the budget held {met:?}");
             assert!(met.refused > 0, "VACUOUS: no writer waited its time out, {met:?}");
-            assert_eq!(met.held[1], 0, "HELD-FROM-A-WAITING-WRITER: {begins}, seed {seed}");
+            let held = (met.held_at_refusal, met.held[1]);
+            assert_eq!(held, (Some(0), 0), "HELD-FROM-A-WAITING-WRITER: {begins}, seed {seed}");
             assert!(met.refused <= WRITERS * REFUSED_EACH, "STILL-DEVICE-REFUSED: {met:?}");
         }
     }

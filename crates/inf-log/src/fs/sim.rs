@@ -1650,7 +1650,7 @@ impl SimDisk {
         //    stream continues — the stall RNG never resets across a cut
         //    (documented determinism: one seed, one device timeline).
         if let Some(stall) = &mut state.stall {
-            stall.device_free_at = 0;
+            (stall.device_free_at, stall.stands_until) = (0, 0);
         }
     }
 
@@ -2682,6 +2682,10 @@ mod stall_tests {
         assert_eq!(disk.schedule_fsync(1_000), Some(5_100));
         assert_eq!(disk.schedule_fsync(1_000), Some(5_200), "the next waits behind it");
         assert_eq!(disk.schedule_write(6_000, 1), Some(6_010), "behind the stall");
+        disk.stand_still_until(9_000, Still::WritesToo);
+        disk.power_cut(0xDEAD);
+        assert_eq!(disk.schedule_write(7_000, 1), Some(7_010), "a cut ends the stall");
+        assert_eq!(disk.schedule_fsync(7_000), Some(7_100));
     }
 
     #[test]
