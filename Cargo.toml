@@ -98,6 +98,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_anchor_wait_uncounted)',
     'cfg(inf_canary_apply_subscriptions_kept)',
     'cfg(inf_canary_args_unchecked_tail)',
+    'cfg(inf_canary_asking_set_leaves)',
     'cfg(inf_canary_attach_defect_once)',
     'cfg(inf_canary_attach_names_unsynced)',
     'cfg(inf_canary_backfill_one_index)',

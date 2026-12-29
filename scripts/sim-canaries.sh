@@ -1330,6 +1330,9 @@ ordered_rows=(
   "inf_canary_apply_subscriptions_kept crate-test inf-server lib an_apply_s_context_holds_no_box an apply's context holds a box"
   # An op's arguments are a view of its frame: every length is read before the view exists.
   "inf_canary_args_unchecked_tail crate-test inf-fabric lib a_frame_cut_in_any_argument_is_refused args cut at"
+  # A SET with NX or XX stays on its pump while its cold record is read (ADR-0278 D9). Planted, it leaves
+  # for a lane as a plain one does.
+  "inf_canary_asking_set_leaves crate-test inf-sim lib a_set_with_a_condition_stays_on_its_pump condition-left-its-pump"
   # A call on an index state its edge does not leave asserts in a debug build and is counted in a
   # release one, which the simulator is: every cell's count and cell 0's `INFO` line read 0.
   # Planted, each attach table's first install makes one such call: both read 1.
