@@ -49,7 +49,7 @@ struct Seen {
 
 pub(crate) struct Watch {
     pub(super) strikes: Strikes,
-    ns: NsId,
+    pub(super) ns: NsId,
     /// What is in flight in the step about to run.
     pub(super) in_flight: BTreeSet<Command>,
     /// The stopping point whose strike ended the node.

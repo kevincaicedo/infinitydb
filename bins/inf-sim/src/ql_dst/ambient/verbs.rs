@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use inf_store::{IndexId, IndexKeyType};
+use inf_store::{IndexId, IndexKeyType, IndexSpec, IndexState, NsId};
 
 use super::super::{Life, bulk, header};
 use super::NS;
@@ -85,6 +85,21 @@ pub(super) fn argv(verb: Verb, name: &str) -> Vec<Vec<u8>> {
         Verb::List => vec!["INF.IDX", "LIST"],
     };
     words.into_iter().map(|word| word.as_bytes().to_vec()).collect()
+}
+
+/// `name`'s declaration as a `CREATE`'s apply hands it to a cell.
+fn spec(ns: NsId, name: &str, id: u32) -> IndexSpec {
+    let (path, _, key_type) = declared(name);
+    let program = inf_doc::path::compile(path.as_bytes()).expect("an index path");
+    IndexSpec {
+        id: IndexId(id),
+        generation: 1 << 32,
+        ns,
+        name: name.as_bytes().to_vec(),
+        program: program.as_bytes().to_vec(),
+        key_type,
+        state: IndexState::Declared,
+    }
 }
 
 /// The index as `cell`'s copy reads.
@@ -208,8 +223,15 @@ impl Verbs {
     /// `CREATE` named, and none another id of what a `REBUILD` named.
     fn refused(&self, life: &mut Life, watch: &mut Watch, flight: Flight) -> bool {
         let struck = watch.strikes.spend(&[inf_store::fault::IDX_VALIDATE_REFUSE], flight.sent);
+        // The plant: one cell applied the `CREATE` that another refused.
+        if cfg!(inf_canary_ambient_refused_applies) && flight.verb == Verb::Create {
+            let spec = spec(watch.ns, flight.name, self.last_id + 1);
+            let last = usize::from(life.cells) - 1;
+            life.node.plane_mut(last).idx_declare_here(spec).expect("a refused name is free");
+        }
         for cell in 0..usize::from(life.cells) {
-            let now = held_on(watch, cell, flight.name).map(|held| held.id);
+            let ks = life.node.plane(cell).keyspace();
+            let now = ks.idx_registry().get(watch.ns, flight.name.as_bytes()).map(|spec| spec.id);
             if now != self.held.get(flight.name).map(|held| held.id) {
                 let text = format!("cell {cell} holds {now:?} after a refused {flight:?}");
                 life.violations.push_named("amb-catalog", text);

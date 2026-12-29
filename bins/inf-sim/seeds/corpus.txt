@@ -94,3 +94,10 @@ m45-index-equiv 0xA1511721
 m45-index-equiv 0xA1510F75
 m45-index-equiv 0xA151224A
 m45-index-equiv 0xC5A005B2
+# Lives under faults drawn at random, each once red for the harness's own
+# reason: a page's line that names an index just declared, and a cell's own
+# rebuild taken at rest and then not held. In order, they name a cut with five
+# boots refused; a stopped writer and four operator repairs; a stopped writer.
+m45-ambient 0xD5EE0029
+m45-ambient 0xD5EE0050
+m45-ambient 0xD5EE0107

@@ -95,14 +95,22 @@ pub(super) fn run(seed: u64, cells: u16) -> AmbientReport {
     let Some(mut rig) = setup(&mut life) else {
         return AmbientReport::unarmed(life.finish(&[]));
     };
+    // Half the lives boot once with nothing armed: their first storm meets the
+    // boot's walks, and their first verb the counters a boot reads.
+    if life.draw(2) == 0 {
+        life = match ends::reboot(life, &mut rig, End::Budget) {
+            Ok(life) => life,
+            Err(ql) => return AmbientReport::of(*ql, rig),
+        };
+    }
     for _ in 0..ROUNDS {
+        if life.stalled || !life.violations.is_empty() {
+            break;
+        }
         life = match round(life, &mut rig) {
             Ok(life) => life,
             Err(ql) => return AmbientReport::of(*ql, rig),
         };
-        if life.stalled || !life.violations.is_empty() {
-            break;
-        }
     }
     rig.watch.strikes.disarm();
     AmbientReport::of(life.finish(&[]), rig)
@@ -239,7 +247,9 @@ fn storm(life: &mut Life, rig: &mut Rig) -> Option<End> {
         rig.writers.iter_mut().for_each(|writer| writer.send(life, rig.ns));
         rig.readers.iter_mut().for_each(|reader| reader.send(life, rig.ns));
         rig.pipeliner.send(life, rig.ns);
-        if !turn(life, rig) {
+        // A red life goes no further: what it steps into may end the process
+        // before its red is read.
+        if !turn(life, rig) || !life.violations.is_empty() {
             return None;
         }
         if owed && let Some(reply) = life.recv(admin) {

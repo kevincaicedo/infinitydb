@@ -1322,12 +1322,14 @@ ordered_rows=(
   # (ADR-0223 D15). Planted, the walking index is measured alone, and the second build converges:
   # the schedule's store then holds a document its converged indexes cannot hold together.
   "inf_canary_alias_members_share_walk crate-test inf-store test:index_maint_meter an_alias_member_measures_on_its_own_meter an alias member's diff walk shared the key's meter"
-  # m45-ambient's own four. A refusal whose strike is credited to no span has no cause; an answered
+  # m45-ambient's own five. A refusal whose strike is credited to no span has no cause; an answered
   # write taken as never sent is not what a boot reads; an arm's seed drawn from a count of the
   # process makes a seed's second run another run; and a storm with nothing armed is right in every
   # reply and tree, which only the shard's counts of strikes see, a stopping point's among them.
+  # And one cell applies the `CREATE` that another refused, by the plane's entry for a test host.
   "inf_canary_ambient_blames_nothing m45-ambient amb-line: --sweep 8 --seed 0xD5EE0000"
   "inf_canary_ambient_forgets_ack m45-ambient amb-kept: --sweep 16 --seed 0xD5EE0000"
+  "inf_canary_ambient_refused_applies m45-ambient amb-catalog: --sweep 8 --seed 0xD5EE0000"
   "inf_canary_ambient_reseeds m45-ambient determinism: --sweep 8 --seed 0xD5EE0000"
   "inf_canary_ambient_vacuous m45-ambient idx_reserve_refuse: --sweep 100 --seed 0xD5EE0000"
   "inf_canary_ambient_vacuous m45-ambient catalog_cut_after_swap: --sweep 100 --seed 0xD5EE0000"
@@ -1780,7 +1782,6 @@ ordered_rows=(
   # ADR-0216 D3 step 2: a validate leg changes nothing but its reservation. Planted, it
   # applies its verb, and a program another cell refuses leaves it declared.
   "inf_canary_ddl_refused_applies crate-test inf-store test:index_prospect a_released_create_leaves_the_cell_as_it_was a released validate leg declared nothing"
-  "inf_canary_ddl_refused_applies m45-ambient amb-catalog: --sweep 96 --seed 0xD5EE0000"
   # ADR-0216 D6: a refused program delays its cell's next by its retry delay on the loop's
   # clock. Planted, the refusal sets no delay, and the next program starts at once.
   "inf_canary_ddl_refused_sets_no_delay m45-ddl own-refused:"
