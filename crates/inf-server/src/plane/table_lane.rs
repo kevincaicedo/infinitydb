@@ -3,7 +3,8 @@
 //! fork is the registry lookup's miss arm, at the inline lane's routing
 //! question and at the pump; nothing else decides old or table. A table
 //! command always runs on the pump, in its pipeline position, and is never
-//! staged or run inline.
+//! staged or run inline. Behind its connection's own ops in a durable
+//! namespace it waits for their replies, since its legs would pass them.
 //!
 //! Its order: the origin's judgement ([`admit`]), the form's placement, the
 //! owner's half, then one `match` on the form's [`SubId`] whose arms are
@@ -15,7 +16,7 @@ use std::rc::Rc;
 use inf_log::fs::SegmentFs;
 use inf_wire::{CommandRow, Fan, OpenReply, Protocol, RespWriter, SubId};
 
-use super::dispatch::{PendingReply, Window};
+use super::dispatch::{OwnDone, PendingReply, Window};
 use super::guards::{
     Admission, ConnState, ExecGuards, ExecPass, GuardOutcome, NodeFacts, OwnerNs, admit,
 };
@@ -37,6 +38,7 @@ pub(super) async fn dispatch_table<
 >(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
+    _own: OwnDone,
     (window, key): (&mut Window<'_>, ConnKey),
     row: &'static CommandRow,
     argv: &[&[u8]],

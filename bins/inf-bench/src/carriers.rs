@@ -100,7 +100,7 @@ mod tests {
     fn a_figure_binds_over_the_rows_with_its_note() {
         let given = flags(&["--plain", "2.5", "--milli", "1500", "--campaign-note", "run 7"]);
         let carriers = Carriers::parse(&given, &TABLE).expect("carried");
-        let mut m = Measurements::new();
+        let mut m = Measurements::owing(crate::gates::Reader::ALL);
         m.set("x:milli", 9.0);
         carriers.bind(&mut m);
         assert_eq!((m.measured("x:plain"), m.measured("x:milli")), (Some(2.5), Some(1.5)));

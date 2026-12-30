@@ -459,7 +459,7 @@ measured cost, the unsafe version is wrong. Target: under 2% of lines.
   on a function or block:
   - the audited leaves `inf-simd`, `inf-alloc`, `inf-fabric`, and
     `inf_runtime::{affinity, cold, driver, executor, fence, hold, net,
-    kqueue, uring, signal}` (fence under a canary cfg alone);
+    open_files, kqueue, uring, signal}` (fence under a canary cfg alone);
   - the module-scoped regions `inf_doc::emit`, `inf_server::log_bytes`,
     `inf_probe::evict` and `inf_sim::{net, steel}`.
 - **What the gate sees.** It refuses a root with no attribute, a `deny`

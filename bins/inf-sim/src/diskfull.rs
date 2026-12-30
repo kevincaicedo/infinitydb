@@ -59,6 +59,7 @@ use inf_store::{
 const NS: NsId = NsId(63);
 const PAGE: u64 = 4 << 10;
 const MEM_BUDGET: u64 = 256 << 10;
+const MUTABLE_PERMILLE: u32 = 250;
 const FILE_CAPACITY: u64 = 16 * PAGE;
 /// Rounds a landing of the withheld leg is away from the last: at the one page
 /// copied a round, enough that compaction which asks the budget nothing passes
@@ -104,14 +105,16 @@ enum Lands {
 }
 
 impl Leg {
-    /// The most the tier files may hold, with the bytes still to be flushed
-    /// into them (ADR-0063 D3): compaction copies a file whose live bytes the
-    /// budget still holds, or one past it from the limit where writes stop.
-    fn disk_bound(self) -> u64 {
-        let limit = self.disk_budget - self.disk_budget / 20;
-        let bound = self.disk_budget.max(limit + self.file_capacity.min(limit));
-        // The frames and headers of what is still to be flushed.
-        bound + bound / 100
+    /// The most the tier files may hold, with the bytes that none holds yet
+    /// (ADR-0266 D3): the budget and the larger of the rewrite room and one file's
+    /// live bytes, `one_file`.
+    fn disk_bound(self, one_file: u64) -> u64 {
+        let room =
+            (self.mem_budget / 1_000 * u64::from(MUTABLE_PERMILLE)).min(self.disk_budget / 8);
+        let above = room.max(one_file);
+        // The frames of what is still to be filed, with one file's header, footer
+        // and last frame cut short.
+        self.disk_budget + above + (above + self.mem_budget) / 1_000 + 3 * PAGE
     }
 }
 
@@ -156,6 +159,8 @@ struct World {
     leg: Leg,
     /// Compaction rounds since the last landing.
     since_landing: u64,
+    /// The files compaction took that still stand, each with what was live in it.
+    taken: BTreeMap<u32, u64>,
     /// A landing was owed for reach alone: compaction finds a file next.
     reach_owed: bool,
     report: DiskfullReport,
@@ -175,7 +180,7 @@ impl World {
         );
         let demote = DemotionConfig {
             mem_budget_bytes: leg.mem_budget,
-            mutable_permille: 250,
+            mutable_permille: MUTABLE_PERMILLE,
             slice_bytes: PAGE,
         };
         ks.materialize_tiered(
@@ -217,6 +222,7 @@ impl World {
             ckpt_id: 0,
             leg,
             since_landing: 0,
+            taken: BTreeMap::new(),
             reach_owed: false,
             report,
         }
@@ -256,7 +262,7 @@ impl World {
                 let flush = &mut self.flush;
                 table.flush_slice(flush).expect("sim flush slice")
             };
-            let released = table.release_slice();
+            let released = table.release_if_due(self.flush.disk_bytes());
             let step = sealed + released + outcome.appended_bytes + u64::from(outcome.gaps_crossed);
             total += step;
             if step == 0 || !table.demote_due() {
@@ -267,19 +273,27 @@ impl World {
         let table = self.ks.tiered_store_mut(NS).expect("materialized");
         table.refresh_disk_admission(TierFileBytes::standing(tier_bytes));
         self.report.waiting_rounds += u64::from(table.disk_waiting_bytes() > 0);
-        let unflushed = table.space().tail().to_raw() - table.space().flushed().to_raw();
+        self.cap_oracle("a round");
+        total
+    }
+
+    /// The disk's own count of the tier files, with what no file holds yet, against
+    /// the bound: behind each round, copy and landing.
+    fn cap_oracle(&mut self, behind: &str) {
+        let table = self.ks.tiered_store(NS).expect("materialized");
+        let files = table.live_set().files();
+        let unfiled = table.space().tail().to_raw() - table.live_set().filed_end();
+        self.taken.retain(|id, _| files.iter().any(|file| file.id == *id));
+        let bound = self.leg.disk_bound(self.taken.values().max().copied().unwrap_or(0));
         let used = self.disk.bytes_where(is_tier_file);
         self.report.peak_disk_used = self.report.peak_disk_used.max(used);
-        let bound = self.leg.disk_bound();
-        if used + unflushed > bound {
-            self.violation(
-                Clause::here(),
-                format!(
-                    "CAP-ORACLE: {used} bytes of tier files and {unflushed} to flush > {bound}"
-                ),
+        if used + unfiled > bound {
+            let text = format!(
+                "CAP-ORACLE: {used} bytes of tier files and {unfiled} to file > {bound} \
+                 behind {behind}"
             );
+            self.violation(Clause::here(), text);
         }
-        total
     }
 
     /// One compaction slice under the composed pressure input, then a landing
@@ -303,7 +317,12 @@ impl World {
             };
             let CompactionWork::Read { file_id, addr, len } = work else { break };
             let Some(bytes) = self.read_span(file_id, addr.to_raw(), len as usize) else { break };
+            let files = self.table().live_set().files();
+            let live = files.iter().find(|file| file.id == file_id).expect("the picker's own");
+            let live = live.data_len - live.dead_bytes;
+            self.taken.entry(file_id).or_insert(live);
             let applied = self.table().compaction_apply(file_id, addr, &bytes);
+            self.cap_oracle("a copy");
             spent += applied.consumed.max(applied.need).max(1);
             self.report.relocated_bytes += applied.relocated_bytes;
             if applied.stalled {
@@ -355,6 +374,7 @@ impl World {
             unlink_tier_file(&self.disk, &meta).expect("sim unlink");
             self.report.retired_files += 1;
         }
+        self.cap_oracle("a landing");
         ids.len()
     }
 
@@ -375,7 +395,7 @@ impl World {
         let key = format!("k:{key_id:06}").into_bytes();
         let value = Self::value_for(key_id, generation);
         let hash = self.table().hash_key(&key);
-        let found = match self.table().lookup(&key, hash, &[]) {
+        let found = match self.find(&key, hash) {
             TieredLookup::Ram(addr) => {
                 let parts = self.table().record(addr);
                 Some((addr, parts.encoded_len, parts.version))
@@ -442,10 +462,41 @@ impl World {
         }
     }
 
+    /// Where the key lives. The index knows a cold record by bits of its hash, which
+    /// another key may share: the key is read from the device and another's refuted,
+    /// as the server does.
+    fn find(&mut self, key: &[u8], hash: u64) -> TieredLookup {
+        let mut refuted = Vec::new();
+        // Bound: the candidates of one hash, each refuted once.
+        loop {
+            let found = self.table().lookup(key, hash, &refuted);
+            if let TieredLookup::Cold(addr) = found
+                && self.holds_another_key(addr.to_raw(), key)
+            {
+                refuted.push(addr);
+                continue;
+            }
+            return found;
+        }
+    }
+
+    /// Whether the record at `addr` of a sealed file is another key's. One in the
+    /// open file is taken by its hash.
+    fn holds_another_key(&self, addr: u64, key: &[u8]) -> bool {
+        let mut spans = self.flush.sealed().iter().map(|m| (m.base.to_raw(), m.data_len));
+        let Some((base, len)) = spans.find(|&(base, len)| (base..base + len).contains(&addr))
+        else {
+            return false;
+        };
+        let window = (base + len - addr).min(TieredTable::KEY_PREFIX_LEN as u64);
+        let head = self.read_cold_by_containment(addr, window as usize).expect("a sealed file");
+        TieredTable::key_from_prefix(&head).expect("the window holds the key") != key
+    }
+
     fn delete_key(&mut self, key: Vec<u8>) {
         let Some((_, len)) = self.model.remove(&key) else { return };
         let hash = self.table().hash_key(&key);
-        let addr = match self.table().lookup(&key, hash, &[]) {
+        let addr = match self.find(&key, hash) {
             TieredLookup::Ram(addr) | TieredLookup::Cold(addr) => addr,
             TieredLookup::Miss => {
                 self.violation(Clause::here(), "model key missing from the table".into());
@@ -489,7 +540,7 @@ impl World {
             self.model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         for (key, (value, len)) in model {
             let hash = self.table().hash_key(&key);
-            let ok = match self.table().lookup(&key, hash, &[]) {
+            let ok = match self.find(&key, hash) {
                 TieredLookup::Ram(addr) => {
                     let parts = self.table().record(addr);
                     parts.key == &key[..] && parts.value == &value[..]
@@ -551,7 +602,63 @@ pub fn run_diskfull_scenario(scenario: &DiskfullScenario) -> DiskfullReport {
     for leg in legs {
         report = run_leg(scenario.seed, leg, report);
     }
+    // The budget below the region, and one that holds it.
+    for (mem_budget, disk_budget) in [(2 << 20, 256 << 10), (1 << 20, 2 << 20)] {
+        let leg = Leg { mem_budget, disk_budget, ..one_open_file };
+        report = run_region_leg(scenario.seed, leg, report);
+    }
     report
+}
+
+/// A table filled by new keys until one is refused, then every key of its mutable
+/// region deleted: what they held is let in again by the cell's own rounds, the
+/// first write among them, and no older key has to die for it (ADR-0266 D6).
+fn run_region_leg(seed: u64, leg: Leg, report: DiskfullReport) -> DiskfullReport {
+    let mut w = World::new(seed ^ 0x2E60, leg, report);
+    let mut key = 0;
+    while w.write_once_ram_has_room(key, seed & 0xFFFF) {
+        key += 1;
+        let _ = w.maintain_round();
+    }
+    for _ in 0..64 {
+        w.compact_and_retire();
+        let _ = w.maintain_round();
+    }
+    let edge = w.table().space().ro_boundary();
+    let held: Vec<Vec<u8>> = w.model.keys().cloned().collect();
+    let mut owed = 0;
+    for key in held {
+        let hash = w.table().hash_key(&key);
+        if matches!(w.find(&key, hash), TieredLookup::Ram(at) if at >= edge) {
+            owed += w.model[&key].1 as u64;
+            w.delete_key(key);
+        }
+    }
+    // One file more than before takes its header, footer and last frame, and each
+    // write asks for its whole length.
+    // A round copies a page, and one file may hold the whole budget.
+    let limit = leg.disk_budget / PAGE + RELIEF_ROUND_LIMIT;
+    let mut back = 0;
+    while back + 6 * PAGE < owed {
+        let rounds = (0..limit).find(|_| {
+            w.compact_and_retire();
+            let _ = w.maintain_round();
+            w.write_once_ram_has_room(key, seed & 0xFFFF)
+        });
+        if rounds.is_none() {
+            let text = format!("REGION-ORACLE: {back} of {owed} deleted bytes were let in again");
+            w.violation(Clause::here(), text);
+            break;
+        }
+        back += w.model.last_key_value().map_or(0, |(_, (_, len))| *len as u64);
+        key += 1;
+    }
+    if owed < leg.disk_budget / 16 {
+        w.violation(Clause::here(), format!("vacuous run: {owed} bytes died in the region"));
+    }
+    w.verify_content();
+    w.fold(0xF3, back);
+    w.report
 }
 
 fn run_leg(seed: u64, leg: Leg, report: DiskfullReport) -> DiskfullReport {

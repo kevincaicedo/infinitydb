@@ -14,7 +14,7 @@
 //!
 //! Planted in every session: equalities on the hottest value, which answer a
 //! page where a point answers one document, against the latency bar and the
-//! equality's rate; and the equality's own capacity against the `$key` bar.
+//! equality's rate; and the same page at the `$key` rate against that row's bar.
 
 use crate::m45rows::ql_talk::{Ask, QueryClass};
 
@@ -160,7 +160,7 @@ pub(super) fn rows(run: &Run<'_>, node: &mut Node, log: &mut Log) -> Result<Sess
     let size = run.size;
     let judges = Judges {
         p50: Judge::of(run, "ql_point_p50_x", P50_BUDGET_PERCENT)?,
-        p99: Judge::of(run, "ql_point_p99_ms", P99_BUDGET_PERCENT)?,
+        p99: Judge::of(run, "ql_point_p99_ms", P99_BUDGET_PERCENT)?.of_a_tail(),
         key_rate: Judge::of(run, "ql_point_rate", RATE_BUDGET_PERCENT)?,
         equality_rate: Judge::of(run, "ql_equality_rate", RATE_BUDGET_PERCENT)?,
     };
@@ -262,42 +262,40 @@ fn plants(
     let [crowd] = node.queries(0, [crowd], log)?;
     let unpaired = |judge: Judge| judge.unpaired(RATE_BUDGET_PERCENT);
     let crowd = unpaired(judges.equality_rate).row(alone(&crowd, size, QueryClass::Crowded));
-    let (class, past) = past_capacity(node, size, log)?;
-    let past = unpaired(judges.key_rate).row(alone(&past, size, class));
+    let cost = cost_of_an_equality(node, size, log)?;
+    let past = Leg { timed: false, ..timed(size, Ask::Only(QueryClass::Crowded), KEY_RATE, WIDE) };
+    let [past] = node.queries(0, [past], log)?;
+    let past = unpaired(judges.key_rate).row(alone(&past, size, QueryClass::Crowded));
     let read = [
         ("equality on the hottest value, its p50", &slow),
         ("equality on the hottest value, its rate", &crowd),
         ("a leg past its capacity as the $key rate", &past),
     ];
-    Ok(read.into_iter().filter_map(|(what, row)| expect(what, row, red, "RED", log)).collect())
+    let missed = read.into_iter().filter_map(|(what, row)| expect(what, row, red, "RED", log));
+    Ok(missed.chain(cost).collect())
 }
 
-/// The median leg of equalities offered at the `$key` rate, far past what the
-/// cells answer: a cell's cost of one. A smoke's thousand documents answer an
-/// equality from the caches, near the `$key` bar itself, so its leg asks for a
-/// page instead.
-fn past_capacity(
+/// Equalities offered at the `$key` rate, more than the cells answer: the median
+/// leg's rate is a cell's cost of one, `C_point` (ADR-0140 A1). It is no plant of
+/// the `$key` row: it reads near that row's bar. Returns what was wrong with a leg.
+fn cost_of_an_equality(
     node: &mut Node,
     size: &Size,
     log: &mut Log,
-) -> Result<(QueryClass, QueryRead), String> {
-    let smoke = size.noise_percent.is_some();
-    let class = if smoke { QueryClass::Crowded } else { QueryClass::Equality };
-    let leg = Leg { timed: false, ..timed(size, Ask::Only(class), KEY_RATE, WIDE) };
-    let mut read = Vec::new();
+) -> Result<Option<String>, String> {
+    let leg = Leg { timed: false, ..timed(size, Ask::Only(QueryClass::Equality), KEY_RATE, WIDE) };
+    let (mut rates, mut wrong) = (Vec::new(), None);
     for at in 0..size.pure_replicates {
-        let [past] = node.queries(at, [leg], log)?;
-        read.push(past);
+        let [read] = node.queries(at, [leg], log)?;
+        wrong = wrong.or_else(|| read.report.tally.first_error.clone());
+        rates.push(read.per_s(QueryClass::Equality));
     }
-    read.sort_by(|a, b| a.per_s(class).total_cmp(&b.per_s(class)));
-    let past = read.swap_remove(read.len() / 2);
-    let per_s = past.per_s(class);
+    let per_s = median(&mut rates);
     log.note(format!(
-        "gated by nothing, {} past capacity: {per_s:.0}/s, {:.0} us of a cell each",
-        class.name(),
+        "gated by nothing, equality past capacity: {per_s:.0}/s, {:.0} us of a cell each",
         node.cells.get() as f64 / per_s * 1e6
     ));
-    Ok((class, past))
+    Ok(wrong.map(|why| format!("a printed leg: {why}")))
 }
 
 fn crowded(
@@ -465,7 +463,7 @@ mod tests {
     fn the_worse_of_two_p99s_decides_and_a_pass_needs_both() {
         let bar = Bar { side: Side::AtMost, threshold: 1.0 };
         let row = |readings: [Reading; 2]| {
-            both(Judge::at("ql_point_p99_ms", bar, P99_BUDGET_PERCENT), readings)
+            both(Judge::at("ql_point_p99_ms", bar, P99_BUDGET_PERCENT).of_a_tail(), readings)
         };
         let of = |ms: [f64; 2]| {
             equality_p99(&[ms.map(|ms| point(QueryClass::Equality, 8_000, ms))], &PASS)
@@ -474,7 +472,7 @@ mod tests {
             let Row { reading, verdict, .. } = row([of(first), of(second)]);
             assert!(near(reading.value, 0.9) && verdict == Verdict::Pass, "{verdict}");
         }
-        let (moved, slow) = ([0.4, 0.5], [2.0; 2]);
+        let (moved, slow) = ([0.6, 0.9], [2.0; 2]);
         assert!(matches!(row([of(moved), of([0.9; 2])]).verdict, Verdict::Void(_)));
         assert!(matches!(row([of([0.9; 2]), of([3.0, 5.0])]).verdict, Verdict::Void(_)));
         assert_eq!(row([of(slow), of([3.0, 5.0])]).verdict, Verdict::Red);
@@ -484,6 +482,20 @@ mod tests {
         assert_eq!(row([of(slow), broken]).verdict, Verdict::Invalid("an error".into()));
         let short = Reading { short: Some("no leg".into()), ..of([0.4; 2]) };
         assert_eq!(row([short, of(slow)]).verdict, Verdict::Vacuous("no leg".into()));
+        // A pair of small tails decides however far it reads apart, but not
+        // where its generator was the limit.
+        let small = || of([0.035, 0.046]);
+        assert_eq!(row([small(), of([0.04; 2])]).verdict, Verdict::Pass);
+        let bound = Reading { lowered: Some("its generator".into()), ..small() };
+        assert!(matches!(row([bound, of([0.04; 2])]).verdict, Verdict::Void(_)));
+        let plain = Judge::at("ql_point_p99_ms", bar, P99_BUDGET_PERCENT);
+        assert!(matches!(plain.row(small()).verdict, Verdict::Void(_)));
+        // The distance is the pair's own, whatever the reading beside it: a
+        // small one passes by no wobble of a leg that is slower than it.
+        for (value, pair) in [(0.30, [0.50, 0.90]), (0.04, [0.40, 1.60])] {
+            let beside = Reading { value, control: Control::Pair(pair), ..small() };
+            assert!(matches!(row([beside, of([0.04; 2])]).verdict, Verdict::Void(_)));
+        }
         // A leg with no sample has no p99, and the other's is not the row's.
         let unread = Reading { value: 0.0, ..of([0.4; 2]) };
         assert!(matches!(row([unread, of([0.9; 2])]).verdict, Verdict::Invalid(_)));

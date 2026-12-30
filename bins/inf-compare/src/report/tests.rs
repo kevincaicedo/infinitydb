@@ -38,6 +38,7 @@ fn params() -> Params {
         data_root: None,
         device_stat: None,
         redis_no_auto_rewrite: false,
+        node: None,
     }
 }
 
@@ -98,6 +99,16 @@ fn cell(workload: &'static str, surface: Surface, ops_per_sec: f64) -> Cell {
         device_mib_written: None,
         persistence_delta: None,
     }
+}
+
+/// The head names the node's file (ADR-0254 D5), and no node when none ran.
+#[test]
+fn the_head_names_the_node() {
+    let of = |node: Option<&str>| {
+        render(&env(), &Params { node: node.map(str::to_owned), ..params() }, &[], &[], &[])
+    };
+    assert!(of(Some("the file")).contains("| InfinityDB node | the file |"));
+    assert!(!of(None).contains("InfinityDB node"));
 }
 
 /// A `ql` lane is headed as absolute context, and no table of a comparison

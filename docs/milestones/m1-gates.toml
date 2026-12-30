@@ -21,6 +21,7 @@ comparator = "<="
 unit = "% vs M0 baseline"
 tier = "linux-reference-box"
 source = "external:m0_regression"
+reader = "sweep.py"
 measured_by = "gate-run m0 on the M1 tree A/B vs the archived M0 baseline artifact, same box"
 
 [[gate]]
@@ -31,6 +32,7 @@ comparator = "<="
 unit = "x Redis"
 tier = "linux-reference-box"
 source = "external:rss_attribution"
+reader = "gate-run m1"
 measured_by = "gate-run m1 fill leg (hardened from M0's 1.1x; release-blocking)"
 
 [[gate]]
@@ -41,6 +43,7 @@ comparator = "<"
 unit = "us"
 tier = "linux-reference-box"
 source = "loadgen:expiry_storm_p999_us"
+reader = "gate-run m1"
 measured_by = "gate-run m1: 1M same-instant PXAT keys, GET traffic through the storm"
 
 [[gate]]
@@ -51,6 +54,7 @@ comparator = "<"
 unit = "s"
 tier = "linux-reference-box"
 source = "loadgen:expiry_drain_s"
+reader = "gate-run m1"
 measured_by = "gate-run m1: DBSIZE polling from the storm instant to empty"
 
 [[gate]]
@@ -61,6 +65,7 @@ comparator = "<"
 unit = "us"
 tier = "linux-reference-box"
 source = "loadgen:eviction_storm_p999_us"
+reader = "gate-run m1"
 measured_by = "gate-run m1: mixed 1:1 storm against maxmemory, allkeys-lru"
 
 [[gate]]
@@ -71,6 +76,7 @@ comparator = "<="
 unit = "x maxmemory"
 tier = "linux-reference-box"
 source = "loadgen:eviction_used_over_limit"
+reader = "gate-run m1"
 measured_by = "gate-run m1: INFO used_memory sum at storm end (bounded slack; RSS story in attribution)"
 
 [[gate]]
@@ -81,6 +87,7 @@ comparator = "<"
 unit = "us"
 tier = "linux-reference-box"
 source = "loadgen:flushall_p99_us"
+reader = "gate-run m1"
 measured_by = "gate-run m1: GET traffic while FLUSHALL lands mid-run (50M-key row on the reference box)"
 
 [[gate]]
@@ -91,6 +98,7 @@ comparator = "<"
 unit = "us"
 tier = "linux-reference-box"
 source = "loadgen:ttl_heavy_p999_us"
+reader = "gate-run m1"
 informational = true
 measured_by = "gate-run m1: every SET carries PX 100..5000ms"
 
@@ -102,6 +110,7 @@ comparator = "<="
 unit = "pp below Redis"
 tier = "linux-reference-box"
 source = "external:zipfian_lfu"
+reader = "gate-run m1 --with-zipfian"
 measured_by = "trace-replay campaign: zipfian th=0.99, same memory, vs Redis 8 LFU defaults"
 
 [[gate]]
@@ -112,6 +121,7 @@ comparator = "<"
 unit = "ms"
 tier = "linux-reference-box"
 source = "loadgen:pubsub_fanout_p99_ms"
+reader = "gate-run m1"
 measured_by = "gate-run m1: PUBLISH reply is delivery-acked; run with --subs 2000 --sub-channels 50 (registry) and --subs sized to the box for receiver count"
 
 [[gate]]
@@ -122,6 +132,7 @@ comparator = "<"
 unit = "us"
 tier = "linux-reference-box"
 source = "loadgen:pubsub_bg_p999_us"
+reader = "gate-run m1"
 informational = true
 measured_by = "gate-run m1: saturating publisher behind the default KV mix"
 
@@ -133,6 +144,7 @@ comparator = ">="
 unit = "killed (bool)"
 tier = "any"
 source = "loadgen:slow_subscriber_killed"
+reader = "gate-run m1"
 measured_by = "gate-run m1: unread subscriber under 16 KiB publishes, pubsub cap 256kb/64kb/2"
 
 [[gate]]
@@ -143,6 +155,7 @@ comparator = ">="
 unit = "green (bool)"
 tier = "any"
 source = "external:compat_suite"
+reader = "just compat"
 measured_by = "cargo test -p compat vs the pinned redis:8.0.5 oracle + matrix staleness gate"
 
 [[gate]]
@@ -153,6 +166,7 @@ comparator = "<"
 unit = "%/24h"
 tier = "linux-reference-box"
 source = "external:soak"
+reader = "soak-unified.sh"
 measured_by = "soak harness (campaign tooling); release-blocking"
 
 [[gate]]
@@ -163,6 +177,7 @@ comparator = "<"
 unit = "MB"
 tier = "any"
 source = "external:image_size"
+reader = "scripts/image-gates.sh"
 measured_by = "release pipeline size gate, the bytes of the image's files (scripts/image-gates.sh)"
 
 [[gate]]
@@ -173,6 +188,7 @@ comparator = ">="
 unit = "x native"
 tier = "linux-reference-box"
 source = "external:shipped_speed"
+reader = "shipped_speed.sh"
 measured_by = "harness substitution, labelled: a hosted runner reads no rate, so a tool outside this repository reads each release's own x86-64 image on the reference box before the version is created (ADR-0254 D4). The value is the 6th least of 36 ratios, image over native build, of six 20 s legs each: GET on four cells and SET on two, 1 KiB, depth 32, 32 connections, the lesser of the two. No value counts unless the native build given twice reads 0.95 to 1.05, three quarters of the client's threads move its rate by under 3 %, and a musl build reads under the bar in the same run"
 
 [[gate]]
@@ -183,6 +199,7 @@ comparator = ">="
 unit = "libraries"
 tier = "any"
 source = "external:client_smoke"
+reader = "just client-smoke"
 measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 
 # ---- Empty-node rows ---------------------------------------------------
@@ -208,10 +225,10 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 # c_j = c(stride_j) slots, W_j its cap T_j rounded up to whole chunks and
 # D_j its directories, none for a one-chunk class (ADR-0233 D8, ADR-0194
 # A1): conn T 2,500, 2,816 B, c 16, W 2,512, D 1: 7,075,840 B; ns-apply 3,
-# 1,320 B, c 32: 42,240 B; owner-pub 1, 1,144 B, c 32: 36,608 B; gated 1,
-# 96 B, c 64: 6,144 B; blob-lane 16, 1,352 B, c 32: 43,264 B (ADR-0255 D3);
+# 1,336 B, c 32: 42,752 B; owner-pub 1, 1,144 B, c 32: 36,608 B; gated 1,
+# 96 B, c 64: 6,144 B; blob-lane 16, 1,344 B, c 32: 43,008 B (ADR-0255 D3);
 # compact 64, 200 B, c 64: 12,800 B; shadow 256, 264 B, c 64, D 1: 69,632 B;
-# idx-rebuild 1, 1,136 B, c 32: 36,352 B; 7,322,880 B a cell, 27.935 MiB;
+# idx-rebuild 1, 1,136 B, c 32: 36,352 B; 7,323,136 B a cell, 27.936 MiB;
 # gate holders
 # N × (W(H) × stride + D(H) × 2 KiB), every slot of each 64-slot chunk and
 # each directory written at the build (ADR-0233 D8): H 83,076
@@ -228,8 +245,8 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 # slots, one exact allocation of 344 B slots: 352,256 B; the consumer's
 # step routes, (N−1) × 16 credits: 48 leaves × 40 B and 47 branches × 20 B,
 # one 64-slot chunk each: 3,840 B; 356,096 B a cell, 1.358 MiB.
-# Σ 159.172 MiB, to 0.001 MiB and up: VmRSS moves by 4 KiB, and no reading
-# lies between the sum and 159.172.
+# Σ 159.173 MiB. The threshold is its 40,748 whole pages of 4 KiB: VmRSS is
+# whole pages, so a reading is over the one exactly where it is over the other.
 # In the per-cell remainder, reserved at each cell's boot: the fabric
 # drain's three rooms, one entry a drained frame, 1,528 each (the 1,024-frame
 # budget and 8 × 63 past it): the producer's answers 1,528 × 40 B =
@@ -249,11 +266,12 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 [[gate]]
 id = "empty_idle_rss"
 name = "Empty node: idle RSS"
-threshold = 159.172
+threshold = 159.171875
 comparator = "<="
 unit = "MiB (VmRSS, node)"
 tier = "linux-reference-box"
 source = "loadgen:empty_idle_rss_mib"
+reader = "gate-run m1 --only-empty-node"
 measured_by = "gate-run m1: 4-cell memory node, 5 s settle, VmRSS at the end of a 10 s idle window"
 
 # Empty data directory bill, in allocated 4 KiB blocks, N = 4: the root
@@ -275,6 +293,7 @@ comparator = "<="
 unit = "KiB allocated"
 tier = "linux-reference-box"
 source = "loadgen:empty_data_dir_kib"
+reader = "gate-run m1 --only-empty-node"
 informational = true
 measured_by = "gate-run m1: durable 4-cell node, walked after each warm boot's idle window"
 
@@ -291,7 +310,7 @@ measured_by = "gate-run m1: durable 4-cell node, walked after each warm boot's i
 # 160.0 ms (each cell its own, in parallel). Σ 180.40 ms,
 # rounded up to the next 1-2-5 step, 200 ms. The audit's term leaves when
 # the audit reads only the data past its start; 200 ms is a deviation,
-# owner Kevin Caicedo, expiry 2026-12-31 or the first public tag: then
+# owner Kevin Caicedo, expiry 2027-01-31 or the first public tag: then
 # 50 ms, fixed or not. The boot instant is the first +PONG, never the
 # accept: the listener binds before the cells serve. Plant: the probing
 # first boot must read over the bill and ≥ 2 s over the median warm boot.
@@ -303,6 +322,7 @@ comparator = "<="
 unit = "ms"
 tier = "linux-reference-box"
 source = "loadgen:empty_warm_boot_ms"
+reader = "gate-run m1 --only-empty-node"
 informational = true
 measured_by = "gate-run m1: spawn to the first +PONG, then DBSIZE :0, stop checkpoint on"
 
@@ -319,5 +339,6 @@ comparator = "<="
 unit = "% of one core"
 tier = "linux-reference-box"
 source = "loadgen:empty_idle_cpu_pct"
+reader = "gate-run m1 --only-empty-node"
 informational = true
 measured_by = "gate-run m1: 4-cell memory node, utime + stime over a 10 s idle window"

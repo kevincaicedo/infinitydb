@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 use crate::cli::Flags;
 use crate::contention::{self, MeasuredNode, PIN_STRIDE};
 use crate::envcheck;
-use crate::gates;
+use crate::gates::{self, Reader};
 use crate::load::{LoadSpec, render, run_checked as run_load};
+use crate::node::{NodeFile, RunNodes};
 use crate::resp::{connect, parse_info, request};
 
 pub(crate) mod loop_scrape;
@@ -45,7 +46,7 @@ pub(crate) struct ServerGuard {
 /// `prctl` sends none: under a millisecond after the spawn returns on a quiet
 /// box, longer on a busy one. macOS has no parent-death signal: there the
 /// server runs as named, and a harness killed outright leaves it running.
-pub(crate) struct ServerCommand {
+struct ServerCommand {
     command: Command,
     bin: String,
 }
@@ -53,7 +54,7 @@ pub(crate) struct ServerCommand {
 impl ServerCommand {
     /// Refuses, naming it, a `setpriv` that is missing or knows no
     /// `--pdeathsig`: no server starts without the signal.
-    pub(crate) fn new(bin: &str) -> Result<ServerCommand, String> {
+    fn new(bin: &str) -> Result<ServerCommand, String> {
         let bin = bin.to_owned();
         if !cfg!(target_os = "linux") {
             return Ok(ServerCommand { command: Command::new(&bin), bin });
@@ -233,7 +234,7 @@ fn wait_ready(guard: &mut ServerGuard, started: Instant) -> Result<(), String> {
 /// [`spawn_serving`], or its first command rides each `-LOADING` it meets,
 /// or it waits for `loading:0`; a review rule until a lint holds it.
 pub(crate) fn spawn_infinityd(
-    bin: &str,
+    bin: &NodeFile,
     cells: u16,
     extra: &[&str],
 ) -> Result<ServerGuard, String> {
@@ -247,7 +248,11 @@ pub(crate) fn spawn_infinityd(
 /// ([`serve`]): the start of a row whose first command writes. An accept
 /// proves nothing: the listener binds before recovery, and until every cell
 /// serves each command without the loading flag answers `-LOADING`.
-pub(crate) fn spawn_serving(bin: &str, cells: u16, extra: &[&str]) -> Result<ServerGuard, String> {
+pub(crate) fn spawn_serving(
+    bin: &NodeFile,
+    cells: u16,
+    extra: &[&str],
+) -> Result<ServerGuard, String> {
     let (mut guard, spawned_at) = launch_infinityd(bin, cells, extra)?;
     serve(&mut guard, spawned_at)?;
     Ok(guard)
@@ -287,12 +292,13 @@ fn node_args(port: u16, cells: u16, extra: &[&str]) -> Vec<String> {
 /// Spawns infinityd without waiting for it: the guard and the spawn
 /// instant, from which a caller times its own readiness.
 pub(crate) fn launch_infinityd(
-    bin: &str,
+    bin: &NodeFile,
     cells: u16,
     extra: &[&str],
 ) -> Result<(ServerGuard, Instant), String> {
+    let path = bin.to_start()?;
     let port = free_port();
-    let mut cmd = ServerCommand::new(bin)?;
+    let mut cmd = ServerCommand::new(path)?;
     let args = node_args(port, cells, extra);
     cmd.args(&args.iter().map(String::as_str).collect::<Vec<_>>()).stdout(Stdio::null());
     // S22 watch item ("server closed connection under load", stderr was
@@ -517,6 +523,10 @@ struct RowWriteAmp {
 }
 
 pub(crate) struct Measurements {
+    /// The commands this run covers: it owes their rows of the gates file and no
+    /// other's (ADR-0132 A1). Named when the run begins, so a leg that is lost
+    /// takes no row off the list.
+    readers: Vec<Reader>,
     pub(crate) values: BTreeMap<String, f64>,
     /// The empty-node rows' values. Its one writer consumes a row's proof,
     /// and [`measured`](Self::measured) reads those rows' sources only
@@ -528,11 +538,15 @@ pub(crate) struct Measurements {
     sidecars: Vec<(String, String)>,
     failures: Vec<String>,
     generator_probes: Vec<saturation::GeneratorProbe>,
+    /// Asked before each durable node of the drive's rows boots; a run that
+    /// has such rows names it.
+    pub(crate) drive: Option<crate::drive::Drive>,
 }
 
 impl Measurements {
-    pub(crate) fn new() -> Measurements {
+    pub(crate) fn owing(readers: &[Reader]) -> Measurements {
         Measurements {
+            readers: readers.to_vec(),
             values: BTreeMap::new(),
             empty_node: crate::m1rows::EmptyNodeValues::default(),
             notes: Vec::new(),
@@ -541,6 +555,7 @@ impl Measurements {
             sidecars: Vec::new(),
             failures: Vec::new(),
             generator_probes: Vec::new(),
+            drive: None,
         }
     }
 
@@ -586,8 +601,39 @@ impl Measurements {
         }
     }
 
+    /// Whether this run is the one that reads `gate`.
+    pub(crate) fn owes(&self, gate: &gates::Gate) -> bool {
+        self.readers.contains(&gate.reader)
+    }
+
     pub(crate) fn note(&mut self, text: impl Into<String>) {
         self.notes.push(text.into());
+    }
+
+    /// [`Drive::awake`](crate::drive::Drive::awake) under a node's own data
+    /// directory `dir`, each try in the terminal's log and in the report.
+    pub(crate) fn await_drive(&mut self, dir: &str, node: &str) -> Result<(), String> {
+        let dir = std::path::Path::new(dir);
+        let drive = self.drive.as_mut().ok_or("this run named no drive to ask")?;
+        for line in drive.awake(dir.parent().unwrap_or(dir), node)? {
+            println!("  {line}");
+            self.notes.push(line);
+        }
+        Ok(())
+    }
+
+    /// [`Drive::give_model`](crate::drive::Drive::give_model), into a node's
+    /// own data directory.
+    pub(crate) fn give_model(&self, dir: &str) -> Result<bool, String> {
+        let drive = self.drive.as_ref().ok_or("this run named no drive to ask")?;
+        drive.give_model(std::path::Path::new(dir))
+    }
+
+    /// [`node_line`](crate::drive::node_line), in both places as well.
+    pub(crate) fn tell_node(&mut self, node: &str, fill: bool, infos: &[BTreeMap<String, String>]) {
+        let line = crate::drive::node_line(node, fill, infos);
+        println!("  {line}");
+        self.notes.push(line);
     }
 
     pub(crate) fn fail(&mut self, reason: impl Into<String>) {
@@ -607,17 +653,20 @@ impl Measurements {
 /// Loads a milestone gates file via the usual relative-path candidates.
 ///
 /// `docs/milestones/` is the single authority for gate values, and its path
-/// from the workspace root is tried first. When that candidate fails to load
-/// for any reason, the `../` and `../../` forms are tried and the first error
-/// is discarded: from a crate/bin subdirectory they reach the workspace root;
-/// from the workspace root they leave the checkout, where a nested checkout
-/// can meet a second, silently drifting copy of the same file.
+/// from the workspace root is tried first; from a crate/bin subdirectory the
+/// `../` and `../../` forms reach it. A file that is there and does not parse
+/// stops the run: another copy is never read in its place. `--gates` names the
+/// one file to read.
 pub(crate) fn load_gates(flags: &Flags, milestone: &str) -> Result<Vec<gates::Gate>, String> {
-    let default = format!("docs/milestones/{milestone}-gates.toml");
-    let gates_path = flags.str_or("gates", &default);
-    gates::load(&gates_path)
-        .or_else(|_| gates::load(&format!("../docs/milestones/{milestone}-gates.toml")))
-        .or_else(|_| gates::load(&format!("../../docs/milestones/{milestone}-gates.toml")))
+    if let Some(named) = flags.get("gates") {
+        return gates::load(named);
+    }
+    let own = format!("docs/milestones/{milestone}-gates.toml");
+    let found = ["", "../", "../../"]
+        .map(|up| format!("{up}{own}"))
+        .into_iter()
+        .find(|path| std::path::Path::new(path).exists());
+    gates::load(&found.unwrap_or(own))
 }
 
 /// The env-check refusal shared by every gate campaign (M0-S18 AC):
@@ -935,6 +984,9 @@ pub(crate) const GATE_RUN_FLAGS: (&[&str], &[&str]) = (
         // M4.5-S35 row: seconds idled before every durable leg (the S34
         // drive-state rule; default 40, 0 for harness smoke).
         "leg-idle-s",
+        // How often the drive's rows may rest it once more before a node
+        // boots, all nodes of the run together (default 5).
+        "drive-rests",
         // M4.5-S36 row (ADR-0088 D7): the offered rate of the S27 D5
         // `max` leg (comparator-matched, disclosed), the tmpfs control
         // root (the 0.85× denominator — the one memory-fs root the
@@ -1019,15 +1071,16 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
         .get("fill-keys")
         .map_or(Ok(10_000_000), str::parse)
         .map_err(|e| format!("--fill-keys: {e}"))?;
-    let infinityd = flags.str_or("infinityd-bin", &crate::cli::default_infinityd_bin());
+    let nodes = RunNodes::of(flags)?;
+    let infinityd = &nodes.candidate;
     let redis_bin = flags.str_or("redis-bin", "redis-server");
-    let reference_box = flags.bool("reference-box");
+    let reference_box = nodes.reference_box;
 
     // 1. env-check refusal (M0-S18 AC).
     // Its nodes run where the scheduler puts them.
     let env = env_gate(flags, MeasuredNode::Floating)?;
 
-    let mut m = Measurements::new();
+    let mut m = Measurements::owing(&[Reader::M0]);
     if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");
     }
@@ -1065,7 +1118,7 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
     if flags.bool("no-deasync-dispatch") {
         server_extra.push("--no-deasync-dispatch");
     }
-    let natural = spawn_infinityd(&infinityd, cells, &server_extra)?;
+    let natural = spawn_infinityd(infinityd, cells, &server_extra)?;
     let mut loop_scraper = loop_scrape::LoopScraper::connect(natural.port, cells)?;
     let mut pipelined_ops: Vec<f64> = Vec::new();
     let mut pipelined_p999: Vec<f64> = Vec::new();
@@ -1130,7 +1183,7 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
     println!("\n== cross-cell penalty (natural vs --route-local-only) ==");
     let mut local_extra = server_extra.clone();
     local_extra.push("--route-local-only");
-    let local_only = spawn_infinityd(&infinityd, cells, &local_extra)?;
+    let local_only = spawn_infinityd(infinityd, cells, &local_extra)?;
     let mut natural_ops: Vec<f64> = Vec::new();
     let mut local_ops: Vec<f64> = Vec::new();
     for rep in 0..replicates {
@@ -1243,7 +1296,7 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
         m.note("fill/RSS phase skipped (--skip-fill)");
     } else {
         println!("\n== RSS fill: {fill_keys} keys x (16 B, 64 B), both engines ==");
-        let ours = spawn_infinityd(&infinityd, cells, &[])?;
+        let ours = spawn_infinityd(infinityd, cells, &[])?;
         let fill = LoadSpec {
             port: ours.port,
             conns: 32,
@@ -1299,7 +1352,7 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
         &gates_list,
         &m,
         &env,
-        reference_box,
+        &nodes,
         &artifacts_root,
         &format!("cells: {cells} · replicates: {replicates} · duration: {duration}s"),
     )
@@ -1409,9 +1462,9 @@ mod tests {
             let result = report::finish(
                 "m0",
                 &gates,
-                &Measurements::new(),
+                &Measurements::owing(Reader::ALL),
                 &EnvFacts::quiet(),
-                reference_box,
+                &RunNodes::for_test(reference_box),
                 root,
                 "test",
             );
@@ -1575,6 +1628,7 @@ mod tests {
 
     fn one_gate() -> Vec<gates::Gate> {
         vec![gates::Gate {
+            reader: crate::gates::Reader::M4,
             id: "probe".into(),
             name: "probe".into(),
             threshold: 1.0,
@@ -1593,20 +1647,35 @@ mod tests {
     fn a_row_without_write_amplification_refuses_the_report() {
         let dir = std::env::temp_dir().join(format!("inf-bench-wa-{}", std::process::id()));
         let root = dir.to_str().expect("utf-8 temp path");
-        let mut m = Measurements::new();
+        let mut m = Measurements::owing(Reader::ALL);
         m.set("probe:value", 0.5);
         m.row_open("silent row");
-        let err =
-            report::finish("m4", &one_gate(), &m, &EnvFacts::quiet(), false, root, "unit test")
-                .expect_err("an unreported row is refused");
+        let err = report::finish(
+            "m4",
+            &one_gate(),
+            &m,
+            &EnvFacts::quiet(),
+            &RunNodes::for_test(false),
+            root,
+            "unit test",
+        )
+        .expect_err("an unreported row is refused");
         assert!(err.contains("silent row"), "{err}");
         assert!(err.contains("invalid row"), "{err}");
         assert!(!dir.exists(), "the refusal must not leave a report directory behind");
 
         // The same run with the disposition filled writes its report.
         m.row_write_amp("n/a (no tiered namespace)");
-        report::finish("m4", &one_gate(), &m, &EnvFacts::quiet(), false, root, "unit test")
-            .expect("reported");
+        report::finish(
+            "m4",
+            &one_gate(),
+            &m,
+            &EnvFacts::quiet(),
+            &RunNodes::for_test(false),
+            root,
+            "unit test",
+        )
+        .expect("reported");
         assert!(dir.exists(), "the reported run wrote its artifact");
         let _ = std::fs::remove_dir_all(&dir);
     }

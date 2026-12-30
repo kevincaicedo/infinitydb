@@ -334,25 +334,37 @@ fn read_settled(rig: &mut Rig, cell: usize, fd: RawFd, want: usize) -> Vec<u8> {
 }
 
 /// Only the whole form streams (ADR-0229 D2, I31): a remote `JSON.GET` of
-/// the path `$` over one chunk is answered whole, byte for byte as its
-/// owner answers it locally, and the owner counts it an eager reply.
-#[test]
-fn a_remote_json_get_of_a_path_is_the_local_reply() {
+/// `paths` over one chunk is answered whole, byte for byte as its owner
+/// answers it locally, ending in `ends`, and the owner counts it an eager
+/// reply.
+fn hold_paths_to_the_local_reply(paths: &[&[u8]], ends: &[u8]) {
     let mut rig = Rig::new(2);
     rig.accept(0, REMOTE);
     rig.accept(1, LOCAL);
-    let (key, whole) = stored(&mut rig);
-    let request = frame(&[b"JSON.GET", &key, b"$"]);
+    let (key, _) = stored(&mut rig);
+    let argv: Vec<&[u8]> =
+        [b"JSON.GET", key.as_slice()].into_iter().chain(paths.iter().copied()).collect();
+    let request = frame(&argv);
     let before = rig.written(1, LOCAL).len();
     rig.send(1, LOCAL, &request);
-    let local = read_settled(&mut rig, 1, LOCAL, before + whole.len() + 2)[before..].to_vec();
-    assert!(local.ends_with(b"]]\r\n"), "the local reply is the match array");
+    let local = read_settled(&mut rig, 1, LOCAL, usize::MAX)[before..].to_vec();
+    assert!(local.ends_with(ends), "the local reply is the paths' own");
     rig.send(0, REMOTE, &request);
     let remote = read_settled(&mut rig, 0, REMOTE, local.len());
     assert!(remote == local, "a path's reply is the local reply, byte for byte");
     let (_, opened, _) = rig.cells[1].plane.reply_streams_for_sim();
     assert_eq!(opened, 0, "a path's reply opens no stream");
     assert_eq!(rig.cells[1].plane.reply_eager_over_chunk(), 1, "counted an eager reply");
+}
+
+#[test]
+fn a_remote_json_get_of_a_path_is_the_local_reply() {
+    hold_paths_to_the_local_reply(&[b"$"], b"]]\r\n");
+}
+
+#[test]
+fn a_remote_json_get_of_several_paths_is_the_local_reply() {
+    hold_paths_to_the_local_reply(&[b"$", b"."], b"]}\r\n");
 }
 
 /// A frame is never split (ADR-0229 D2, D8): a RESP3 push that reaches a

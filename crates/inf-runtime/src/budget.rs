@@ -110,9 +110,10 @@ use crate::token::TokenClass;
 pub enum IoClass {
     /// `TokenClass::LogWrite` frames and their linked fsyncs.
     LogFrame = 0,
-    /// Synchronous blob-extent writes (no token — charged at the call), and
-    /// `TokenClass::DirSync`, the sync of the directory they are named in
-    /// (ADR-0261 D3).
+    /// Synchronous blob-extent writes (no token — charged at the call);
+    /// `TokenClass::ExtentWrite`, its bytes and one op; `TokenClass::ExtentSync`
+    /// and `TokenClass::DirSync`, the barriers of an extent's bytes and of the
+    /// directory it is named in, one op each (ADR-0261 D3).
     BlobWrite = 1,
     /// `ReadClass::Foreground` tier reads.
     ColdReadForeground = 2,
@@ -188,11 +189,14 @@ impl IoClass {
             }
             TokenClass::TierFlushWrite | TokenClass::TierFlushSync => Some(IoClass::TierFlush),
             TokenClass::ZeroFillWrite => Some(IoClass::ZeroFill),
-            TokenClass::DirSync => Some(IoClass::BlobWrite),
+            TokenClass::ExtentWrite | TokenClass::ExtentSync | TokenClass::DirSync => {
+                Some(IoClass::BlobWrite)
+            }
             TokenClass::TierRead
             | TokenClass::TierOpen
             | TokenClass::TierClose
             | TokenClass::TierCreate
+            | TokenClass::ExtentClose
             | TokenClass::Accept
             | TokenClass::Recv
             | TokenClass::Send
@@ -1205,19 +1209,23 @@ mod tests {
         (dir.pool[BYTES], dir.pool[OPS])
     }
 
-    /// A tier file's open, create and close are offered to no class (ADR-0242
-    /// D7, ADR-0261 D3). Its write and its barrier are the flush's, and the sync
-    /// of its directory a blob write's: counted, and never put off.
+    /// The open, the create and the close of a tier file or an extent are offered
+    /// to no class (ADR-0242 D7, ADR-0261 D3). A tier file's write and barrier are
+    /// the flush's; an extent's, and the sync of its directory, a blob write's:
+    /// counted, and never put off.
     #[test]
     fn a_directorys_sync_is_a_blob_writes_and_a_tier_files_open_is_of_no_class() {
-        use TokenClass::{DirSync, TierClose, TierCreate, TierFlushSync, TierFlushWrite, TierOpen};
-        for class in [TierOpen, TierCreate, TierClose] {
+        use TokenClass::{DirSync, ExtentClose, ExtentSync, ExtentWrite};
+        use TokenClass::{TierClose, TierCreate, TierFlushSync, TierFlushWrite, TierOpen};
+        for class in [TierOpen, TierCreate, TierClose, ExtentClose] {
             assert_eq!(IoClass::of(class), None, "{class:?}");
         }
         for class in [TierFlushWrite, TierFlushSync] {
             assert_eq!(IoClass::of(class), Some(IoClass::TierFlush), "{class:?}");
         }
-        assert_eq!(IoClass::of(DirSync), Some(IoClass::BlobWrite));
+        for class in [ExtentWrite, ExtentSync, DirSync] {
+            assert_eq!(IoClass::of(class), Some(IoClass::BlobWrite), "{class:?}");
+        }
         assert!(IoClass::BlobWrite.is_foreground());
     }
 

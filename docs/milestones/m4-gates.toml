@@ -37,6 +37,7 @@ comparator = "<="
 unit = "% vs M3 baseline"
 tier = "linux-reference-box"
 source = "ab:degenerate_pipelined_ops_delta_pct"
+reader = "gate-run m4"
 measured_by = "gate-run m4 ABBA row (M0 gate mix), median of replicates"
 
 [[gate]]
@@ -47,6 +48,7 @@ comparator = "<="
 unit = "% vs M3 baseline — SAME HISTOGRAM BUCKET OR BETTER (ADR-0070 D4b, 2026-08-16). LogHistogram quantises at 32 sub-buckets/octave = ~3%/bucket, so the only readable states are 0.00 (same bucket) and >= 1 bucket; the former 1% threshold was unreadable and a same-binary A/A control failed it"
 tier = "linux-reference-box"
 source = "ab:degenerate_pipelined_p999_delta_pct"
+reader = "gate-run m4"
 measured_by = "gate-run m4 ABBA row (M0 gate mix)"
 
 [[gate]]
@@ -57,6 +59,7 @@ comparator = "<="
 unit = "% vs M3 baseline"
 tier = "linux-reference-box"
 source = "ab:degenerate_unpipelined_ops_delta_pct"
+reader = "gate-run m4"
 measured_by = "gate-run m4 ABBA row (512-conn M0 gate mix)"
 
 [[gate]]
@@ -67,6 +70,7 @@ comparator = "<="
 unit = "% vs M3 baseline — SAME HISTOGRAM BUCKET OR BETTER (ADR-0070 D4b, 2026-08-16). LogHistogram quantises at ~3%/bucket, so the only readable states are 0.00 (same bucket) and >= 1 bucket; the former 1% threshold was unreadable and a same-binary A/A control failed it"
 tier = "linux-reference-box"
 source = "ab:degenerate_unpipelined_p999_delta_pct"
+reader = "gate-run m4"
 measured_by = "gate-run m4 ABBA row (512-conn M0 gate mix)"
 
 [[gate]]
@@ -77,6 +81,7 @@ comparator = "<="
 unit = "% vs M3 baseline"
 tier = "linux-reference-box"
 source = "ab:degenerate_ttl_ops_delta_pct"
+reader = "gate-run m4"
 measured_by = "gate-run m4 ABBA row (M1 gate mix)"
 
 [[gate]]
@@ -87,6 +92,7 @@ comparator = "<="
 unit = "% vs M3 baseline — SAME HISTOGRAM BUCKET OR BETTER (ADR-0070 D4b, 2026-08-16). LogHistogram quantises at ~3%/bucket, so the only readable states are 0.00 (same bucket) and >= 1 bucket; the former 1% threshold was unreadable and a same-binary A/A control failed it"
 tier = "linux-reference-box"
 source = "ab:degenerate_ttl_p999_delta_pct"
+reader = "gate-run m4"
 measured_by = "gate-run m4 ABBA row (M1 gate mix)"
 
 [[gate]]
@@ -97,6 +103,7 @@ comparator = "<="
 unit = "% of the baseline's VmRSS after the load"
 tier = "linux-reference-box"
 source = "ab:degenerate_rss_load_delta_pct"
+reader = "gate-run m4"
 measured_by = "gate-run m4: rise of VmRSS over rest under 1,000,000 SETs, M4 less baseline; at rest m1's empty_idle_rss judges (ADR-0271)"
 
 [[gate]]
@@ -107,6 +114,7 @@ comparator = "<="
 unit = "% of the baseline's VmRSS after the load"
 tier = "linux-reference-box"
 source = "ab:degenerate_rss_expiry_delta_pct"
+reader = "gate-run m4"
 measured_by = "gate-run m4: the same leg, every SET with an expiry; ADR-0008 A1's table is about 3.9 of the 5 (ADR-0271 D2)"
 
 [[gate]]
@@ -117,6 +125,7 @@ comparator = "<="
 unit = "% of the baseline's VmRSS after the load"
 tier = "linux-reference-box"
 source = "ab:degenerate_rss_10m_delta_pct"
+reader = "gate-run m4"
 measured_by = "gate-run m4: the first leg at 10,000,000 keys, M0's memory row beside the baseline; its bar against Redis is m0-gates.toml's (ADR-0271 D2)"
 
 [[gate]]
@@ -127,6 +136,7 @@ comparator = "<="
 unit = "% of the baseline's own memory at rest"
 tier = "linux-reference-box"
 source = "ab:degenerate_rss_rest_delta_pct"
+reader = "gate-run m4"
 measured_by = "gate-run m4: VmRSS less RssFile a second after the first +PONG, M4 less baseline less the named reserves (ADR-0271 D2)"
 
 [[gate]]
@@ -137,6 +147,7 @@ comparator = "<="
 unit = "tables"
 tier = "any"
 source = "tripwire:tiering_tables"
+reader = "gate-run m4"
 measured_by = "INFO tiering scrape on the M4 leg after every row (abort on nonzero)"
 
 [[gate]]
@@ -147,6 +158,7 @@ comparator = "<="
 unit = "counter sum"
 tier = "any"
 source = "tripwire:tiering_counter_total"
+reader = "gate-run m4"
 measured_by = "INFO tiering scrape on the M4 leg after every row (abort on nonzero); inf-bench's m4 tripwire sums a fixed list of counters, and counters outside it, such as tiering_cold_read_errors, tiering_promotions and the tiering_shadow_* family, are not read"
 
 [[gate]]
@@ -165,6 +177,7 @@ comparator = "<"
 unit = "x user bytes (wal + flush)"
 tier = "any"
 source = "wa:write_amp_max"
+reader = "ycsb"
 measured_by = "gate-run m4: per-namespace INFO scrape recomputed by the harness; until a tiered namespace can be created on a live node (S19), supplied via --write-amp-milli with --campaign-note from `cargo test -p inf-store --test tiered_write_amp`"
 
 [[gate]]
@@ -175,6 +188,7 @@ comparator = "<="
 unit = "records"
 tier = "any"
 source = "tripwire:mem_only_log_records_appended"
+reader = "gate-run m4"
 measured_by = "INFO persistence scrape on the M4 leg after every row"
 
 [[gate]]
@@ -190,6 +204,7 @@ comparator = "<="
 unit = "pct, worst continuous sample"
 tier = "any"
 source = "mixed_attribution_divergence_pct"
+reader = "mixed-audit"
 measured_by = "inf-bench mixed-audit sampler (RSS 100 ms, domains ~1 s, all cells); joins gate-run via the S24 campaign"
 
 [[gate]]
@@ -206,6 +221,7 @@ comparator = "<="
 unit = "pct vs same-campaign solo baseline"
 tier = "linux-reference-box"
 source = "cache_isolation_p99_delta_pct"
+reader = "mixed-audit"
 measured_by = "inf-bench mixed-audit solo/mixed legs, same box, same config, one campaign"
 
 # ---------------------------------------------------------------------------
@@ -226,6 +242,7 @@ comparator = "<="
 unit = "pct vs RAM-resident reference leg, memory-hit split"
 tier = "linux-reference-box"
 source = "ycsb:hot_set_p50_delta_pct"
+reader = "ycsb --hot-set-reference"
 measured_by = "inf-bench ycsb tiered leg vs --dataset-multiple 1 reference leg, same campaign, compared through the client-derived memory-hit split (ADR-0071 D2/D3: mem-hit.tsv + --hot-set-reference; worst matched row binds, ineligible rows named and excluded)"
 
 [[gate]]
@@ -236,6 +253,7 @@ comparator = "<="
 unit = "pct vs RAM-resident reference leg, memory-hit split"
 tier = "linux-reference-box"
 source = "ycsb:hot_set_p99_delta_pct"
+reader = "ycsb --hot-set-reference"
 measured_by = "inf-bench ycsb client-derived memory-hit split vs the RAM-resident reference leg (ADR-0071 D2/D3)"
 
 [[gate]]
@@ -246,6 +264,7 @@ comparator = "<="
 unit = "pct vs RAM-resident reference leg, memory-hit split (LogHistogram ~3% buckets)"
 tier = "linux-reference-box"
 source = "ycsb:hot_set_p999_delta_pct"
+reader = "ycsb --hot-set-reference"
 measured_by = "inf-bench ycsb client-derived memory-hit split vs the RAM-resident reference leg (ADR-0071 D2/D3)"
 
 [[gate]]
@@ -257,6 +276,7 @@ comparator = "<"
 unit = "ms, cold-read split histogram, worst loaded row"
 tier = "linux-reference-box"
 source = "ycsb:cold_read_p99_ms"
+reader = "ycsb"
 measured_by = "inf-bench ycsb tiered rows, INFO tiering cold split scrape (COLD_SPLIT_FIELDS — the half that stays a hard contract, ADR-0071 D1)"
 
 [[gate]]
@@ -267,6 +287,7 @@ comparator = "<"
 unit = "pct per 24 h (storm-resistant first/last-5% medians)"
 tier = "linux-reference-box"
 source = "endurance:rss_slope_pct_per_24h"
+reader = "soak-unified.sh"
 measured_by = "an external 24 h soak verdict, typed into gate-run m4 via --endurance-rss-slope-pct + --campaign-note; gate-run does not measure it or read the soak's output"
 
 [[gate]]
@@ -277,6 +298,7 @@ comparator = "<="
 unit = "crashes"
 tier = "any"
 source = "endurance:crashes"
+reader = "soak-unified.sh"
 measured_by = "an external 24 h soak's crash count, typed into gate-run m4 via --endurance-crashes + --campaign-note; gate-run does not measure it or read the soak's alerts"
 
 [[gate]]
@@ -287,6 +309,7 @@ comparator = "<="
 unit = "pct vs M3 baseline artifact, worst gate"
 tier = "linux-reference-box"
 source = "m3:regression_worst_pct"
+reader = "sweep.py"
 measured_by = "M3 gate set re-run on the tiering build (same harness, A/B vs the M3 baseline); carried via --m3-regression-pct + --campaign-note"
 
 [[gate]]
@@ -297,6 +320,7 @@ comparator = ">="
 unit = "GB/s/cell, measured over Phase::Replay only (ADR-0070 D7, 2026-08-16)"
 tier = "linux-reference-box"
 source = "recovery:tiered_gbps_per_cell"
+reader = "recovery-brackets.sh"
 measured_by = "M2 recovery gate re-run with tiering on (S12 shape); carried via --recovery-gbps-per-cell + --campaign-note. SCOPE FIXED BY ADR-0070 D7: this row was previously computed as replayed bytes / TOTAL boot time, which conflated replay with Phase::Start and produced 0.266 GB/s/cell. Measured over the phase the row is named after, all four 2026-08-16 legs read ~1.0-1.2 GB/s/cell. The row stays Evidence-pending until M4.5-S21 task 1 lands per-phase timestamps: 1-second progress polls can adjudicate a 2.4x miss on Start but cannot certify a ~1 GB/s pass on a ~1 s phase."
 
 [[gate]]
@@ -307,6 +331,7 @@ comparator = "<"
 unit = "s, Phase::Start (dirs, MANIFEST, scan, floor checks, checkpoint open + presize)"
 tier = "linux-reference-box"
 source = "recovery:tiered_setup_s"
+reader = "recovery-brackets.sh"
 measured_by = "Boot-log phase transitions; carried via --recovery-setup-s + --campaign-note. ADDED BY ADR-0070 D7 (owner, 2026-08-16) when the single replay row was split in two. Threshold derived, not fitted: the operator-facing promise is the 15 s boot gate, Phase::Start does no user-visible work, so pure overhead may not dominate that budget -- one third is the bar. Measured 10.8-12.5 s on 2026-08-16 (4 legs), a 2.2-2.5x miss, far outside the +/-1 s poll uncertainty, so the row binds as FAIL now. This is an ADDITIONAL constraint the project did not previously have to meet -- the 1 GB/s and 15 s bars are both unchanged."
 
 [[gate]]
@@ -317,6 +342,7 @@ comparator = "<"
 unit = "s"
 tier = "linux-reference-box"
 source = "recovery:tiered_10gb_boot_s"
+reader = "recovery-brackets.sh"
 measured_by = "M2 recovery gate re-run with tiering on; carried via --recovery-boot-s + --campaign-note"
 
 [[gate]]
@@ -327,6 +353,7 @@ comparator = "<="
 unit = "violations"
 tier = "any"
 source = "dst:never_none_violations"
+reader = "inf-sim --scenario m4-recovery --sweep 10000"
 measured_by = "inf-sim m4 scenarios: m4-recovery through its --sweep mode at 10k seeds; m4-diskfull, m4-pressure and m4-cold have no sweep mode and run the one seed they are given; carried via --dst-violations + --campaign-note"
 
 [[gate]]
@@ -337,6 +364,7 @@ comparator = "<="
 unit = "failing rows"
 tier = "any"
 source = "crash:matrix_failures"
+reader = "cargo test -p crash-matrix"
 measured_by = "tests/crash-matrix m4.toml rows (flush/manifest/truncation/tier-CRC/blob/ENOSPC); carried via --crash-failures + --campaign-note"
 
 [[gate]]
@@ -347,4 +375,5 @@ comparator = "<"
 unit = "ms"
 tier = "linux-reference-box"
 source = "storm:foreground_p999_ms"
+reader = "cargo bench -p inf-store --bench demotion_storm --bench compaction_storm"
 measured_by = "S07/S15 storm artifacts re-run on-device (S11 storm shape); carried via --foreground-p999-ms + --campaign-note"

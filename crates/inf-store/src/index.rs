@@ -45,6 +45,10 @@ const CTRL_TOMB: u8 = 0xFE;
 /// Numerator of the maximum load factor (live + tombstones ≤ 85% of slots).
 const LOAD_NUM: usize = 85;
 const LOAD_DEN: usize = 100;
+/// How many slots ahead of the one it places a growth asks for a record: more
+/// than the keys hashed while a line comes from memory, and few enough that
+/// the lines asked for are still near when their turn comes.
+pub(crate) const GROW_AHEAD: usize = 2 * GROUP;
 
 /// Table-granular meaning of the frozen 48-bit slot field (M4-S02).
 /// Monomorphized — never a runtime branch: memory-mode tables compile to
@@ -1124,7 +1128,20 @@ impl<M: SlotMode> Index<M> {
     /// §3.3 index-only rule).
     /// Growth is stop-and-copy: one synchronous pass allocates the new table
     /// and reinserts every entry.
-    pub fn grow(&mut self, mut hash_of: impl FnMut(M::Addr, u64) -> u64) {
+    pub fn grow(&mut self, hash_of: impl FnMut(M::Addr, u64) -> u64) {
+        self.grow_ahead(|_| {}, hash_of);
+    }
+
+    /// [`grow`](Self::grow) for a `hash_of` that reads a record. Each lies on a line
+    /// of its own, and a keyed hash (ADR-0232 D1) is long enough that the
+    /// processor alone overlaps few of those misses; so `ask` is given the
+    /// address of the live slot [`GROW_AHEAD`] further on, to prefetch it. The
+    /// new table's lines need none: a doubling fills it in two ascending runs.
+    pub fn grow_ahead(
+        &mut self,
+        mut ask: impl FnMut(M::Addr),
+        mut hash_of: impl FnMut(M::Addr, u64) -> u64,
+    ) {
         // Tombstone-heavy tables rehash at the same size (recycle), others double.
         let new_capacity =
             if self.tombstones >= self.live { self.capacity } else { self.capacity * 2 };
@@ -1139,6 +1156,10 @@ impl<M: SlotMode> Index<M> {
             instance: self.instance,
         };
         for pos in 0..self.capacity {
+            let ahead = pos + GROW_AHEAD;
+            if self.ctrl.get(ahead).is_some_and(|ctrl| ctrl & 0x80 == 0) {
+                ask(M::addr_from_raw(self.slots[ahead].addr_raw()));
+            }
             if self.ctrl[pos] & 0x80 == 0 {
                 let addr = M::addr_from_raw(self.slots[pos].addr_raw());
                 next.insert(hash_of(addr, M::ext_hash(&self.ext, pos)), addr);
@@ -1417,6 +1438,56 @@ mod tests {
         }
         // Load factor honored after growth churn.
         assert!(rig.index.len() * 100 <= rig.index.capacity() * 85);
+    }
+
+    /// A growth, and a rebuild at the same size, asks for each live slot past the
+    /// first [`GROW_AHEAD`] once, to the last one, in slot order and exactly that
+    /// far ahead of its hash; a deleted slot never.
+    #[test]
+    fn a_growth_asks_for_each_record_once_ahead_of_its_hash() {
+        for recycled in [false, true] {
+            let mut rig = Rig::new();
+            let mut held = 0;
+            while held < 400 || rig.index.ctrl[rig.index.capacity - 1] & 0x80 != 0 {
+                rig.upsert(format!("grow:{held}").as_bytes());
+                held += 1;
+            }
+            let last = rig.index.slots[rig.index.capacity - 1].addr_raw() as usize;
+            let kept: Vec<bool> = (0..held).map(|i| i % 3 != 0 || i == last).collect();
+            for i in (0..held).filter(|i| !kept[*i]) {
+                assert!(rig.remove(format!("grow:{i}").as_bytes()));
+            }
+            let (live, capacity) = (rig.index.live, rig.index.capacity);
+            if recycled {
+                rig.index.tombstones = live;
+            }
+            let slots = |index: &Index| -> Vec<Option<ArenaAddr>> {
+                let live = |pos| index.ctrl[pos] & 0x80 == 0;
+                let addr = |pos: usize| ArenaAddr::from_raw(index.slots[pos].addr_raw()).unwrap();
+                (0..index.capacity).map(|pos| live(pos).then(|| addr(pos))).collect()
+            };
+            let old = slots(&rig.index);
+            assert!(old[capacity - 1].is_some(), "the last slot is asked for too");
+            let (asked, mut hashed) = (core::cell::RefCell::new(Vec::new()), 0);
+            let keys = &rig.keys;
+            rig.index.grow_ahead(
+                |addr| asked.borrow_mut().push(addr),
+                |addr, _| {
+                    let pos = old.iter().position(|slot| *slot == Some(addr)).expect("a live slot");
+                    let reach = (pos + GROW_AHEAD + 1).min(old.len());
+                    let want: Vec<_> = old[GROW_AHEAD.min(reach)..reach].iter().flatten().collect();
+                    assert_eq!(asked.borrow().iter().collect::<Vec<_>>(), want, "at slot {pos}");
+                    hashed += 1;
+                    Rig::hash(&keys[addr.to_raw() as usize])
+                },
+            );
+            assert_eq!((hashed, rig.index.len()), (live, live));
+            assert_eq!(rig.index.capacity, if recycled { capacity } else { capacity * 2 });
+            assert_eq!(asked.into_inner().len(), old[GROW_AHEAD..].iter().flatten().count());
+            for (i, kept) in kept.iter().enumerate() {
+                assert_eq!(rig.get(format!("grow:{i}").as_bytes()).is_some(), *kept);
+            }
+        }
     }
 
     /// A hostile but **admitted** table state (ADR-0139 D9): `full`

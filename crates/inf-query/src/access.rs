@@ -436,8 +436,8 @@ fn encode_step(step: &AccessStep, out: &mut Vec<u8>) -> Result<(), AccessBuildEr
             out.extend_from_slice(key);
         }
         AccessStep::IndexRange { index, generation, key_type, lo, hi } => {
-            debug_assert!(index.0 >= 1, "id 0 is the reserved null (ADR-0075)");
-            debug_assert!(*generation >= 1, "generation 0 is reserved (ADR-0075)");
+            debug_assert!(index.0 >= 1, "id 0 is the reserved null (ADR-0216 D10)");
+            debug_assert!(*generation >= 1, "generation 0 is reserved (ADR-0216 D10)");
             out.push(STEP_INDEX_RANGE);
             varint::encode_u64(u64::from(index.0), out);
             varint::encode_u64(*generation, out);

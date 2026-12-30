@@ -47,8 +47,8 @@ use inf_store::{
 use inf_wire::{CommandId, Domain, FixedShape, Protocol, Refusal, RespWriter};
 use path::{CommandPaths, EditLog, JsonPath};
 
-use crate::exec::{Argv, ConnCx, NodeInfo, parse_i64};
-use crate::plane::WholeOpen;
+use crate::exec::{Argv, ConnCx, DocLogAdmission, NodeInfo, parse_i64};
+use crate::plane::{StreamMark, WholeOpen};
 pub(crate) use reply::REPLY_TOO_LARGE;
 use reply::{
     FixedReservation, FixedValue, JsonReply, ReplyBuild, ReplyError, ReplyStop, ReplyVerdict,
@@ -155,8 +155,10 @@ fn capture_delta(cx: &ConnCx, program: &PathProgram, op: &ApplyOp<'_>, match_cou
 /// the semantic planner first: one operand replicated over many matches.
 /// It runs before store commit, so refusal leaves state/version/cadence
 /// untouched. The expiry record is reserved conservatively even when the
-/// current document has no TTL. A refusal is returned, not written: the
-/// caller's reply rolls back before the line is answered (ADR-0099 A1).
+/// current document has no TTL, so it is part of what an empty buffer must
+/// hold: refused `-BUSY` for it, a document would be refused at every retry.
+/// A refusal is returned, not written: the caller's reply rolls back before
+/// the line is answered (ADR-0099 A1).
 fn durable_full_fits(cx: &ConnCx, key: &[u8], idoc: &[u8]) -> Result<(), ReplyError<'static>> {
     let Some(admission) = cx.node.doc_log_admission.get() else {
         return Ok(());
@@ -173,16 +175,24 @@ fn durable_full_fits(cx: &ConnCx, key: &[u8], idoc: &[u8]) -> Result<(), ReplyEr
     }
     .encoded_len();
     let expiry = inf_log::RecordView::ExpireAt { ns, at_unix_ms: u64::MAX, key }.encoded_len();
-    if full > admission.record_max {
+    let whole = full.saturating_add(expiry);
+    if whole > admission.record_max {
         return Err(ReplyError::Line("ERR document too large for durable log staging"));
     }
-    if full.saturating_add(expiry) > admission.budget {
+    // Canary: a document the buffer has no room for goes on, and is not logged.
+    if whole > admission.budget && cfg!(inf_canary_log_doc_late_check_ignored) {
+        cx.node.doc_log_admission.set(None);
+        return Ok(());
+    }
+    if whole > admission.budget {
         // Counted with the owner-side admission refusals
         // (`log_admission_busy`): same typed reply, same
         // invisible-to-staging pre-check shape.
         cx.node.log_admission_busy.set(cx.node.log_admission_busy.get() + 1);
+        cx.node.doc_log_admission.set(Some(DocLogAdmission { refused: true, ..admission }));
         return Err(ReplyError::Line(crate::durable::STAGING_BUSY_ERROR));
     }
+    cx.node.doc_log_admission.set(Some(DocLogAdmission { passed: whole, ..admission }));
     Ok(())
 }
 
@@ -307,15 +317,19 @@ fn capture_probed(cx: &ConnCx, program: &JsonPath, op: &ApplyOp<'_>) {
 }
 
 /// The scalar patch lane (ADR-0043 D1) over a plain program; a filter path
-/// takes the general apply, as an `Unsupported` probe does.
+/// takes the general apply, as an `Unsupported` probe does. So does an edit
+/// whose estimate bounds nothing: the lane patches before any late check, and
+/// its document may be due to be staged whole.
 fn scalar_probe(
+    cx: &ConnCx,
     store: &mut StoreMut<'_>,
     key: &[u8],
     program: &JsonPath,
     op: &ApplyOp<'_>,
     now: Nanos,
 ) -> Result<Option<JsonScalarPatch>, OpError> {
-    match program.plain() {
+    let late = cx.node.doc_log_admission.get().is_some_and(|admission| admission.late);
+    match program.plain().filter(|_| !late) {
         Some(program) => store.json_patch_scalar(key, program, op, now),
         None => Ok(Some(JsonScalarPatch::Unsupported(inf_doc::Unapplied::not_probed()))),
     }
@@ -603,11 +617,27 @@ struct GetArgs<'a> {
 
 /// Which reply a `JSON.GET` asks for, a value of its parse (ADR-0229 D2):
 /// `Whole`, no path or exactly the one path `.`, is the document's own
-/// serialization, the one form a stream's emitter walks; `Paths` is a `$`
-/// path, a path below the root or several paths, each answered whole.
+/// serialization, the one form a stream's emitter walks; `Path` is one `$`
+/// path or path below the root and `Paths` several, each answered whole.
+/// One path is held in place: the common command keeps no list.
 enum GetForm<'a> {
     Whole,
+    Path(&'a [u8]),
     Paths(Vec<&'a [u8]>),
+}
+
+impl<'a> GetForm<'a> {
+    /// The form with one more path argument.
+    fn with(self, path: &'a [u8]) -> GetForm<'a> {
+        match self {
+            GetForm::Whole => GetForm::Path(path),
+            GetForm::Path(first) => GetForm::Paths(vec![first, path]),
+            GetForm::Paths(mut paths) => {
+                paths.push(path);
+                GetForm::Paths(paths)
+            }
+        }
+    }
 }
 
 /// The root's one legacy path: a `Whole` reply is its first match.
@@ -620,7 +650,7 @@ const GET_FORMAT_OPTIONS_BYTES_MAX: usize = inf_store::MAX_VAL_LEN;
 
 fn parse_get_args<'a>(argv: &'a (impl Argv + ?Sized)) -> Result<GetArgs<'a>, ReplyError<'a>> {
     let mut opts = SerializeOpts::default();
-    let mut paths: Vec<&[u8]> = Vec::new();
+    let mut form = GetForm::Whole;
     let mut i = 2;
     while i < argv.len() {
         let arg = argv.arg(i);
@@ -642,7 +672,7 @@ fn parse_get_args<'a>(argv: &'a (impl Argv + ?Sized)) -> Result<GetArgs<'a>, Rep
         } else if arg.eq_ignore_ascii_case(b"NOESCAPE") {
             i += 1; // Accepted and ignored (RedisJSON legacy no-op).
         } else {
-            paths.push(arg);
+            form = form.with(arg);
             i += 1;
         }
     }
@@ -651,11 +681,9 @@ fn parse_get_args<'a>(argv: &'a (impl Argv + ?Sized)) -> Result<GetArgs<'a>, Rep
     if options_bytes > GET_FORMAT_OPTIONS_BYTES_MAX {
         return Err(ReplyError::Line(REPLY_TOO_LARGE));
     }
-    let form = match paths.as_slice() {
-        [] => GetForm::Whole,
-        [path] if *path == WHOLE_PATH => GetForm::Whole,
-        _ => GetForm::Paths(paths),
-    };
+    if let GetForm::Path(WHOLE_PATH) = form {
+        form = GetForm::Whole;
+    }
     Ok(GetArgs { opts, form })
 }
 
@@ -678,10 +706,51 @@ fn get_build<'a>(
     reply: &mut JsonReply<'_, '_>,
 ) -> ReplyBuild<'a> {
     let args = parse_get_args(argv)?;
-    let paths: &[&[u8]] = match &args.form {
-        GetForm::Whole => &[WHOLE_PATH],
-        GetForm::Paths(paths) => paths,
+    match &args.form {
+        GetForm::Whole => get_one(WHOLE_PATH, &args, argv.arg(1), store, cx, now, reply),
+        GetForm::Path(path) => get_one(path, &args, argv.arg(1), store, cx, now, reply),
+        GetForm::Paths(paths) => get_many(paths, &args, argv.arg(1), store, cx, now, reply),
+    }
+}
+
+/// One path's reply, the value of its match set: the common `JSON.GET`. Its
+/// one program stands on the stack, and no list is made for it.
+fn get_one<'a>(
+    path: &'a [u8],
+    args: &GetArgs<'_>,
+    key: &[u8],
+    store: &mut StoreMut<'_>,
+    cx: &ConnCx,
+    now: Nanos,
+    reply: &mut JsonReply<'_, '_>,
+) -> ReplyBuild<'a> {
+    // Compiled before the store is touched: a refused path reads nothing.
+    let mut program = compile(store, cx, path)?;
+    if open_stream(args, store, key, cx, now)? {
+        return Ok(());
+    }
+    let limits = eval_limits(store);
+    let Some(read) = read_doc(store, key, now)? else {
+        return Ok(reply.null()?);
     };
+    let evaluation = program.eval(read.root, &limits, reply.meter())?;
+    let Some(tree) = path_reply(program.is_legacy(), &evaluation) else {
+        return Err(ReplyError::PathMissing(path).into());
+    };
+    reply.reply_tree(&tree, &args.opts)
+}
+
+/// Several paths' reply: an object of each path's match set, keyed by the
+/// path texts.
+fn get_many<'a>(
+    paths: &[&'a [u8]],
+    args: &GetArgs<'_>,
+    key: &[u8],
+    store: &mut StoreMut<'_>,
+    cx: &ConnCx,
+    now: Nanos,
+    reply: &mut JsonReply<'_, '_>,
+) -> ReplyBuild<'a> {
     // Compile every path before touching the store (cheap misses beat a
     // half-evaluated command), collecting owned programs; a repeated filter
     // path reads the VMs its first occurrence built (ADR-0246 D3).
@@ -689,65 +758,85 @@ fn get_build<'a>(
     for &path in paths {
         programs.add(path, || compile(store, cx, path))?;
     }
-    match open_stream(&args, store, argv.arg(1), cx, now) {
-        Some(WholeOpen::Opened) => return Ok(()),
-        Some(WholeOpen::Refused) => {
-            return Err(ReplyError::Line(Refusal::CapacityBusy(Domain::Reply).render()).into());
-        }
-        Some(WholeOpen::Inline) | None => {}
+    if open_stream(args, store, key, cx, now)? {
+        return Ok(());
     }
     let limits = eval_limits(store);
-    let Some(read) = read_doc(store, argv.arg(1), now)? else {
+    let Some(read) = read_doc(store, key, now)? else {
         return Ok(reply.null()?);
     };
-    let mut members: Vec<(&[u8], Reply<'_>)> = Vec::with_capacity(paths.len());
-    for (at, path) in paths.iter().enumerate() {
+    let mut evaluations = Vec::with_capacity(paths.len());
+    for (at, &path) in paths.iter().enumerate() {
         let program = programs.argument(at);
         let evaluation = program.eval(read.root, &limits, reply.meter())?;
-        let Some(tree) = path_reply(program, evaluation) else {
+        let (is_legacy, is_empty) = (program.is_legacy(), evaluation.is_empty());
+        evaluations.push((path, is_legacy, evaluation));
+        if is_legacy && is_empty {
+            // Its refusal, below, stands before any a later path would meet.
+            break;
+        }
+    }
+    let mut members: Vec<(&[u8], Reply<'_>)> = Vec::with_capacity(evaluations.len());
+    for (path, is_legacy, evaluation) in &evaluations {
+        let Some(tree) = path_reply(*is_legacy, evaluation) else {
             return Err(ReplyError::PathMissing(path).into());
         };
-        members.push((*path, tree));
+        members.push((path, tree));
     }
-    let tree = match members.len() {
-        1 => members.swap_remove(0).1,
-        _ => Reply::Object(members),
-    };
-    reply.reply_tree(&tree, &args.opts)
+    reply.reply_tree(&Reply::Object(members), &args.opts)
 }
 
-/// The stream a remote `JSON.GET` opens on its owner (ADR-0229 D2, D5):
-/// only the whole form, the document's own serialization, and only under
-/// the fabric-origin mark; `None` answers whole, as today.
+/// Whether a remote `JSON.GET`'s reply is a stream, opened here on its owner
+/// (ADR-0229 D2, D5): only the whole form, the document's own serialization,
+/// and only under the fabric-origin mark, which a local read finds absent in
+/// its caller's own code. Every form asks, so which one streams is decided
+/// here alone.
+#[inline]
 fn open_stream(
     args: &GetArgs<'_>,
     store: &mut StoreMut<'_>,
     key: &[u8],
     cx: &ConnCx,
     now: Nanos,
-) -> Option<WholeOpen> {
-    let mark = cx.stream.mark.as_ref()?;
-    // The plant: the open ignores the form, so a path's reply streams as
-    // the whole document.
-    let ignored = cfg!(inf_canary_reply_get_form_unread);
-    // The plant: the whole form answered whole, an eager producer, so a
-    // reader that pauses holds the reply in its connection's `out`.
-    let eager = cfg!(inf_canary_reply_stream_answered_whole);
-    match args.form {
-        GetForm::Whole if eager => None,
-        GetForm::Whole => Some(mark.open_whole(store, key, &args.opts, now)),
-        GetForm::Paths(_) if ignored => Some(mark.open_whole(store, key, &args.opts, now)),
-        GetForm::Paths(_) => None,
+) -> Result<bool, ReplyError<'static>> {
+    match cx.stream.mark.as_deref() {
+        None => Ok(false),
+        Some(mark) => open_marked(mark, args, store, key, now),
+    }
+}
+
+/// [`open_stream`] under the mark.
+fn open_marked(
+    mark: &StreamMark,
+    args: &GetArgs<'_>,
+    store: &mut StoreMut<'_>,
+    key: &[u8],
+    now: Nanos,
+) -> Result<bool, ReplyError<'static>> {
+    let streams = match args.form {
+        // The plant: the whole form answered whole, an eager producer, so a
+        // reader that pauses holds the reply in its connection's `out`.
+        GetForm::Whole => !cfg!(inf_canary_reply_stream_answered_whole),
+        // The plant: the open ignores the form, so a path's reply streams as
+        // the whole document.
+        GetForm::Path(_) | GetForm::Paths(_) => cfg!(inf_canary_reply_get_form_unread),
+    };
+    if !streams {
+        return Ok(false);
+    }
+    match mark.open_whole(store, key, &args.opts, now) {
+        WholeOpen::Opened => Ok(true),
+        WholeOpen::Inline => Ok(false),
+        WholeOpen::Refused => Err(ReplyError::Line(Refusal::CapacityBusy(Domain::Reply).render())),
     }
 }
 
 /// One path's reply subtree: `$` mode wraps every match in an array;
 /// legacy answers the first match (reads — ADR-0041 D7), and none has none.
-fn path_reply<'a>(program: &JsonPath, evaluation: Evaluation<'a>) -> Option<Reply<'a>> {
-    let mut values = evaluation.into_values().into_iter().map(Reply::Value);
-    match program.is_legacy() {
-        true => values.next(),
-        false => Some(Reply::Array(values.collect())),
+fn path_reply<'a>(is_legacy: bool, evaluation: &'a Evaluation<'_>) -> Option<Reply<'a>> {
+    match is_legacy {
+        true => evaluation.values().first().copied().map(Reply::Value),
+        false => Some(Reply::Matches(evaluation.values())),
     }
 }
 
@@ -786,9 +875,9 @@ fn mget_build(
         // (RedisJSON MGET semantics); legacy paths answer the first
         // match, `$` paths the full match array ("[]" when none). A null
         // is content, not a refusal.
-        let element = match store.json_get(argv.arg(i), now) {
+        let evaluation = match store.json_get(argv.arg(i), now) {
             Ok(Some(read)) => match program.eval(read.root, &limits, reply.meter()) {
-                Ok(evaluation) => path_reply(program, evaluation),
+                Ok(evaluation) => Some(evaluation),
                 // The cell's keys share one meter: its end is the command's
                 // (ADR-0217 D6), never one key's null; so is a filter test's
                 // fuel stop (ADR-0246 D4).
@@ -801,6 +890,7 @@ fn mget_build(
             },
             Ok(None) | Err(_) => None,
         };
+        let element = evaluation.as_ref().and_then(|kept| path_reply(program.is_legacy(), kept));
         match element {
             Some(tree) => reply.reply_tree(&tree, &SerializeOpts::default())?,
             None => reply.null()?,
@@ -981,7 +1071,7 @@ fn num_op(
         FixedReservation::Refused(settled) => return settled,
     };
     let legacy = program.is_legacy();
-    let unapplied = match scalar_probe(store, key, &program, &op, now) {
+    let unapplied = match scalar_probe(cx, store, key, &program, &op, now) {
         Ok(Some(JsonScalarPatch::Number(number))) => {
             capture_probed(cx, &program, &op);
             return fixed.write(FixedValue::Number { legacy, number });
@@ -1222,7 +1312,7 @@ fn toggle(
         FixedReservation::Refused(settled) => return settled,
     };
     let legacy = program.is_legacy();
-    let unapplied = match scalar_probe(store, key, &program, &op, now) {
+    let unapplied = match scalar_probe(cx, store, key, &program, &op, now) {
         Ok(Some(JsonScalarPatch::Toggled(value))) => {
             capture_probed(cx, &program, &op);
             return fixed.write(FixedValue::Toggled { legacy, value });
@@ -2181,20 +2271,21 @@ mod tests {
     use inf_wire::Protocol;
 
     /// The form is a value of the parse: no path or exactly the one path
-    /// `.` is `Whole`; a `$` path, a path below the root and several paths,
-    /// the root's twice included, are `Paths`.
+    /// `.` is `Whole`; one `$` path or path below the root is `Path`, and
+    /// several paths, the root's twice included, are `Paths`.
     #[test]
     fn get_form_is_whole_for_no_path_or_the_one_root_path() {
         let form = |argv: &[&[u8]]| match parse_get_args(argv) {
             Ok(GetArgs { form: GetForm::Whole, .. }) => "whole",
+            Ok(GetArgs { form: GetForm::Path(_), .. }) => "path",
             Ok(GetArgs { form: GetForm::Paths(_), .. }) => "paths",
             Err(_) => "refused",
         };
         assert_eq!(form(&[b"JSON.GET", b"k"]), "whole");
         assert_eq!(form(&[b"JSON.GET", b"k", b"."]), "whole");
         assert_eq!(form(&[b"JSON.GET", b"k", b"INDENT", b"  ", b"NOESCAPE", b"."]), "whole");
-        assert_eq!(form(&[b"JSON.GET", b"k", b"$"]), "paths");
-        assert_eq!(form(&[b"JSON.GET", b"k", b".a"]), "paths");
+        assert_eq!(form(&[b"JSON.GET", b"k", b"$"]), "path");
+        assert_eq!(form(&[b"JSON.GET", b"k", b".a"]), "path");
         assert_eq!(form(&[b"JSON.GET", b"k", b".", b"."]), "paths");
         assert_eq!(form(&[b"JSON.GET", b"k", b"INDENT"]), "refused");
     }
@@ -2220,7 +2311,13 @@ mod tests {
             ns: crate::exec::ConnNamespace::Named(inf_store::NsId(16)),
             ..ConnCx::try_default().expect("fixture cache allocation")
         };
-        cx.node.doc_log_admission.set(Some(crate::exec::DocLogAdmission { budget, record_max }));
+        cx.node.doc_log_admission.set(Some(DocLogAdmission {
+            budget,
+            record_max,
+            late: false,
+            passed: 0,
+            refused: false,
+        }));
         cx
     }
 
@@ -2576,12 +2673,107 @@ mod tests {
         assert_eq!(counts(), (hits + 1, misses + 2), "one lookup a distinct filter text");
     }
 
+    /// Several paths answer an object of every one, in their order, whichever
+    /// of them name nothing; the first legacy path that names nothing refuses
+    /// the command, before what any path after it would meet.
+    #[test]
+    fn several_paths_each_answer_and_the_first_missing_legacy_path_refuses() {
+        let (mut keyspace, cx) = limited_stores(&[Some(16)], r#"{"a":[1,2,3,4,5,6,7,8],"n":7}"#);
+        let mut store = keyspace.ns_store_mut(inf_store::NsId(16)).expect("store");
+        let mut get = |paths: [&str; 2]| {
+            let argv = [b"JSON.GET", b"d".as_slice(), paths[0].as_bytes(), paths[1].as_bytes()];
+            let reply = run(&argv, &mut store, &cx, Nanos::from_millis(3));
+            String::from_utf8(reply).expect("text")
+        };
+        assert_eq!(get(["$.none", "$.n"]), "$23\r\n{\"$.none\":[],\"$.n\":[7]}\r\n");
+        assert_eq!(get([".n", "$.none"]), "$20\r\n{\".n\":7,\"$.none\":[]}\r\n");
+        let missing = "-ERR Path '.none' does not exist\r\n";
+        assert_eq!(get([".none", "$.n"]), missing);
+        assert_eq!(get(["$.n", ".none"]), missing);
+        assert_eq!(get(["$.n", "$..*"]).as_bytes(), SPENT, "the walk that meets the limit");
+        assert_eq!(get([".none", "$..*"]), missing, "the first path's refusal stands");
+    }
+
+    /// A path is compiled before the store is read, one path or several: a
+    /// refused path answers its own error on a key that is not there, never
+    /// the key's null.
+    #[test]
+    fn a_refused_path_answers_before_the_key_is_read() {
+        let (mut keyspace, cx) = limited_stores(&[None], r#"{"a":1}"#);
+        let mut store = keyspace.ns_store_mut(inf_store::NsId(16)).expect("store");
+        let forms: [&[&[u8]]; 3] = [&[b"$["], &[b"$.a", b"$["], &[b"$[", b"$.a"]];
+        for paths in forms {
+            let mut get = |key: &[u8]| {
+                let argv: Vec<&[u8]> =
+                    [b"JSON.GET", key].into_iter().chain(paths.iter().copied()).collect();
+                String::from_utf8(run(&argv, &mut store, &cx, Nanos::from_millis(3))).expect("text")
+            };
+            let refused = get(b"d");
+            assert!(refused.starts_with("-ERR "), "{paths:?}: {refused}");
+            assert_eq!(get(b"nokey"), refused, "{paths:?} on no key");
+        }
+    }
+
+    /// A read of one value keeps nothing on the heap: once its path is
+    /// cached, `JSON.GET` and `JSON.MGET` allocate for no list, frame or reply
+    /// tree. All they allocate is the reply's own buffer, as the same bytes
+    /// written bare do, and the store's own read of the document (a debug
+    /// build's re-check of the tape). The count is this thread's, from the
+    /// counting allocator the crate's test binary installs, proven live by the
+    /// reads that do keep a list: several paths, and a path that may name
+    /// several values.
+    #[test]
+    fn a_read_of_one_value_allocates_nothing() {
+        let (mut keyspace, cx) = limited_stores(&[None], r#"{"a":[{"p":"x"},2],"n":7}"#);
+        let mut store = keyspace.ns_store_mut(inf_store::NsId(16)).expect("store");
+        let now = Nanos::from_millis(3);
+        let counter = inf_alloc::CountingAllocator::new();
+        let counted = |read: &mut dyn FnMut()| {
+            let before = counter.thread_allocations();
+            read();
+            counter.thread_allocations() - before
+        };
+        let store_read =
+            counted(&mut || assert!(store.json_get(b"d", now).is_ok_and(|read| read.is_some())));
+        // What a command keeps to answer `text`, in an array of `header`.
+        let mut kept = |argv: &[&[u8]], header: Option<usize>, text: &str| {
+            let mut bare = Vec::new();
+            let written = counted(&mut || {
+                let mut out = inf_wire::ReplyStream::new(Vec::new());
+                let mut writer = RespWriter::new(out.open(), Protocol::Resp2);
+                if let Some(count) = header {
+                    writer.array_header(count);
+                }
+                writer.bulk_patched(|out| out.extend_from_slice(text.as_bytes()));
+                bare = out.into_vec();
+            });
+            // The first run compiles the path into the cache.
+            assert_eq!(run(argv, &mut store, &cx, now), bare, "{text}");
+            let run = counted(&mut || drop(run(argv, &mut store, &cx, now)));
+            run - written - store_read
+        };
+        for (path, text) in [
+            ("$.a[0].p", r#"["x"]"#),
+            ("$.a[0]", r#"[{"p":"x"}]"#),
+            (".a[-1]", "2"),
+            ("$.none", "[]"),
+        ] {
+            let at = path.as_bytes();
+            assert_eq!(kept(&[b"JSON.GET", b"d", at], None, text), 0, "JSON.GET {path}");
+            assert_eq!(kept(&[b"JSON.MGET", b"d", at], Some(1), text), 0, "JSON.MGET {path}");
+        }
+        let two = [b"JSON.GET", b"d".as_slice(), b"$.n", b"$.none"];
+        let both = r#"{"$.n":[7],"$.none":[]}"#;
+        assert!(kept(&two, None, both) > 0, "several paths");
+        assert!(kept(&[b"JSON.GET", b"d", b"$.*.p"], None, "[]") > 0, "a wildcard");
+    }
+
     /// ADR-0246 I2 at a command's path list: unless a filter path repeats,
-    /// `CommandPaths` allocates one list, the one a command's paths always
-    /// took (`JSON.GET k` is the whole path's), and every argument reads its
-    /// own path. The count is this thread's, from the counting allocator the
-    /// crate's test binary installs, proven live first; a slot list made up
-    /// front counts two, red. Paths compile before the count, as `get_build`
+    /// `CommandPaths`, which a `JSON.GET` of several paths alone makes,
+    /// allocates one list, its paths', and every argument reads its own path.
+    /// The count is this thread's, from the counting allocator the crate's
+    /// test binary installs, proven live first; a slot list made up front
+    /// counts two, red. Paths compile before the count, as `get_many`
     /// compiles them through the cache.
     #[test]
     fn a_command_path_list_allocates_once_until_a_filter_repeats() {
@@ -2592,9 +2784,7 @@ mod tests {
         drop(std::hint::black_box(Vec::<u8>::with_capacity(1)));
         assert_eq!(counter.thread_allocations() - before, 1, "the counter is live");
         let filter = b"$.a[?(@.p > 1)]".as_slice();
-        let cases: [(&[&[u8]], Option<u64>); 6] = [
-            (&[WHOLE_PATH], Some(1)),
-            (&[b"$.a"], Some(1)),
+        let cases: [(&[&[u8]], Option<u64>); 4] = [
             (&[b"$.a", b"$.b", b"$.a"], Some(1)),
             (&[filter, b"$.a"], None),
             (&[filter, filter, b"$.a"], None),

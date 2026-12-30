@@ -239,6 +239,14 @@ fn memory_section(
     let retained =
         node.ddl_gauges.borrow().as_deref().map_or(0, |writer| writer.catalog_ns_retained_bytes());
     push(text, &format!("used_memory_catalog_ns_retained:{retained}"));
+    // Tiered records are in no figure above: what their budgets let them take on
+    // the node, against what this process may take (0: not known).
+    let gauges = node.ddl_gauges.borrow();
+    let (budgets, memory, over) =
+        gauges.as_deref().map_or((0, 0, false), crate::control::DdlGauges::tier_budgets);
+    push(text, &format!("tiering_budget_bytes:{budgets}"));
+    push(text, &format!("tiering_budget_memory_bytes:{memory}"));
+    push(text, &format!("tiering_budget_over_memory:{}", u8::from(over)));
     text.push_str("\r\n");
 }
 
@@ -627,12 +635,14 @@ fn tripwires_section(
     text.push_str("\r\n");
 }
 
-/// The lanes blob work takes off an apply pump, and the extents commands made
-/// and read (ADR-0255 D3; cell scope).
+/// The lanes that blob work and cold writes' reads take off an apply pump, and
+/// the extents commands made and read (ADR-0278 D3, D9; cell scope).
 fn blob_lane_lines(text: &mut String, node: &NodeInfo) {
     push(text, &format!("blob_lanes_opened:{}", node.blob_lanes_opened.get()));
     push(text, &format!("blob_lane_turns:{}", node.blob_lane_turns.get()));
     push(text, &format!("blob_writes_refused:{}", node.blob_writes_refused.get()));
+    push(text, &format!("read_lanes_opened:{}", node.read_lanes_opened.get()));
+    push(text, &format!("read_lanes_full:{}", node.read_lanes_full.get()));
     push(text, &format!("blob_extents_made:{}", node.blob_extents_made.get()));
     push(text, &format!("blob_extents_read:{}", node.blob_extents_read.get()));
 }
@@ -1545,7 +1555,8 @@ fn tiering_namespace_lines(ks: &Keyspace, text: &mut String) {
                  disk_waiting_bytes={},disk_full={},\
                  diskfull_refusals={},compact_idle_pressure={},promotions={},\
                  promoted_bytes={},shadow_pending={},shadow_pinned_bytes={},long_kept={},\
-                 low_files={low_files},low_bytes={low_bytes}",
+                 low_files={low_files},low_bytes={low_bytes},disk_adds_limit={},\
+                 disk_rewrite_room={},disk_region_dead={}",
                 ns.0,
                 space.head().to_raw(),
                 space.flushed().to_raw(),
@@ -1582,6 +1593,11 @@ fn tiering_namespace_lines(ks: &Keyspace, text: &mut String) {
                 table.shadow_pending(),
                 table.shadow_pinned_bytes(),
                 table.live_set().kept_files(),
+                // The adds' line in force, the room above it for rewrites, and
+                // what died in the mutable region (ADR-0266 D5).
+                table.disk_adds_limit(),
+                table.disk_rewrite_room(),
+                table.disk_region_dead(),
             ),
         );
     }

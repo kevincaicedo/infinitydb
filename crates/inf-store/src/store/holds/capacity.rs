@@ -561,6 +561,9 @@ mod tests {
     const NOW: Nanos = Nanos(1);
     const DB: Lent = Lent::Db(0);
     const WIDE: usize = 1_024;
+    /// The streams that hold L references, 1,024 each at most, and one more. L follows from what a
+    /// hold occupies, so a store built without documents has a larger L and more of them.
+    const FILLED: u32 = L.div_ceil(WIDE as u32) + 1;
 
     /// A cell of `streams_max` records, its retained cap `cap_bytes`.
     fn cell(streams_max: u32, cap_bytes: u64) -> Keyspace {
@@ -739,13 +742,13 @@ mod tests {
     /// record.
     #[test]
     fn the_count_clause_acts_only_once_every_clause_decided() {
-        let mut ks = cell(10, 2 * MIN);
+        let mut ks = cell(FILLED, 2 * MIN);
         let l = L as usize;
         let keys = stored(&mut ks, "k", l + 2);
         let head = admitted(&mut ks, &keys[..1], 0);
         let rest: Vec<StreamOwner> =
             keys[1..l].chunks(WIDE).map(|chunk| admitted(&mut ks, chunk, 0)).collect();
-        assert_eq!(holds(&mut ks).stream_records(), (10, 10), "S records in use");
+        assert_eq!(holds(&mut ks).stream_records(), (FILLED, FILLED), "S records in use");
         at(&mut ks, 5_000);
         for holder in &rest {
             assert_eq!(ks.pull(DB, holder), Pulled::Sources);
@@ -763,7 +766,7 @@ mod tests {
         assert_eq!(ended.len(), 1, "the stalled head ends");
         assert!(ended[0].names(&head), "the stalled head ends");
         assert_eq!(ended[0].cause, EndCause::Count);
-        assert_eq!(holds(&mut ks).stream_records(), (10, 10), "the opener took its record");
+        assert_eq!(holds(&mut ks).stream_records(), (FILLED, FILLED), "the opener took its record");
         let counts = holds(&mut ks).counts();
         let refused = [counts.opens_refused, counts.captures_refused, counts.own_bytes_refused];
         assert_eq!(refused.map(Refusals::count), [0, 1, 1]);
@@ -994,14 +997,14 @@ mod tests {
     /// with the snapshot the only stalled stream is refused and ends nothing.
     #[test]
     fn a_stalled_snapshot_is_the_count_clauses_victim_and_frees_no_reference() {
-        let mut ks = cell(10, REPLY_RETAINED_BYTES_MAX);
+        let mut ks = cell(FILLED, REPLY_RETAINED_BYTES_MAX);
         let source = stored(&mut ks, "s", 1);
         let version = versions(&mut ks, &source);
         let (opened, _) = open_ask(&mut ks, StreamKind::Snapshot, &version, 0);
         let snapshot = opened.expect("a snapshot at an empty table");
         at(&mut ks, 5_000);
         let (holders, free) = hold_l(&mut ks, 1);
-        assert_eq!(holds(&mut ks).stream_records(), (10, 10), "S records in use");
+        assert_eq!(holds(&mut ks).stream_records(), (FILLED, FILLED), "S records in use");
         at(&mut ks, 10_000);
         let (refused, ended) = open(&mut ks, &free, 0);
         assert!(ended.is_empty(), "a refused capture ends no stream");

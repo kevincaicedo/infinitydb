@@ -23,6 +23,7 @@ use crate::gates::Gate;
 use crate::idle_resident::{Arm, LEG_ORDER};
 use crate::load::{LoadSpec, run_checked as run_load};
 use crate::m1rows::{EMPTY_NODE_CELLS, RECEIVE_BUFFER_BYTES, RECEIVE_BUFFERS_DEFAULT};
+use crate::node::NodeFile;
 use crate::resident_delta::{Host, NoVerdictReason, RISE, preflight};
 use crate::resp::{connect, request};
 
@@ -31,7 +32,7 @@ use crate::resp::{connect, request};
 /// (ADR-0233 D8), the reply hold table, the streams' tables and the fabric
 /// drain's rooms (ADR-0229 D9). The bill's test in `inf-server` computes it from
 /// the strides and refuses another figure here, so it moves with them alone.
-const NAMED_RESERVES_BYTES_CELL: u64 = 16_150_064;
+const NAMED_RESERVES_BYTES_CELL: u64 = 16_150_320;
 
 /// What a load writes: `SET`s, one a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,8 +256,8 @@ fn withhold(m: &mut Measurements, why: Withheld, reference_box: bool) {
 
 /// The two builds, and what both are started with.
 pub(super) struct Builds<'a> {
-    pub(super) base: &'a str,
-    pub(super) tip: &'a str,
+    pub(super) base: &'a NodeFile,
+    pub(super) tip: &'a NodeFile,
     pub(super) cells: u16,
     pub(super) server_extra: &'a [&'a str],
 }
@@ -361,7 +362,7 @@ fn load(value_size: usize, shape: Shape, now: Duration) -> LoadSpec {
 /// One node from its boot to its second reading; its guard then ends it.
 fn boot(
     builds: &Builds<'_>,
-    bin: &str,
+    bin: &NodeFile,
     label: &str,
     spec: &LoadSpec,
     log: &mut String,

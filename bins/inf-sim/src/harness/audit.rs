@@ -160,7 +160,7 @@ pub(super) fn small_cap_engagement(
     }
 }
 
-/// The wide-turn run's engagement (ADR-0007 A1.1): a cell with as many clients as a turn takes
+/// The wide-turn run's engagement (ADR-0276 D2): a cell with as many clients as a turn takes
 /// completions must have met a turn that wide, or the run judged no such turn — `VACUOUS`.
 pub(super) fn wide_turn_engagement(
     scenario: &Scenario,

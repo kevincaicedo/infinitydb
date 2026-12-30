@@ -256,6 +256,32 @@ impl ValueSpec {
             ValueSpec::Suffix(_) | ValueSpec::Patch(_) => false,
         }
     }
+
+    /// What `argv` carries for its key position `nth` (from 0).
+    pub fn carried<'a>(self, nth: usize, argv: &[&'a [u8]]) -> Carried<'a> {
+        let at = match self {
+            ValueSpec::Whole(at) => usize::from(at),
+            ValueSpec::EachPair => nth.saturating_mul(2).saturating_add(2),
+            ValueSpec::None | ValueSpec::Computed | ValueSpec::Suffix(_) | ValueSpec::Patch(_) => {
+                return Carried::Derived;
+            }
+        };
+        argv.get(at).map_or(Carried::Missing, |value| Carried::Value(value))
+    }
+}
+
+/// What a command carries for one of its key positions
+/// ([`ValueSpec::carried`]).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Carried<'a> {
+    /// The value the key holds, whole, once the position is written.
+    Value(&'a [u8]),
+    /// The place beside the key is empty (`MSET a x b`): the command is
+    /// refused for it before it writes any key.
+    Missing,
+    /// The command stores no argument whole: what the key holds after it is
+    /// its owner's work, of any length.
+    Derived,
 }
 
 /// Whether a command's reply or new value comes from the bytes its key holds
@@ -456,6 +482,18 @@ impl CommandMeta {
             | ReplyClass::Page => {}
         }
         CommandMeta { flags: self.flags.union(CmdFlags::STREAMED), ..self }
+    }
+
+    /// The key and the value of a write that says no more: `SET k v` with no
+    /// option. Answered with a status it left the key a string of these bytes,
+    /// with no deadline, whatever was there. `SETNX` and `GETSET` carry as
+    /// much and answer otherwise.
+    #[inline]
+    pub fn plain_set<'a>(&self, argv: &[&'a [u8]]) -> Option<(&'a [u8], &'a [u8])> {
+        let [_, key, value, options @ ..] = argv else { return None };
+        // Canary: a write with options is taken for a plain one.
+        let plain = options.is_empty() || cfg!(inf_canary_plain_set_drops_options);
+        (plain && self.value == ValueSpec::Whole(2) && self.reply == STATUS).then_some((key, value))
     }
 }
 
@@ -1302,6 +1340,21 @@ mod tests {
             sized_by_owner += u32::from(!meta.value.sized_by_arguments());
         }
         assert_eq!((stores, sized_by_owner), (10, 2));
+    }
+
+    /// One row alone is staged from its arguments, and only with no option.
+    #[test]
+    fn a_plain_set_is_the_set_of_a_key_and_a_value() {
+        let plain = |meta: &&CommandMeta| {
+            arity_ok(meta, 3) && meta.plain_set(&[b"c", b"k", b"v"]).is_some()
+        };
+        let plain: Vec<&CommandMeta> = COMMANDS.iter().filter(plain).collect();
+        let [set] = plain[..] else { panic!("not one row: {plain:?}") };
+        assert_eq!(set.name, "SET");
+        assert_eq!(set.plain_set(&[b"SET", b"k", b"v"]), Some((&b"k"[..], &b"v"[..])));
+        for argv in [&[&b"SET"[..], b"k", b"v", b"NX"][..], &[b"SET", b"k"], &[b"SET"], &[]] {
+            assert_eq!(set.plain_set(argv), None, "{argv:?}");
+        }
     }
 
     /// A row over a string's key that does not say it needs the value is one of

@@ -115,6 +115,8 @@ const BLOBS_PER_CELL: usize = 4;
 const BLOB_BYTES: usize = 6 << 10;
 /// An inline value of the flush writes: below the `BLOB-THRESHOLD`.
 const INLINE_BYTES: usize = 3_000;
+/// What a record of an inline value takes at most, its key and header with it.
+const INLINE_RECORD_MAX: usize = 4 << 10;
 /// SETs a flush batch pipelines, and the batches a flush may take: 14 × 64
 /// × 3,000 bytes is about 2.6 MiB, inside the 3 MiB budget's 4 MiB ring,
 /// where the first 1 MiB commit page seals and flushes.
@@ -281,8 +283,8 @@ pub struct NsLifetimesReport {
     /// `DROP`s answered while a blob `GET`'s extent read and a blob `SET`'s
     /// extent barrier on the namespace were held at the device.
     pub extent_holds_across_drop: u64,
-    /// `DROP`s answered while cold reads on the namespace's tier file were
-    /// held at the device (the custody oracle's engagement).
+    /// Cold reads on a namespace's tier file held at the device as its `DROP`
+    /// answered (the custody oracle's engagement).
     pub cold_reads_across_drop: u64,
     /// `DROP`s answered while the namespace's flush round on a peer held
     /// its barrier at the device.
@@ -890,16 +892,24 @@ fn extent_cycle(
     Ok(())
 }
 
-/// Phase 3, the pinned cycle: `victim`, flushed on cell 0, is dropped while
-/// cold reads of its flushed keys are held at cell 0's device, its flush
-/// round on cell 1 holds its barrier there, and its first unlink fails;
-/// then its successor (`successor_after_holds`).
+/// Phase 3, the pinned cycle: `victim`, flushed on cell 0 and written there
+/// until its first keys are cold, is dropped while cold reads of them are held
+/// at cell 0's device, its flush round on cell 1 holds its barrier there, and
+/// its first unlink fails; then its successor (`successor_after_holds`).
 fn pinned_cycle(
     run: &mut Run,
     admin: &mut MiniClient,
     victim: &[u8],
     successor: &[u8],
 ) -> Result<(), String> {
+    // A flushed record stays in memory while the budget holds it (ADR-0053 D1).
+    let id = run.node.plane(0).keyspace().ns_get(victim).map(|spec| spec.id);
+    let id = id.ok_or_else(|| "the pinned cycle's victim is not live".to_string())?;
+    let below = (COLD_READERS * INLINE_RECORD_MAX) as u64;
+    run.write_until(victim, 0, "had cold keys on cell 0", |run| {
+        let keyspace = run.node.plane(0).keyspace();
+        keyspace.tiered_store(id).is_some_and(|table| table.space().head().to_raw() >= below)
+    })?;
     run.disk.hold_syncs(Some(is_peer_tier));
     run.write_until(victim, 1, "held a flush barrier on cell 1", |run| run.held(1).0 > 0)?;
     run.disk.hold_reads(Some(is_tier_file));
@@ -917,9 +927,7 @@ fn pinned_cycle(
     run.step_until("a cold read held", |run| run.held(0).1 > 0)?;
     run.arm_retry_point(inf_log::fault::TIER_UNLINK_FAIL);
     run.drop_ns(admin, victim)?;
-    if run.held(0).1 > 0 {
-        run.report.cold_reads_across_drop += 1;
-    }
+    run.report.cold_reads_across_drop += run.held(0).1 as u64;
     if run.held(1).0 > 0 {
         run.report.rounds_held_across_drop += 1;
     }
@@ -2433,7 +2441,9 @@ mod tests {
     /// so a second namespace's only file, id 0 too, would wait behind it.
     #[test]
     fn tf1_a_retry_consumed_while_armed_moves_the_role_to_its_successor() {
-        const SEED: u64 = 0x2;
+        // A seed at which the older file's unlink runs ahead of the newer's
+        // retry, whose attempt would take the one failure armed below.
+        const SEED: u64 = 0x3;
         let leg = LifetimesLeg::Pace;
         let scenario = scenario(SEED, leg);
         let clock = Rc::new(VirtualClock::new(Nanos(1)));

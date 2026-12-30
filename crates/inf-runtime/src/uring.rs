@@ -4,7 +4,7 @@
 //! iteration's ops fill the submission queue, with multishot accept/recv and
 //! kernel-side provided buffers where the kernel offers them. A turn enters
 //! again only to reap, within a bound of its own, while a kernel that cuts an
-//! enter's deferred work short says that some is left (ADR-0007 A1).
+//! enter's deferred work short says that some is left (ADR-0276 D2).
 //!
 //! ## Modes (boot-time probe → [`Capabilities`], logged at startup)
 //! - **Modern** (≥ 6.0): `SINGLE_ISSUER | DEFER_TASKRUN`, multishot recv over
@@ -607,7 +607,7 @@ mod ops {
 /// the kernel posted them (ADR-0179 A1.1).
 type Reaped = Vec<(u64, i32, u32)>;
 
-/// What a turn may still take past its own enter (ADR-0007 A1.1): made once a
+/// What a turn may still take past its own enter (ADR-0276 D2): made once a
 /// turn, and neither `Copy` nor `Clone`.
 #[derive(Debug, PartialEq, Eq)]
 struct HarvestAllowance {
@@ -1011,8 +1011,8 @@ impl UringDriver {
             }
             if defer_taskrun && single_issuer {
                 builder.setup_defer_taskrun();
-                // The ring then says when deferred work is left (ADR-0007
-                // A1.1). Older than the deferral, the flag adds no rung.
+                // The ring then says when deferred work is left (ADR-0276
+                // D2). Older than the deferral, the flag adds no rung.
                 builder.setup_taskrun_flag();
             }
             match build_ring(&builder, entries) {
@@ -1294,7 +1294,7 @@ impl UringDriver {
 
     /// Reaps the turn's own enter and, while the kernel holds deferred work
     /// that its cut left, enters again for it, within the turn's allowance
-    /// (ADR-0007 A1.1). A kernel from 6.13 on runs 20 pieces an enter, and the
+    /// (ADR-0276 D2). A kernel from 6.13 on runs 20 pieces an enter, and the
     /// rest would wait for as many turns. What stands in `reaped` already, the
     /// flush's, counts with the turn's own enter.
     fn harvest(&mut self, reaped: &mut Reaped, last_earlier: u64) -> io::Result<()> {
@@ -2469,7 +2469,7 @@ mod tests {
     //! before the decoder existed: a variable selects when the lookup holds
     //! its exact name, whatever its value. The lookup is a fixed list, never
     //! the process environment. Then what a turn's allowance takes from an
-    //! enter (ADR-0007 A1.1), at each of its bounds; a cancel that missed; what the end of an
+    //! enter (ADR-0276 D2), at each of its bounds; a cancel that missed; what the end of an
     //! accept and of a close's parts say; the operations a close leaves alone; and the sends in
     //! flight by descriptor, against a plain list.
     use std::cell::Cell;

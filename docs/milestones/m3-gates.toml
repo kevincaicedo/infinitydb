@@ -30,6 +30,7 @@ comparator = "<="
 unit = "x plain GET p50, same run, equal-size strings"
 tier = "linux-reference-box"
 source = "external:bench-m3-wire jget-1k/get-1k p50 ratio"
+reader = "bench-m3-wire.sh"
 measured_by = "bench-m3-wire.sh (memtier, 3-5 replicates); dev-tier 2026-07-17 blessed-protocol run: 1.2169 (2026-07-16: 1.089)"
 
 [[gate]]
@@ -40,6 +41,7 @@ comparator = "<="
 unit = "x plain GET p50, same run"
 tier = "linux-reference-box"
 source = "external:bench-m3-wire jget-2h/get-2h p50 ratio"
+reader = "bench-m3-wire.sh"
 measured_by = "bench-m3-wire.sh; dev-tier 2026-07-17 blessed-protocol run: 1.2397 (2026-07-16 pre-campaign: 1.066)"
 
 [[gate]]
@@ -50,6 +52,7 @@ comparator = ">="
 unit = "x plain SET ops/s, same box/run config"
 tier = "linux-reference-box"
 source = "external:bench-m3-wire jset-1k/set-1k ops ratio"
+reader = "bench-m3-wire.sh"
 measured_by = "bench-m3-wire.sh; dev-tier 2026-07-17 after ADR-0049 emit region + jset-server L1: blessed-protocol run 0.7252 as measured, 0.6985 excluding one collapsed SET rep — ON THE 0.70 LINE inside the dev box's noise band (trajectory 0.6020 -> 0.6234 -> 0.6556 -> 0.6900 -> ~0.70); parse staging AND server-side pool both exhausted with full attribution (.artifacts/m3/jset-server-20260717/); the reference box owns the verdict; reference box 2026-11-27 at a1a69c9e: 0.6984 FAIL (JSON.SET 1.243 M against SET 1.780 M)"
 
 [[gate]]
@@ -60,6 +63,7 @@ comparator = "<="
 unit = "x serialized bytes, write-once load (scope disclosed per ADR-0046 D3)"
 tier = "linux-reference-box"
 source = "external:bench-m3-rss mixed inf/serialized"
+reader = "bench-m3-rss.sh"
 measured_by = "bench-m3-rss.sh (both engines, DBSIZE+used_memory verified); dev-tier 2026-07-16: 1.025-1.043 (3 replicates)"
 
 [[gate]]
@@ -70,6 +74,7 @@ comparator = "<="
 unit = "x redis-stack incremental RSS, identical load"
 tier = "linux-reference-box"
 source = "external:bench-m3-rss mixed inf/stack"
+reader = "bench-m3-rss.sh"
 measured_by = "bench-m3-rss.sh vs redis/redis-stack-server:7.4.0-v8@sha256:798ab84d...; dev-tier 2026-07-16: 0.375-0.381"
 
 [[gate]]
@@ -80,6 +85,7 @@ comparator = "<="
 unit = "violations (S18 matrix + S24 10k-seed sweep)"
 tier = "linux-reference-box"
 source = "external:crash-matrix + inf-sim m3 sweep"
+reader = "cargo test -p crash-matrix"
 measured_by = "S18 matrix green; S24 sweep 10k seeds, 0 violations (2026-07-16)"
 
 [[gate]]
@@ -90,6 +96,7 @@ comparator = "<="
 unit = "failures (allowlisted deviations excluded, justified per case)"
 tier = "any"
 source = "external:compat json_diff (RESP2 + RESP3)"
+reader = "just compat"
 measured_by = "CI oracle diff (RESP2 + RESP3); the 2026-07-16 capture: 168 executions, 0 failures; each command's full or partial status is the generated matrix's"
 
 [[gate]]
@@ -100,6 +107,7 @@ comparator = "<="
 unit = "% vs the M2.5 baseline artifact, same harness"
 tier = "linux-reference-box"
 source = "external:gate-run m0|m1|m2 vs baseline"
+reader = "sweep.py"
 measured_by = "dev-tier 2026-07-16 tree-vs-tree control: -2.0% pipelined"
 
 [[gate]]
@@ -110,6 +118,7 @@ comparator = "<="
 unit = "violations (S23 oracle, canonical-byte comparison)"
 tier = "any"
 source = "external:inf-sim m3 equivalence sweep"
+reader = "just doc-sweep"
 measured_by = "S23 oracle: 30k checks, 150k documents compared, 0 violations"
 
 [[gate]]
@@ -120,6 +129,7 @@ comparator = ">="
 unit = "h per target (json_parse, idoc_decode, path_program, fuzz_delta_apply), zero crashes"
 tier = "any"
 source = "external:nightly fuzz accumulation (M2.5-S02 runner)"
+reader = "infinity-fuzz-nightly.yml"
 measured_by = "infinity-fuzz-nightly.yml dashboards; OPEN until the live runner accumulates"
 
 [[gate]]
@@ -130,4 +140,5 @@ comparator = "<"
 unit = "% RSS slope per 24 h, zero crashes, tripwires green"
 tier = "linux-reference-box"
 source = "external:soak-m3.sh verdict"
+reader = "soak-unified.sh"
 measured_by = "an external 24 h document-mix soak (ingest + path reads + scalar mutations). Its verdict judges the RSS slope and fails when the server process is gone at the end of the run; it captures the tripwires and does not judge them, so this row's tripwires-green condition is unmeasured"

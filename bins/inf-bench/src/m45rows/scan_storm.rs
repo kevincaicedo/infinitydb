@@ -62,6 +62,7 @@ use crate::gaterun::{CLOCK_TICKS_PER_S, Measurements, ServerGuard, read_proc, sp
 use crate::load::split::{CellSplit, Placement};
 use crate::load::{LoadReport, LoadSpec, run_checked};
 use crate::loop_histogram::{Snapshot, TRIPWIRE_US, WindowReading, window_reading};
+use crate::node::NodeFile;
 use crate::resp::{connect, encode_command, reply_len, request_bounded};
 
 /// The node's cells.
@@ -918,7 +919,7 @@ fn hold_mirrors(port: u16) -> Result<(), String> {
 /// A fresh node of `CELLS` cells under `root`, serving before its first
 /// write, its foreground namespace filled, with its cells' scrape
 /// connections: every node the row and the canary arms start.
-fn node_up(bin: &str, root: &str, tag: &str) -> Result<(ServerGuard, LoopScraper), String> {
+fn node_up(bin: &NodeFile, root: &str, tag: &str) -> Result<(ServerGuard, LoopScraper), String> {
     let dir = format!("{root}/scan-storm-{}-{tag}", std::process::id());
     std::fs::create_dir_all(&dir).map_err(|e| format!("{dir}: {e}"))?;
     let guard = spawn_serving(bin, CELLS, &["--data-dir", &dir])?;
@@ -1304,7 +1305,7 @@ fn deviation_line(who: &str, read: &LegRead) -> String {
 /// lines go through `Lines`, printed as each is made, so an arm that fails
 /// leaves every line before it shown beside its `NO VERDICT`.
 pub(crate) fn cmd_scan_storm(args: &[String]) -> u8 {
-    let mut kept = Measurements::new();
+    let mut kept = Measurements::owing(crate::gates::Reader::ALL);
     let mut lines = Lines(&mut kept);
     canary(args, &mut lines).unwrap_or_else(|why| {
         lines.note(format!("NO VERDICT: {why}"));
@@ -1335,11 +1336,14 @@ fn canary(args: &[String], lines: &mut Lines) -> Result<u8, String> {
         return Err(format!("--drains is 1 to {DRAINS_MAX}"));
     }
     let root = flags.str_or("data-root", &std::env::temp_dir().to_string_lossy());
-    let (base, candidate) = (flags.require("base")?, flags.require("candidate")?);
+    let base = NodeFile::of(&flags, flags.require("base")?)?;
+    let candidate = NodeFile::of(&flags, flags.require("candidate")?)?;
+    lines.note(format!("base node: {}", base.label()));
+    lines.note(format!("node: {}", candidate.label()));
     let run = |side| {
         let bin = match side {
-            Side::Base => base,
-            Side::Candidate => candidate,
+            Side::Base => &base,
+            Side::Candidate => &candidate,
         };
         arm(bin, &root, side, leg, drains)
     };
@@ -1383,7 +1387,7 @@ impl Side {
 
 /// One node, one leg at its canary size, at the canary rate; the base's
 /// mirrors held.
-fn arm(bin: &str, root: &str, side: Side, leg: Leg, drains: usize) -> Result<LegRead, String> {
+fn arm(bin: &NodeFile, root: &str, side: Side, leg: Leg, drains: usize) -> Result<LegRead, String> {
     let (guard, mut scraper) = node_up(bin, root, side.name())?;
     if side == Side::Base {
         hold_mirrors(guard.port)?;
@@ -1522,7 +1526,7 @@ impl Lines<'_> {
 /// verdict's number, `s14_scan_storm_p999_us_max`, the most any cell read in
 /// a gated leg, is printed at each session's end and the row's.
 pub(super) fn scan_storm_row(
-    infinityd: &str,
+    infinityd: &NodeFile,
     data_root: &str,
     m: &mut Measurements,
     tier: Tier,
@@ -1553,7 +1557,7 @@ pub(super) fn scan_storm_row(
 /// env-check's drift probes read again at its end.
 fn run_session(
     session: usize,
-    (infinityd, data_root): (&str, &str),
+    (infinityd, data_root): (&NodeFile, &str),
     tier: Tier,
     lines: &mut Lines,
     worst: &mut u64,
@@ -1914,7 +1918,7 @@ mod tests {
     /// A canary over two arms already read: every line it printed, in order,
     /// and its exit.
     fn canary_of(leg: Leg, base: &LegRead, candidate: &LegRead) -> (Vec<String>, u8) {
-        let mut m = Measurements::new();
+        let mut m = Measurements::owing(crate::gates::Reader::ALL);
         let run = |side| match side {
             Side::Base => Ok(base.clone()),
             Side::Candidate => Ok(candidate.clone()),
@@ -1972,7 +1976,7 @@ mod tests {
         let judged = |legs: u64, samples: u64| {
             let mut leg = live(0);
             leg.cells[0] = cell(&[(300, samples)], legs, 0);
-            let mut m = Measurements::new();
+            let mut m = Measurements::owing(crate::gates::Reader::ALL);
             judge_leg((0, Tier::Dev), Leg::Live, &leg, &mut Lines(&mut m), &mut 0);
             m.failures().to_vec()
         };
@@ -2008,7 +2012,7 @@ mod tests {
 
     /// A session's failures of one leg, in the order it printed them.
     fn session_fails(leg: Leg, read: &LegRead) -> Vec<String> {
-        let mut m = Measurements::new();
+        let mut m = Measurements::owing(crate::gates::Reader::ALL);
         judge_leg((0, Tier::Dev), leg, read, &mut Lines(&mut m), &mut 0);
         m.failures().to_vec()
     }
@@ -2127,7 +2131,7 @@ mod tests {
     /// which `cmd_scan_storm` prints beside `NO VERDICT`.
     #[test]
     fn a_failed_candidate_arm_leaves_the_base_lines() {
-        let mut m = Measurements::new();
+        let mut m = Measurements::owing(crate::gates::Reader::ALL);
         let run = |side| match side {
             Side::Base => Ok(live(0)),
             Side::Candidate => Err("the candidate's node hung".to_string()),
@@ -2252,7 +2256,7 @@ mod tests {
     fn a_red_beside_an_invalid_stands() {
         let behind = LoadReport { offered: 1_000, sent: 940, ..LoadReport::default() };
         let judged = |read: &LegRead| {
-            let mut m = Measurements::new();
+            let mut m = Measurements::owing(crate::gates::Reader::ALL);
             judge_leg((0, Tier::Dev), Leg::Live, read, &mut Lines(&mut m), &mut 0);
             m.failures().to_vec()
         };
@@ -2303,7 +2307,7 @@ mod tests {
             leg
         };
         let judged = |controls: &[LegRead]| {
-            let mut m = Measurements::new();
+            let mut m = Measurements::owing(crate::gates::Reader::ALL);
             spread(2, controls, &mut Lines(&mut m));
             (m.notes.clone(), m.failures().to_vec())
         };

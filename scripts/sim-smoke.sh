@@ -108,6 +108,10 @@ rows=(
   "m0-capacity --close-leg queue-small-pool --verify-determinism"
   "m1-cache"
   "m2-durable"
+  # The barrier each seed's log class sends is the slow one: an even seed's flush, an odd
+  # one's write-through.
+  "m2-slow-barrier"
+  "m2-slow-barrier --seed 0x1"
   "m2-clean-stop"
   "m2-device-budget"
   "m2-mode-transition"
@@ -128,6 +132,7 @@ rows=(
   "m2-ckpt-refused"
   "m2-recycle"
   "m2-combined"
+  "m2-combined-slow-barrier"
   "m2-ns-create-window"
   "m2-ns-drop-window"
   "m2-ns-ddl-race"
@@ -215,6 +220,9 @@ rows=(
   # crossing leg reads its cell's block expired and unreaped, serves none of it
   # and reaps it.
   "m45-ql-ttl --verify-determinism"
+  # Index DDL while faults strike at random: each refusal needs a strike in its own
+  # span, and with the faults off each tree is what its cell's documents derive.
+  "m45-ambient --verify-determinism"
   "m45-sidecar"
   # The pressure storm on a ring past the seal marks' reach at one page: their
   # stride is two pages, so a seal step may overrun its slice by one stride.

@@ -178,7 +178,8 @@ pub static DECLARED: &[Declared] = &[
         "sections + field vocabulary present; every name appears once per reply — `# Memory` and \
              `# Keyspace` are the node fold (`memory_scope`/`keyspace_scope`, the attribution \
              family under `used_memory_*`, `used_memory_pool` = the figure `maxmemory` compares \
-             against (ADR-0068 A2), the process-wide `process_rss`; `# Keyspace` lags a peer's \
+             against (ADR-0068 A2), the process-wide `process_rss`, the tiered budgets' sum \
+             against this process's memory under `tiering_budget_*`; `# Keyspace` lags a peer's \
              publish by ≤ one period, `DBSIZE` is exact), `# Stats` carries `expiry_debt_ms` (the \
              worst wheel debt across every store) and two pub/sub sums, the same fold under \
              `pubsub_sums_scope`, and the node's `stderr_lines_unwritten` (lines said and not \
@@ -1169,13 +1170,19 @@ pub fn render() -> String {
     push("");
     push("Durable namespaces under log-staging pressure **pace** (the reply is");
     push("delayed while the command stays suspended) instead of erroring — every");
-    push("path, local and fabric-routed (ADR-0083 D1). Redis has no equivalent");
+    push("path, local and fabric-routed (ADR-0083 D1). That wait has no bound yet while");
+    push("other writes keep the buffer full ([deployment](deployment.md), *Durable writes");
+    push("that outrun the disk*). Redis has no equivalent");
     push("surface (no durable log). Mainstream Redis clients do not auto-retry");
     push("`-BUSY`, which is why refusal is not the design response to pressure;");
     push("the remaining typed `-BUSY` emitters are the document exact late");
     push("admission and the tiered cold-read queue cap, both counted");
     push("(`log_admission_busy`) and expected ≈ 0 — a climbing rate is a finding,");
-    push("not designed behaviour. One more is a tiered command's: when other clients");
+    push("not designed behaviour. The first of them judges an edit in place too: a");
+    push("`JSON.NUMINCRBY`, `JSON.NUMMULTBY` or `JSON.TOGGLE` of a document whose image");
+    push("is within some 300 bytes of the staging bound below (1,500 under the longest");
+    push("key, and four more for each byte of its path) can answer it while other writes");
+    push("wait in the buffer. One more is a tiered command's: when other clients");
     push("or compaction move its key's record inside every wait of it, past 32 restarts");
     push("it answers `BUSY the key kept changing under this command's cold reads —");
     push("retry`, with nothing of that key changed. More than 32 clients that rewrite");
@@ -1191,7 +1198,8 @@ pub fn render() -> String {
     push("`--frames-in-flight 3 --log-staging-mib 2` arm, ADR-0087 D1). It is judged per");
     push("command, by a conservative estimate of all the command logs: a `SET` is refused");
     push("from about 190 bytes plus twice the key under it, and an `MSET` by its pairs");
-    push("together, though each would fit (a document by its exact record). A tiered");
+    push("together, though each would fit (a document by its exact record and an expiry's,");
+    push("which it need not have). A tiered");
     push("namespace judges pair by pair, each by its record and 40 bytes. The bound is below the");
     push("16 MiB − 1 record-format cap memory namespaces honour in full; tiered");
     push("namespaces route values at or above `BLOB-THRESHOLD` out of line, where the");
@@ -1229,17 +1237,25 @@ pub fn render() -> String {
     push("lost belongs in an `FSYNC always` namespace.");
     push("");
     push("A killed process loses the `everysec` records that are still in its memory, the");
-    push("**process-crash** exposure. Under the frame-fill policy (M4.5-S39a, ADR-0089;");
-    push("on by default at `--fill-window-us 1000` since the third amendment of");
-    push("2026-08-22 — the rerun at the shipping K = 1 / 4 MiB; 0 turns it off) a");
-    push("barrier-less frame on an aligned segment may hold un-sealed for up to the");
-    push("window before it reaches the device, so the exposure is about 1 ms of writes");
-    push("per cell and the log write in flight, where Redis's AOF buffer reaches the page");
-    push("cache every event loop. It is longer while a frame waits for something else:");
+    push("**process-crash** exposure. Under the frame-fill policy (ADR-0277; on by default");
+    push("at `--fill-window-us 1000`, 0 turns it off) a frame that nothing waits for may");
+    push("hold un-sealed for up to the window before it is written, on either barrier");
+    push("class, so the exposure is about 1 ms of writes per cell and the log write in");
+    push("flight, where Redis's AOF buffer reaches the page cache every event loop. A cell");
+    push("with nothing else to do wakes on a whole millisecond, so there it is under 2 ms.");
+    push("It is longer while a frame waits for something else:");
     push("for the log writes in flight before a flush or a new segment, or for the");
     push("flushes of large values written beside it, which on a slow disk can take");
     push("seconds. The fill window adds at most its own length to the power-loss window;");
     push("`always` acks are never held (their frames carry the barrier the ack waits on).");
+    push("");
+    push("That one log write can hold much. A cell on the FLUSH class has one out at a time,");
+    push("three on the FUA class. While they last, `everysec` writes are answered and wait in");
+    push("the next staging buffer, and then go out as one frame. So where the disk or a busy");
+    push("machine is slow to take a write, a kill can lose all that a cell answered since the");
+    push("last one that ended: at most the buffers it has, two of `--log-staging-mib` on the");
+    push("FLUSH class and four on the FUA class, 4 MiB each by default. No limit in time");
+    push("stands beside that yet (ADR-0263 D2 is not built). `always` loses no acked write.");
     push("");
     push("On the FLUSH class (a device the probe ruled `flush`, or `--device-probe off`");
     push("with no model) a due barrier frame on a packed segment may wait, bounded, for");

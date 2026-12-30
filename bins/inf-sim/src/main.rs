@@ -323,8 +323,13 @@ fn main() {
     // on one node; its own runner — power cuts, the composed oracles, the
     // sweep mode). `--plant` does not apply (its planted bugs are source
     // mutations, per the S14 demonstrations).
-    if scenario_name == "m2-combined" {
-        run_m2_combined(seed, determinism, sweep.as_ref());
+    let combined: Option<fn(u64) -> CombinedScenario> = match scenario_name.as_str() {
+        "m2-combined" => Some(CombinedScenario::m2_combined),
+        "m2-combined-slow-barrier" => Some(CombinedScenario::m2_combined_slow_barrier),
+        _ => None,
+    };
+    if let Some(shape) = combined {
+        run_combined(&scenario_name, shape, seed, determinism, sweep.as_ref());
         return;
     }
     // The M4-S04 steel-thread scenario (tiered lifecycle + cold reads
@@ -546,7 +551,10 @@ fn main() {
         std::process::exit(exit.code());
     }
     // `INF.QL` under writes, index DDL and expiry: a shadow of each cell's applied writes.
-    if matches!(scenario_name.as_str(), "m45-ql-storm" | "m45-ql-ddl" | "m45-ql-ttl") {
+    if matches!(
+        scenario_name.as_str(),
+        "m45-ql-storm" | "m45-ql-ddl" | "m45-ql-ttl" | "m45-ambient"
+    ) {
         let cells = overrides.iter().find(|(flag, _)| flag == "--cells");
         let cells = cells.map(|(_, value)| checked_cells(*value));
         let sweep = sweep.as_ref();
@@ -996,9 +1004,10 @@ fn main() {
                 "inf-sim: scenario m4-ns-lifetimes ({:?} leg) seed {seed:#x}: {} cells, {} \
                  commands, {} steps, {} CREATEs accepted, {} refused while a grant was Retiring, \
                  {} at the limit, at most {} ns directories holding open files under a shard ({} \
-                 under cell 0's at the limit), drops across held extent I/O {}, cold reads {}, \
-                 peer rounds {}, failed unlinks {} ({} while every attempt failed), drops with \
-                 jobs held {}, {} churn cycles, {} disconnects, refused leg \
+                 under cell 0's at the limit), drops across held extent I/O {}, {} cold reads \
+                 held across a drop, drops across held peer rounds {}, failed unlinks {} ({} \
+                 while every attempt failed), drops with jobs held {}, {} churn cycles, {} \
+                 disconnects, refused leg \
                  {}, tombstones {} settled and {} after the rollback, at most {} tier-file \
                  unlinks a step, {} dropped namespaces read at the window, {} retries judged, \
                  {} failed creates, {} disk-full refusals at the sim disk's bytes, windows of {} \
@@ -1402,6 +1411,7 @@ impl DurableKind {
                 return Some(DurableKind::EpochMarks(leg));
             }
             ("m2-durable", None) => DurableScenario::m2_durable,
+            ("m2-slow-barrier", None) => DurableScenario::m2_slow_barrier,
             ("m2-clean-stop", None) => DurableScenario::m2_clean_stop,
             ("m2-device-budget", None) => DurableScenario::m2_device_budget,
             ("m2-mode-transition", None) => DurableScenario::m2_mode_transition,
@@ -1671,15 +1681,19 @@ fn run_durable(
 /// the shared durable runner (per-seed results + a manifest,
 /// `violations=0` gate);
 /// any failing seed replays byte-identically via `--seed`.
-fn run_m2_combined(seed: u64, determinism: Verify, sweep: Option<&Sweep>) {
-    let run_one = |seed: u64| -> inf_sim::CombinedReport {
-        run_combined_scenario(&CombinedScenario::m2_combined(seed))
-    };
+fn run_combined(
+    scenario_name: &str,
+    shape: fn(u64) -> CombinedScenario,
+    seed: u64,
+    determinism: Verify,
+    sweep: Option<&Sweep>,
+) {
+    let run_one = |seed: u64| -> inf_sim::CombinedReport { run_combined_scenario(&shape(seed)) };
 
     let Some(sweep) = sweep else {
         let exit = driver::run_single(seed, determinism, run_one, |report| {
             println!(
-                "inf-sim: scenario m2-combined seed {seed:#x}: {} commands, {} steps, {} keys \
+                "inf-sim: scenario {scenario_name} seed {seed:#x}: {} commands, {} steps, {} keys \
                  audited, {} memory keys audited, {} required ops, {} allowed-lost, {} published, \
                  {} delivered, stall-max-always {} ms, trace {} bytes, hash {:#018x}",
                 report.commands_done,
@@ -1707,7 +1721,7 @@ fn run_m2_combined(seed: u64, determinism: Verify, sweep: Option<&Sweep>) {
         std::process::exit(exit.code());
     };
 
-    std::process::exit(driver::run_sweep("m2-combined", sweep, CombinedFold, run_one).code());
+    std::process::exit(driver::run_sweep(scenario_name, sweep, CombinedFold, run_one).code());
 }
 
 /// `m4-tiered`'s shard: demotion, cold reads, blobs, refusals and both
@@ -2345,6 +2359,7 @@ struct DurableFold {
     // Transition coverage (ADR-0086 D4 as amended): packed tails reopened
     // under a `Direct` rotor at the `m2-mode-transition` restart.
     reopened_packed_tails: u64,
+    packed_ends_aligned: u64,
     // Recycling coverage (ADR-0090 D5): segments recycled, pool misses +
     // fallbacks, rotations, and residue the reboots proved.
     recycled: u64,
@@ -2444,6 +2459,7 @@ impl DurableFold {
         self.waits_pace += report.frame_waits_pace;
         self.stall_max_us = self.stall_max_us.max(report.write_stall_max_us);
         self.reopened_packed_tails += report.reopened_packed_tails;
+        self.packed_ends_aligned += report.packed_ends_aligned;
     }
 
     /// Recycling, the pool wait and the lift regime.
@@ -2500,6 +2516,7 @@ impl DurableFold {
             waits_pace,
             stall_max_us,
             reopened_packed_tails,
+            packed_ends_aligned,
             ckpt_downgrades,
             bound_splits,
             waits_fill,
@@ -2522,7 +2539,8 @@ impl DurableFold {
              deferrals:{budget_deferrals} unattainable:{budget_unattainable} \
              ckpt_block_wait_ns_max:{block_wait_ns_max} waits_pace:{waits_pace} \
              write_stall_max_us:{stall_max_us}], \
-             reopened_packed_tails:{reopened_packed_tails} ckpt_downgrades:{ckpt_downgrades} \
+             reopened_packed_tails:{reopened_packed_tails} \
+             packed_ends_aligned:{packed_ends_aligned} ckpt_downgrades:{ckpt_downgrades} \
              bound_splits:{bound_splits} waits_fill:{waits_fill} waits_group:{waits_group}, log \
              oracles \
              [idle_tick_violations:{idle_tick_violations} \
@@ -2593,6 +2611,7 @@ impl DurableFold {
             waits_pace,
             stall_max_us,
             reopened_packed_tails,
+            packed_ends_aligned,
             ckpt_downgrades,
             bound_splits,
             waits_fill,
@@ -2615,7 +2634,8 @@ impl DurableFold {
              budget_deferrals={budget_deferrals} budget_unattainable={budget_unattainable} \
              ckpt_block_wait_ns_max={block_wait_ns_max} \
              waits_pace={waits_pace} write_stall_max_us={stall_max_us} \
-             reopened_packed_tails={reopened_packed_tails} ckpt_downgrades={ckpt_downgrades} \
+             reopened_packed_tails={reopened_packed_tails} \
+             packed_ends_aligned={packed_ends_aligned} ckpt_downgrades={ckpt_downgrades} \
              ckpt_bound_splits={bound_splits} waits_fill={waits_fill} waits_group={waits_group} \
              idle_tick_violations={idle_tick_violations} frames_awaiting_max={frames_awaiting_max} \
              fsync_entries_max={fsync_entries_max} \
@@ -2674,7 +2694,7 @@ impl DurableFold {
     }
 }
 
-/// `m2-combined`'s shard counts nothing beyond the driver's: its published
+/// The combined runner's shard counts nothing beyond the driver's: its published
 /// and delivered counts ride the `sim_seconds=` line.
 struct CombinedFold;
 

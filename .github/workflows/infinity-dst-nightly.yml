@@ -2,8 +2,10 @@
 #
 # Every night: (1) 12k m2-durable + 4k m2-combined seeds sweep on the
 # stall device (device-stall service time makes the group-commit / everysec
-# pathologies sim-visible), and m2-durable's 12k seeds run m45-ddl-cut (the
-# INF.IDX programs' power cuts), (2) the curated seed corpus replays at full size,
+# pathologies sim-visible), 3k of m2-durable's seeds on a device whose log
+# barrier outlasts a turn (m2-slow-barrier) and 3k of m2-combined's on the
+# same device (m2-combined-slow-barrier), and m2-durable's 12k seeds run
+# m45-ddl-cut (the INF.IDX programs' power cuts), (2) the curated seed corpus replays at full size,
 # (3) a fleet of fresh m0/m1/boot-storm seeds (derived from the run id —
 # recorded in the log, replayable verbatim) runs with determinism
 # verification, (4) seeded 48 h virtual-time expiry campaigns push the
@@ -229,6 +231,55 @@ jobs:
             --title "DST nightly index equivalence failure ($(date -u +%F), run ${{ github.run_id }})" \
             --body "$body"
 
+  ambient-sweep:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    # The index commands while the fault points on their paths strike at random,
+    # 2,000 seeds of m45-ambient, every seed twice, in two shards at once, each
+    # large enough to judge a point under each of its commands: 11 minutes a
+    # shard on the dev box, so 22 on a runner of 2 vCPUs at half its speed,
+    # beside the build.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.95.0
+      - name: build (release)
+        run: cargo build --release -p inf-sim --features dst --bin inf-sim
+      - name: ambient sweep (2,000 seeds, as `just ambient-sweep` runs them)
+        env:
+          INF_SWEEP_SHARDS: "2"
+        run: |
+          # The step's exit is the sweep's verdict: pipefail reads it through tee.
+          base=$(( ${{ github.run_id }} % 0xFFFFFFFF ))
+          echo "ambient sweep seed base: $base (run id ${{ github.run_id }})" | tee -a /tmp/ambient-sweep.log
+          ./scripts/run-sweep.sh m45-ambient 2000 "$base" 2>&1 | tee -a /tmp/ambient-sweep.log
+
+      - name: upload the ambient sweep log
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ambient-sweep-log
+          path: /tmp/ambient-sweep.log
+          if-no-files-found: ignore
+
+      - name: file the failure issue (seed = complete repro)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          body="Nightly ambient fault sweep failed on commit ${{ github.sha }} (run ${{ github.run_id }}).
+
+          Each failing seed's VIOLATION line is in the job log and this run's \`ambient-sweep-log\` artifact.
+          Repro: \`cargo run --release -p inf-sim --features dst --bin inf-sim -- --scenario m45-ambient --seed <seed> --verify-determinism\`
+          Contract: the fix lands WITH the seed appended to \`bins/inf-sim/seeds/corpus.txt\`."
+          gh issue create \
+            --title "DST nightly ambient fault failure ($(date -u +%F), run ${{ github.run_id }})" \
+            --body "$body"
+
   fleet:
     runs-on: ubuntu-24.04
     permissions:
@@ -256,7 +307,7 @@ jobs:
           # wider sharding offsets it. Determinism-verified per seed: a sweep
           # runs each seed twice, and a seed whose runs differ in trace hash,
           # state hash, verdict or readings is a violation its manifest counts,
-          # so the manifest check below reads it red. Each of the four sweeps
+          # so the manifest check below reads it red. Each sweep of this job
           # twins the same way. Any failing seed replays via --seed.
           for i in 0 1 2 3 4 5 6 7; do
             ./target/release/inf-sim --scenario m2-durable --sweep 12000 --seed "$base" \
@@ -271,7 +322,21 @@ jobs:
               fail=1
             }
           done
-          # The same seeds then run m45-ddl-cut, as `just durable-sweep` does:
+          # The first 3,000 of them on the slow barrier, as `just durable-sweep`
+          # runs it.
+          for i in 0 1 2 3 4 5 6 7; do
+            ./target/release/inf-sim --scenario m2-slow-barrier --sweep 3000 --seed "$base" \
+              --shard "$i/8" --out /tmp/slow-barrier-sweep >> /tmp/fleet.log 2>&1 &
+          done
+          wait
+          for i in 0 1 2 3 4 5 6 7; do
+            grep -q " violations=0 " /tmp/slow-barrier-sweep/manifest-shard-$i.txt || {
+              echo "slow-barrier sweep shard $i has violations" | tee -a /tmp/fleet.log
+              grep VIOLATION /tmp/slow-barrier-sweep/results-shard-$i.txt | head -5 >> /tmp/failures.txt || true
+              fail=1
+            }
+          done
+          # m2-durable's seeds then run m45-ddl-cut, as `just durable-sweep` does:
           # INF.IDX's programs cut at a stage each seed draws, the boot judged
           # by a lifecycle model (ADR-0216 D3 to D8). Its manifest discloses
           # where each drawn cut landed; a shard whose point never landed in
@@ -329,6 +394,20 @@ jobs:
             grep -q " violations=0 " /tmp/combined-sweep/manifest-shard-$i.txt || {
               echo "combined sweep shard $i has violations" | tee -a /tmp/fleet.log
               grep VIOLATION /tmp/combined-sweep/results-shard-$i.txt | head -5 >> /tmp/failures.txt || true
+              fail=1
+            }
+          done
+          # The first 3,000 of them on the slow barrier, as `just durable-sweep`
+          # runs it.
+          for i in 0 1 2 3 4 5 6 7; do
+            ./target/release/inf-sim --scenario m2-combined-slow-barrier --sweep 3000 --seed "$base" \
+              --shard "$i/8" --out /tmp/combined-slow-sweep >> /tmp/fleet.log 2>&1 &
+          done
+          wait
+          for i in 0 1 2 3 4 5 6 7; do
+            grep -q " violations=0 " /tmp/combined-slow-sweep/manifest-shard-$i.txt || {
+              echo "combined slow-barrier sweep shard $i has violations" | tee -a /tmp/fleet.log
+              grep VIOLATION /tmp/combined-slow-sweep/results-shard-$i.txt | head -5 >> /tmp/failures.txt || true
               fail=1
             }
           done

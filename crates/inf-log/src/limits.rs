@@ -32,6 +32,11 @@ pub const FRAME_QUEUE: Cap = Cap::entries::<REORDER_WINDOW_FRAMES>("frame-queue"
 /// covers it; its acks waited for the front anyway.
 pub const WRITE_THROUGH_WINDOW_ENTRIES: u32 = REORDER_WINDOW_FRAMES;
 
+/// Segment files one cell's rotor holds open: the active one and the one made
+/// ahead of it. Owner: `SegmentRotor`, whose fields are these two; a sealed
+/// segment keeps none. Crossing: none, a type.
+pub const ROTOR_FILES: u32 = 2;
+
 /// Directory handles one cell's boot barriers hold: the log, checkpoint and
 /// shard directories and the shard's parent (when it exists), each fsynced
 /// through the driver as a boot barrier. Owner: `BootDirs`, whose fields are

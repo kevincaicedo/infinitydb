@@ -22,6 +22,7 @@ mod clients;
 mod config;
 mod control;
 mod data_dir_lock;
+mod descriptors;
 mod durable;
 mod exec;
 pub mod fault;
@@ -118,6 +119,7 @@ pub use inf_log::fs::sim::{DeviceFault, SimDisk, SimDiskConfig, StallConfig};
 // Durable-config vocabulary re-exported for the assembly tier: bins name
 // `inf-server` only (dep-DAG), and `DurableConfig`'s fields are these
 // types — an assembly cannot fill one without naming them.
+pub use descriptors::boot_descriptors;
 pub use inf_log::{
     CkptConfig, DEFAULT_FUA_MAX_FRAME_BYTES, DEFAULT_MAX_FRAME_LEN, DEFAULT_RECYCLE_SLOTS,
     DEFAULT_SEGMENT_BYTES, FRAME_ALIGN, FramesInFlight, LogGeometry, LogGeometryError,

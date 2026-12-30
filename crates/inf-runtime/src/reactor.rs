@@ -343,7 +343,7 @@ pub struct CellLoop<D: BackendDriver, C: Clock> {
     completions: Vec<Completion>,
     iter_hist_us: LogHistogram,
     spin_left: u32,
-    /// SQE-carrying enters only (ADR-0007) — the L3 ratio denominator.
+    /// SQE-carrying enters only (ADR-0276 D1) — the L3 ratio denominator.
     submits: u64,
     /// Every driver enter (incl. zero-SQE harvests) — `cqes_per_reap`.
     enters_total: u64,
@@ -419,10 +419,10 @@ impl<D: BackendDriver, C: Clock> CellLoop<D, C> {
         #[cfg(not(feature = "no-tripwires"))]
         {
             let stats = self.driver.submit_stats();
-            // ADR-0007: zero-SQE enters (DEFER_TASKRUN harvesting during
+            // ADR-0276 D1: zero-SQE enters (DEFER_TASKRUN harvesting during
             // spin) are reaping, not submission — they don't enter the L3
             // batching ratio, and neither do the entries of a submitting
-            // turn made only to reap (ADR-0007 A1.2). All enters still feed
+            // turn made only to reap (ADR-0276 D1). All enters still feed
             // `cqes_per_reap`.
             if stats.sqes > 0 {
                 // Canary: a submitting turn's harvests count as submits.

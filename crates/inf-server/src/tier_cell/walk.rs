@@ -57,7 +57,8 @@ pub(crate) struct RetireGauges {
 }
 
 /// What keeps a cell's tiered half from quiescence, each a count: flush
-/// rounds out, cold reads queued or in flight, extent readers' holds,
+/// rounds out, cold reads queued or in flight, the holds of extent readers
+/// and of an attach's directory syncs,
 /// extent fences the commit ledger has not settled, and dropped owners
 /// whose drop is not yet durable. A harness opens a retirement window only
 /// where every count is zero.

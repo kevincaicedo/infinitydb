@@ -505,7 +505,7 @@ From 6.13 a kernel finishes at most 20 pieces of deferred work in such an
 enter, however many connections are ready. So after its own enter a turn enters
 again, submitting nothing, while the last enter completed 20 or more requests of
 earlier turns and the ring's `IORING_SQ_TASKRUN` flag says that work is left.
-The turn stops at 512 such completions, at 2 KiB received, or when the kernel
+The turn stops at 512 such completions, at 1 KiB received, or when the kernel
 has no receive buffer left (`HARVEST_COMPLETIONS_MAX`, `HARVEST_BYTES_MAX`). The
 kernel keeps the rest, in order, for the next turn. An older kernel finishes
 everything in the turn's own enter.
@@ -636,6 +636,13 @@ wait on durability and their admission may pause), pub/sub, namespace
 changes, checkpoint requests, and, on a node with more than one cell,
 whole-keyspace commands such as `SCAN` and `DBSIZE`.
 
+An owner runs its part of a statement, of an index or namespace change, of a
+node setting and of a checkpoint request as it reads it, ahead of the commands
+its apply pump or a lane still holds. So the pump dispatches one of these only
+when every command its connection sent to another cell in a durable namespace is
+answered: it never passes one of them. Commands in a memory namespace or a
+numbered database wait nowhere at their owner, and hold nothing back.
+
 ### A durable SET
 
 Take `SET k v` on a connection bound to a namespace created with
@@ -713,6 +720,16 @@ lane whose command waited for the device goes to the back of the line when
 another waits. An owner holds at most 128 lanes of one origin that an `APPEND`
 or a `SETRANGE` opened; the next such write answers `-TRYAGAIN too many blob
 writes wait at this key's cell`, with nothing changed.
+
+A `SET` that asks nothing (no `NX`, `XX` or `GET`) leaves too, where its key's
+record is cold: it reads the record's head in a lane, and the pump goes on. It
+leaves while fewer than 16 lanes of the cell are open, so a task is free for it,
+and while fewer than 8 of them, or than the reads the cell's cold queue has in
+flight at most (`COLD-READ-QD`), were opened so: extents keep half of the tasks.
+Else it reads on its pump, which holds what stands behind it. The write looks at
+its key again in the step it takes effect in, so it displaces the record that
+stands then; one that waits for staging room keeps the place of the cold record
+it read and asks only whether it still stands.
 
 A command in a lane keeps its credit until its reply, so the origin holds some
 back. A blob write its arguments show goes at most 128 at a time toward one
@@ -1032,8 +1049,9 @@ When staging is full, durable writes wait for space instead of failing
 never fit one staging buffer, less the frame header and trailer, is refused
 up front with the non-retryable `ERR write exceeds durable log staging
 capacity`. Admission uses a conservative estimate of the record's size; a
-JSON write is checked against its exact encoded size when it executes, and
-gets `ERR document too large for durable log staging`.
+JSON write is checked against its exact encoded size when it executes, with
+the record of an expiry it need not have, and gets `ERR document too large for
+durable log staging`.
 
 ### Group commit and the durable watermark
 
@@ -1097,13 +1115,15 @@ probes again. With `--device-probe off` and no file, the node uses the FLUSH
 class and runs without a device model. `inf probe-device` runs the same probe
 by hand.
 
-Two further policies trade a very small delay for much bigger batches. On
-an `O_DIRECT` segment, a frame with no barrier due may stay open for up to
-1 ms or until it holds 16 KiB (`--fill-window-us`, `--fill-target-kib`);
-this never delays an `always` acknowledgment. And on the FLUSH class, a
+Two further policies trade a very small delay for much bigger batches. A
+frame that no client waits for may stay open for up to 1 ms, or until it
+holds 64 KiB on an `O_DIRECT` segment and 256 KiB on a buffered one
+(`--fill-window-us`, `--fill-target-kib`); this never delays an `always`
+acknowledgment. And on the FLUSH class, a
 frame with a barrier due may wait up to 250 µs for the next round of writes
 from the clients it just acknowledged (`--flush-group-window-us`), so one
-barrier covers more of them.
+barrier covers more of them. A parked cell wakes for either on the next whole
+millisecond after it, so there each takes up to 1 ms more.
 
 These two are policy holds. A frame is also held for correctness: while a
 due barrier cannot be issued behind frames still in flight, while the
@@ -1156,9 +1176,10 @@ Without checkpoints, recovery would replay the whole log. A checkpoint lets
 recovery load a snapshot and replay only the log after it.
 
 A checkpoint is fuzzy and taken by the owning cell, in MAINTAIN slices under
-the checkpoint budget. There is no `fork()` and no stop-the-world pause: a
-slice ends by the bytes it staged, or by the entries it visited where it had
-none to stage for them.
+the checkpoint budget. There is no `fork()`: a slice ends by the bytes it
+staged, or by the entries it visited where it had none to stage for them. One
+step is not bounded yet: a landing drops a tiered table's map of moved records
+at once ([what it costs](deployment.md#memory-that-compaction-of-a-tiered-namespace-takes)).
 First the cell stages a checkpoint-begin marker in the log; the marker's LSN
 is where replay will start. Then the cell walks its stores, writing records
 into CRC-protected sections of a `ckpt-NNNNNN.ick.new` file with ordinary log
@@ -1271,7 +1292,9 @@ read-only boundary is never changed; updating it writes a new copy at the
 tail. That rule is enforced by the API (a mutable view below the boundary is
 refused) because an in-place write there would silently diverge from a copy
 already on disk. RAM pages are released only below the flushed watermark,
-also enforced by the API. The RAM part is a fixed ring of reserved virtual
+also enforced by the API, and only once the RAM part comes within a slice of
+`MEM-BUDGET`, a write waits for room or the disk is pressed: a flushed record
+the budget still holds is read from RAM. The RAM part is a fixed ring of reserved virtual
 memory whose pages are committed and released as the watermarks move.
 
 The index has the same shape as the memory index; its 48-bit field holds a
@@ -1594,7 +1617,7 @@ background I/O is not budgeted and checkpoints are paced at a fixed rate.
 | Connections per cell | `maxclients / cells` (10,000 node-wide) | `-ERR max number of clients reached`, close |
 | Accept file descriptors | the process limit | accept pauses until a close frees a descriptor, retry timer 100 ms |
 | Network buffers per cell | 4,096 × 4 KiB | receive pauses until buffers return |
-| Completions one iteration takes (io_uring, kernel 6.13 and later) | the enter that reaches 512 of earlier iterations' requests, or 2 KiB received, is the last | the kernel keeps the rest, in order, for the next iteration |
+| Completions one iteration takes (io_uring, kernel 6.13 and later) | the enter that reaches 512 of earlier iterations' requests, or 1 KiB received, is the last | the kernel keeps the rest, in order, for the next iteration |
 | Bulk string / request / arguments | 16 MiB / 16 MiB + 64 KiB / 1,024 | protocol error, connection closed |
 | Key / inline value | 255 B / 16 MiB − 1 | typed error |
 | Queue per connection | 1,024 entries, 37,408 B reserved at the accept, of which an idle connection keeps one page resident; parsing stops at 1 MiB of command bytes, so 1 MiB plus one request (resume at 64 and 64 KiB) | stop parsing and receiving; TCP pushes back |

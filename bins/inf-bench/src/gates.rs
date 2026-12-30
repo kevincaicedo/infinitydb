@@ -3,7 +3,11 @@
 //! No TOML dependency: the format is fixed and a real parser would be the
 //! only consumer of the crate.
 
-#[derive(Clone, Debug, Default)]
+mod readers;
+
+pub use readers::Reader;
+
+#[derive(Clone, Debug)]
 pub struct Gate {
     pub id: String,
     pub name: String,
@@ -12,6 +16,8 @@ pub struct Gate {
     pub unit: String,
     pub tier: String,
     pub source: String,
+    /// The one command whose run sets `source` (ADR-0132 A1).
+    pub reader: Reader,
     pub informational: bool,
 }
 
@@ -28,24 +34,80 @@ impl Gate {
     }
 }
 
+/// A `[[gate]]` table as it is read: a row short of a field is no [`Gate`] yet.
+#[derive(Default)]
+struct Row {
+    id: String,
+    name: String,
+    threshold: Option<f64>,
+    comparator: String,
+    unit: String,
+    tier: String,
+    source: String,
+    reader: Option<Reader>,
+    informational: bool,
+}
+
+impl Row {
+    /// The row as a gate. One without a limit, or with one that every value or none meets, would
+    /// be judged all the same; one without a source is measured by nobody.
+    fn finish(self, path: &str) -> Result<Gate, String> {
+        let refused = |what: &str| format!("{path}: gate {:?} {what}", self.id);
+        let Some(reader) = self.reader else {
+            return Err(refused("names no reader, so no command owes it (ADR-0132 A1)"));
+        };
+        let Some(threshold) = self.threshold.filter(|limit| limit.is_finite()) else {
+            return Err(refused("has no finite threshold"));
+        };
+        if !matches!(self.comparator.as_str(), ">=" | "<=" | ">" | "<") {
+            return Err(refused(&format!("has the comparator {:?}", self.comparator)));
+        }
+        if !matches!(self.tier.as_str(), "any" | "linux-reference-box") {
+            return Err(refused(&format!("has the tier {:?}", self.tier)));
+        }
+        if self.id.is_empty() || self.source.is_empty() {
+            return Err(refused("needs an id and a source"));
+        }
+        Ok(Gate {
+            id: self.id,
+            name: self.name,
+            threshold,
+            comparator: self.comparator,
+            unit: self.unit,
+            tier: self.tier,
+            source: self.source,
+            reader,
+            informational: self.informational,
+        })
+    }
+}
+
+/// Ends the row that was being read.
+fn close(row: Option<Row>, gates: &mut Vec<Gate>, path: &str) -> Result<(), String> {
+    let Some(gate) = row.map(|row| row.finish(path)).transpose()? else { return Ok(()) };
+    if gates.iter().any(|known| known.id == gate.id) {
+        return Err(format!("{path}: two gates are named {:?}", gate.id));
+    }
+    gates.push(gate);
+    Ok(())
+}
+
 /// Parses the gates file.
 ///
 /// # Errors
-/// Malformed lines or a missing file.
+/// Malformed lines, a row short of a field that its judge needs, two rows of one id, a reader that
+/// is unknown, or a missing file.
 pub fn load(path: &str) -> Result<Vec<Gate>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let mut gates: Vec<Gate> = Vec::new();
-    let mut current: Option<Gate> = None;
+    let mut current: Option<Row> = None;
     for (lineno, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if line == "[[gate]]" {
-            if let Some(gate) = current.take() {
-                gates.push(gate);
-            }
-            current = Some(Gate::default());
+            close(current.replace(Row::default()), &mut gates, path)?;
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
@@ -60,13 +122,18 @@ pub fn load(path: &str) -> Result<Vec<Gate>, String> {
             "id" => gate.id = value.into(),
             "name" => gate.name = value.into(),
             "threshold" => {
-                gate.threshold =
-                    value.parse().map_err(|e| format!("{path}:{}: threshold: {e}", lineno + 1))?;
+                gate.threshold = Some(
+                    value.parse().map_err(|e| format!("{path}:{}: threshold: {e}", lineno + 1))?,
+                );
             }
             "comparator" => gate.comparator = value.into(),
             "unit" => gate.unit = value.into(),
             "tier" => gate.tier = value.into(),
             "source" => gate.source = value.into(),
+            "reader" => {
+                gate.reader =
+                    Some(Reader::named(value).map_err(|e| format!("{path}:{}: {e}", lineno + 1))?);
+            }
             "informational" => gate.informational = value == "true",
             "measured_by" => {}
             other => {
@@ -74,14 +141,15 @@ pub fn load(path: &str) -> Result<Vec<Gate>, String> {
             }
         }
     }
-    if let Some(gate) = current.take() {
-        gates.push(gate);
-    }
+    close(current, &mut gates, path)?;
     if gates.is_empty() {
         return Err(format!("{path}: no [[gate]] entries"));
     }
     Ok(gates)
 }
+
+#[cfg(test)]
+mod readers_tests;
 
 #[cfg(test)]
 mod tests {
@@ -225,7 +293,7 @@ mod tests {
         // RSS row binds (ADR-0271 D1); the other three are a measured baseline
         // (`informational`), never an achieved target.
         for (id, threshold, step, source, binds) in [
-            ("empty_idle_rss", 159.172, 1.0 / 256.0, "loadgen:empty_idle_rss_mib", true),
+            ("empty_idle_rss", 159.171875, 1.0 / 256.0, "loadgen:empty_idle_rss_mib", true),
             ("empty_data_dir_bytes", 128.0, 4.0, "loadgen:empty_data_dir_kib", false),
             ("empty_warm_boot", 200.0, 1.0, "loadgen:empty_warm_boot_ms", false),
             ("empty_idle_cpu", 5.0, 0.1, "loadgen:empty_idle_cpu_pct", false),

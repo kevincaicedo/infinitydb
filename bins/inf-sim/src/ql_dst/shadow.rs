@@ -35,11 +35,23 @@ pub(crate) enum Write {
 
 impl Write {
     /// The reply that applied it: any other is no event.
-    fn success(self) -> &'static [u8] {
+    pub(crate) fn success(self) -> &'static [u8] {
         match self {
             Write::Version(_) => b"+OK\r\n",
             Write::Delete | Write::ExpireIn(_) | Write::ExpireAt(_) => b":1\r\n",
         }
+    }
+
+    /// Whether `now` is the segment this write's event opened after `before`.
+    pub(crate) fn opened(self, before: Segment, now: Segment) -> bool {
+        let state = (now.version, now.deadline_ms);
+        now.gap > before.gap
+            && match self {
+                Write::Version(stamp) => state == (Some(stamp), None),
+                Write::Delete => state == (None, None),
+                Write::ExpireIn(_) => now.version == before.version && now.deadline_ms.is_some(),
+                Write::ExpireAt(ms) => state == (before.version, Some(ms)),
+            }
     }
 }
 
@@ -138,7 +150,7 @@ impl Shadow {
         let pk = applied.argv.get(1)?;
         let now_ms = applied.now.0 / 1_000_000;
         let cell = usize::from(applied.cell.0);
-        let last = self.current(ns, pk);
+        let last = self.last(ns, pk);
         let segment = match write {
             Write::Version(stamp) => Segment { gap: 0, version: Some(stamp), deadline_ms: None },
             Write::Delete => Segment { gap: 0, version: None, deadline_ms: None },
@@ -158,11 +170,33 @@ impl Shadow {
         Some(write)
     }
 
-    /// The key's state now: absent before any event.
-    fn current(&self, ns: NsId, pk: &[u8]) -> Segment {
+    /// The key's last segment: absent before any event.
+    pub(crate) fn last(&self, ns: NsId, pk: &[u8]) -> Segment {
         let history = self.keys.get(&ns).and_then(|keys| keys.get(pk));
         let last = history.and_then(|h| h.segments.last().copied());
         last.unwrap_or(Segment { gap: 0, version: None, deadline_ms: None })
+    }
+
+    /// The fields of the version `stamp`.
+    pub(crate) fn fields_of(&self, stamp: u64) -> Option<Fields> {
+        self.versions.get(&stamp).map(|(_, fields)| *fields)
+    }
+
+    /// Restarts at a boot, at clock `at`: each key of `kept` one segment, the
+    /// state the wire answered, on the cell its history named. Nothing sent
+    /// before the boot applies after it.
+    pub(crate) fn restart(&mut self, ns: NsId, at: Nanos, kept: Vec<(Vec<u8>, Segment)>) {
+        self.pending.clear();
+        self.events.iter_mut().for_each(Vec::clear);
+        let mut before = self.keys.remove(&ns).unwrap_or_default();
+        let mut keys = BTreeMap::new();
+        for (pk, segment) in kept {
+            let Some(History { cell, .. }) = before.remove(&pk) else { continue };
+            self.events[cell].push(at);
+            let gap = self.events[cell].len() as u64;
+            keys.insert(pk, History { cell, segments: vec![Segment { gap, ..segment }] });
+        }
+        self.keys.insert(ns, keys);
     }
 
     pub(crate) fn history(&self, ns: NsId, pk: &[u8]) -> Option<&History> {

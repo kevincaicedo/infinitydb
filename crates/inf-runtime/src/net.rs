@@ -163,6 +163,39 @@ pub fn process_rss_bytes() -> Option<u64> {
     }
 }
 
+/// The memory this process may take, in bytes: the machine's, or the least limit
+/// of its cgroup (v2) and of those above it where that is less. Linux alone:
+/// `None` where no reader exists. For a boot, before any cell.
+pub fn machine_memory_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut buffer = [0; crate::limits::PROCESS_STATUS_BYTES_MAX];
+        let (_, total) = process_text("/proc/meminfo", &mut buffer)?.split_once("MemTotal:")?;
+        let total = total.split_whitespace().next()?.parse::<u64>().ok()? * 1024;
+        let limit = process_text("/proc/self/cgroup", &mut buffer)
+            .and_then(|text| text.lines().find_map(|line| line.strip_prefix("0::")))
+            .and_then(|group| cgroup_limit(group, cgroup_memory_max));
+        Some(limit.map_or(total, |limit| limit.min(total)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// The least limit that `max` reads of `group` and of the groups above it.
+#[cfg(target_os = "linux")]
+fn cgroup_limit(group: &str, max: impl Fn(&std::path::Path) -> Option<u64>) -> Option<u64> {
+    std::path::Path::new(group).ancestors().filter_map(max).min()
+}
+
+/// One group's `memory.max`; `None` for `max`, and for the root, which has none.
+#[cfg(target_os = "linux")]
+fn cgroup_memory_max(group: &std::path::Path) -> Option<u64> {
+    let path = format!("/sys/fs/cgroup{}/memory.max", group.display());
+    process_text(&path, &mut [0; 32])?.trim().parse().ok()
+}
+
 /// Refuses a port another process already listens on: `SO_REUSEPORT` lets
 /// a second node of the same uid *join* a running node's listener group,
 /// and the kernel then splits new connections between two keyspaces —
@@ -382,6 +415,21 @@ mod tests {
         assert_eq!(process_text(OSTYPE, &mut [0; 3]), Some("Lin"));
         assert_eq!(process_text("/proc/self/no-such-file", &mut [0; 64]), None);
         assert_eq!(process_text("/proc/self/mem", &mut [0; 64]), None);
+    }
+
+    /// The memory is read, and no more than the machine has; a group is held to
+    /// the least limit above it, its own or not, and to none where none is set.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_groups_memory_is_the_least_limit_above_it() {
+        let limit = |set: &[(&str, u64)]| {
+            cgroup_limit("/a/b/c", |group| {
+                set.iter().find_map(|(name, max)| (group == *name).then_some(*max))
+            })
+        };
+        assert_eq!(limit(&[]), None);
+        assert_eq!(limit(&[("/a/b/c", 5), ("/a", 3), ("/", 9), ("/d", 1)]), Some(3));
+        assert!(machine_memory_bytes().expect("this machine's memory") > 1 << 20);
     }
 
     /// The owned-port probe must never *accept* — a connection

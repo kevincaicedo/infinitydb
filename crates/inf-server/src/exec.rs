@@ -44,6 +44,13 @@ use crate::pubsub;
 pub(crate) struct DocLogAdmission {
     pub budget: usize,
     pub record_max: usize,
+    /// The estimate was above an empty staging buffer, so it bounds nothing:
+    /// an image is staged only once its own bytes pass the late check.
+    pub late: bool,
+    /// The bytes the late check passed, 0 while it has not run.
+    pub passed: usize,
+    /// The late check refused the image for what is staged already.
+    pub refused: bool,
 }
 
 /// The slots of [`NodeState::tier_flush`], one gauge each, in the order
@@ -462,12 +469,18 @@ pub struct NodeState {
     pub fabric_parked_refused: Cell<u64>,
     /// The lanes of blob writes and reads at this cell (ADR-0255 D3; cell
     /// scope): those opened (`blob_lanes_opened`), the turns a lane with more
-    /// commands gave to one that waited (`blob_lane_turns`), and the `APPEND`s
-    /// and `SETRANGE`s answered `-TRYAGAIN` past the cap an origin has of
-    /// lanes they open (`blob_writes_refused`).
+    /// commands gave to one that waited (`blob_lane_turns`; a lane opened for a
+    /// cold record's read gives and takes them too), and the `APPEND`s and
+    /// `SETRANGE`s answered `-TRYAGAIN` past the cap an origin has of lanes
+    /// they open (`blob_writes_refused`).
     pub blob_lanes_opened: Cell<u64>,
     pub blob_lane_turns: Cell<u64>,
     pub blob_writes_refused: Cell<u64>,
+    /// Cold writes at this cell (ADR-0278 D9; cell scope): the lanes that a
+    /// `SET` opened to read the record it displaces (`read_lanes_opened`), and
+    /// those that found none free and read on their pump (`read_lanes_full`).
+    pub read_lanes_opened: Cell<u64>,
+    pub read_lanes_full: Cell<u64>,
     /// Extents this cell made (`blob_extents_made`) and read whole
     /// (`blob_extents_read`), for its own connections and for its peers'
     /// (cell scope).
@@ -507,6 +520,11 @@ pub struct NodeState {
     /// (cell scope).
     #[cfg(feature = "test-support")]
     pub send_waits: Cell<u64>,
+    /// The times this cell's pumps held a statement, an index's or a
+    /// namespace's change, a node setting or a checkpoint's request behind
+    /// their connection's own commands in a durable namespace (cell scope).
+    #[cfg(feature = "test-support")]
+    pub program_holds: Cell<u64>,
     /// The receives this cell's connections disarmed at a queue's high water
     /// (ADR-0229 D7; cell scope, `# Tripwires`).
     pub conn_recv_disarms: Cell<u64>,

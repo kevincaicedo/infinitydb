@@ -69,9 +69,9 @@ use inf_store::{
     SlotRouter, TrimAllowance, WallAnchor,
 };
 use inf_wire::{
-    ArgvRef, CmdFlags, CommandId, ConnParser, ErrorPassthrough, OpenReply, OwnedReply, Parsed,
-    ParserLimits, Protocol, ReplyBuf, ReplyOutcome, ReplyStream, RespWriter, SuccessView,
-    ZeroByteReply, arity_ok, extract_keys, lookup,
+    ArgvRef, Carried, CmdFlags, CommandId, ConnParser, ErrorPassthrough, OpenReply, OwnedReply,
+    Parsed, ParserLimits, Protocol, ReplyBuf, ReplyOutcome, ReplyStream, RespWriter, SuccessView,
+    ValueSpec, ZeroByteReply, arity_ok, extract_keys, lookup,
 };
 
 mod beside;
@@ -81,6 +81,7 @@ pub use build_error::PlaneBuildError;
 #[path = "cache_boot_tests.rs"]
 mod cache_boot_tests;
 mod cell_loop;
+mod completion;
 mod conn;
 mod conns_sim;
 mod credit;
@@ -156,8 +157,8 @@ pub(crate) use conn::{Confirming, MessageFrame};
 use credit::{FanLegs, FanReserve, PlaneFabric, PointOp, PubFanArgv};
 pub use credit::{MeshConfigRefused, checked_mesh_config};
 use dispatch::{
-    CountedLegs, Dispatched, Drained, DrainedWindow, LegWindow, Legs, OrderedLegs, PendingReply,
-    Window, close_after_reply, is_scatter, pump, render_outcome, send_windowed,
+    CountedLegs, Dispatched, Drained, DrainedWindow, LegWindow, Legs, OrderedLegs, OwnDone,
+    PendingReply, Window, close_after_reply, is_scatter, pump, render_outcome, send_windowed,
 };
 use fabric::{
     StagedApply, flush_apply_stage, flush_parse_stage, handle_fabric_op, parse_stageable,
@@ -181,10 +182,10 @@ use pumps::{
     PumpState, compact_pump, gated_pump, lane_task, ns_apply_pump, shadow_pump, staging_room,
 };
 use scatter::{
-    CROSS_CELL_EXECUTION_FAILED, CountedFold, ScatterScope, error_reply, extract_keys_slices,
-    int_reply, keyspace_level, ns_dbsize_local, parse_publisher_tag, peer_cells, program_keys,
-    program_move, program_msetnx, program_randomkey, program_scan, run_local, simple_reply, stages,
-    u64_decimal,
+    CROSS_CELL_EXECUTION_FAILED, CountedFold, ScatterScope, error_reply, extract_keys_iter,
+    extract_keys_slices, int_reply, keyspace_level, ns_dbsize_local, parse_publisher_tag,
+    peer_cells, program_keys, program_move, program_msetnx, program_randomkey, program_scan,
+    run_local, simple_reply, stages, u64_decimal,
 };
 pub use scatter::{
     LivePageSpans, fold_live_entries, parse_array_header, parse_counts, parse_live_page,
@@ -238,6 +239,44 @@ use crate::recover::{DocReplayStats, RecoverPhase, Recovery, RecoveryProgress};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
 
+/// Whether a batch's passes ask for a staged command's place in the expiry
+/// schedule too, by its argument count. A name and a key alone are most often
+/// a read, and with one word more a `SET` without a deadline: neither looks
+/// there but where the key had one. A write that names a value and a deadline
+/// has more. A wrong guess costs a hint, never an answer.
+#[inline]
+pub(super) fn asks_for_expiry(argc: usize) -> bool {
+    argc > 3
+}
+
+/// A batch's first pass over a staged command's key: the lines its probe reads.
+#[inline]
+pub(super) fn ask_probe(store: &inf_store::CellStore, hash: u64, expiry: bool) {
+    store.prefetch(hash);
+    if expiry {
+        #[cfg(test)]
+        EXPIRY_ASKS.with(|asks| asks.set((asks.get().0 + 1, asks.get().1)));
+        store.prefetch_expiry(hash);
+    }
+}
+
+/// The second pass: the lines the probe's entry names, once the first's are in.
+#[inline]
+pub(super) fn ask_found(store: &inf_store::CellStore, hash: u64, expiry: bool) {
+    if expiry {
+        #[cfg(test)]
+        EXPIRY_ASKS.with(|asks| asks.set((asks.get().0, asks.get().1 + 1)));
+        store.probe_prefetch_expiry(hash);
+    }
+    store.probe_prefetch(hash);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The commands either pass asked the expiry schedule for, on this thread.
+    pub(crate) static EXPIRY_ASKS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
 /// One local fast-path command staged by the parse-batch prefetch (M2.5
 /// Phase H, ADR-0029 lever 2 — the ADR-0005 pipeline shape on the batch the
 /// parse loop naturally provides): argv flat-copied into the stage scratch,
@@ -251,6 +290,8 @@ pub(super) struct StagedParse {
     /// `hasher.hash(argv[1])` when the command carries a key.
     hash: u64,
     has_key: bool,
+    /// [`asks_for_expiry`] of its argv.
+    expiry: bool,
     /// The parse loop's lookup of `argv[0]`, which the flush's index
     /// bracket reads instead of a second one.
     meta: Option<&'static inf_wire::CommandMeta>,
@@ -638,6 +679,9 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// Commands the parse stage executed, cumulative per boot, population
     /// this cell: the engagement count of a test that drives that entry.
     parse_stage_commands: Cell<u64>,
+    /// Batches of the fabric's apply stage that held two named applies or more.
+    #[cfg(any(test, feature = "test-support"))]
+    named_batches: Cell<u64>,
     /// The defect planted in this cell's next numbered-db index bracket, a
     /// test host's entry ([`BracketPlant`]); its write takes it.
     #[cfg(all(feature = "doc", feature = "test-support"))]
@@ -1164,6 +1208,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 apply_prefetch: Cell::new(false),
                 parse_prefetch: Cell::new(false),
                 parse_stage_commands: Cell::new(0),
+                #[cfg(any(test, feature = "test-support"))]
+                named_batches: Cell::new(0),
                 #[cfg(all(feature = "doc", feature = "test-support"))]
                 bracket_plant: Cell::new(None),
                 #[cfg(all(feature = "doc", feature = "test-support"))]
@@ -1451,7 +1497,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                     rt.ns.0
                 ))
             })?;
-            tier.install_recovered(permit, &spec, rt.flush, rt.files);
+            let dirs = tier.make_dirs(&permit).map_err(|err| {
+                let what = format!("tiered namespace {}'s directory", rt.ns.0);
+                std::io::Error::new(err.kind(), format!("{what}: {err}"))
+            })?;
+            let owed = tier.install_recovered(permit, &spec, dirs, rt.flush, rt.files);
+            if let Some(cell) = self.shared.durable.borrow_mut().as_mut() {
+                cell.extents.attach(owed);
+            }
         }
         Ok(())
     }
@@ -1733,6 +1786,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                     });
                 }
             });
+            cell.issue_dir_syncs(|op| cx.push(op));
         }
         if let Some(cold) = cold {
             // ADR-0178 D2, ADR-0088 D5: maintain-class reads consult the durable
@@ -2121,6 +2175,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// batch's store lines, then executes in arrival order.
     pub fn set_fabric_apply_prefetch(&mut self, on: bool) {
         self.shared.apply_prefetch.set(on);
+    }
+
+    /// Batches this cell ran that held two named applies or more: whether a
+    /// run had what [`ServerPlane::set_fabric_apply_prefetch`] changes.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn named_apply_batches(&self) -> u64 {
+        self.shared.named_batches.get()
     }
 
     /// Parse-batch staged prefetch (M2.5 Phase H, ADR-0029 lever 2): the

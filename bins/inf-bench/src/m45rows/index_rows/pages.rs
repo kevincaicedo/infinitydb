@@ -57,9 +57,12 @@ const P99_BUDGET_PERCENT: f64 = 5.0;
 /// that the spread of a leg under a kept order, 17 %, leaves their median.
 const SECOND_WAY_PAIRS_FACTOR: usize = 3;
 const SECOND_WAY_BUDGET_PERCENT: f64 = 20.0;
-/// Pages a second past what the cells answer, 13,400 to 14,400: a busy
-/// connection's slot is skipped, so the leg is the closed loop at its 64.
-const PAGES_PAST_CAPACITY: u64 = 15_000;
+/// Pages a second past what the cells answer, 9,100 to 14,400, and four times
+/// the row's connections: a busy connection's slot is skipped, so the leg is the
+/// closed loop at that many, and its p99 their number over the capacity. At 64 a
+/// tenth more speed would bring it inside the bar.
+const PAGES_PAST_CAPACITY: u64 = 60_000;
+const CONNECTIONS_PAST_CAPACITY: usize = 4 * WIDE;
 
 /// The documents of the four-cell node the participants' plant reads.
 const PLANT_DOCUMENTS_MAX: u64 = 100_000;
@@ -244,11 +247,18 @@ fn past_capacity(
     (shape, p99): (Shape, Judge),
     log: &mut Log,
 ) -> Result<Option<String>, String> {
-    let leg = Leg { offered: Some(PAGES_PAST_CAPACITY), duration: size.leg, ..shape.leg };
+    let leg = Leg {
+        offered: Some(PAGES_PAST_CAPACITY),
+        connections: CONNECTIONS_PAST_CAPACITY,
+        duration: size.leg,
+        ..shape.leg
+    };
     let [over] = node.queries(0, [leg], log)?;
-    let row = p99.unpaired(P99_BUDGET_PERCENT).row(shape.alone(over, size, page_p99_ms));
+    let fault = over.fault_of_the_run(size);
+    let read = Reading { fault, ..shape.alone(over, size, page_p99_ms) };
+    let row = p99.unpaired(P99_BUDGET_PERCENT).row(read);
     let red = |verdict: &Verdict| *verdict == Verdict::Red;
-    Ok(expect("15,000 pages a second, their p99", &row, red, "RED", log))
+    Ok(expect("60,000 pages a second, their p99", &row, red, "RED", log))
 }
 
 /// Node C: pages on one cell, and the leg with no write beside it.

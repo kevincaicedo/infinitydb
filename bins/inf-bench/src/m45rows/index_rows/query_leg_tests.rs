@@ -104,6 +104,7 @@ fn a_page_legs_cells_coordinate_evenly() {
     let mut behind = pages();
     behind.cells[7].statements -= behind.cells[7].statements / 8;
     assert!(behind.fault(&PASS).is_some_and(|why| why.contains("cell 7 coordinated -11 %")));
+    assert_eq!(behind.fault_of_the_run(&PASS), None, "past capacity a cell turns at its own speed");
     let mut points = leg(Ask::Only(QueryClass::Key), QueryClass::Key, 8_000, 1.0);
     points.cells[7].statements /= 2;
     assert_eq!(points.fault(&PASS), None);

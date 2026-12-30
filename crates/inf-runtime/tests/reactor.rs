@@ -1208,7 +1208,7 @@ impl BackendDriver for CannedStats {
     }
 }
 
-/// The L3 ratio reads the entries that submit (ADR-0007 A1.2): a turn that submits 128 entries
+/// The L3 ratio reads the entries that submit (ADR-0276 D1): a turn that submits 128 entries
 /// once and reaps in that entry and three more reads 128, not 32. `cqes_per_reap` reads every
 /// entry, and a turn that submits nothing is none of the ratio's.
 #[test]

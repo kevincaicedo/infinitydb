@@ -7,7 +7,9 @@
 //! each match's **value**; a mutation's walk also keeps its **location
 //! path** — entry-ordinal steps from the root — the form-agnostic identity
 //! that makes document-order sorting, dedup and the overlap of an ancestor
-//! with its descendant pure integer work (D3). Both are one `run` (D5).
+//! with its descendant pure integer work (D3). Both are one `run` (D5); a
+//! read of a path of one value takes its hops instead ([`SinglePath::read`])
+//! and is held to that walk by test.
 //!
 //! Bounded everything (L9/L5): every entry a selection passes is charged to
 //! the command's [`EntryMeter`], whose end is a typed refusal (ADR-0217
@@ -24,10 +26,10 @@ use core::ops::ControlFlow;
 use crate::cursor::{MatchArr, MatchArrIter, MatchObj, MatchObjIter, MatchValue};
 use crate::limits::{ENTRY_COMPARE_BYTES, PATH_WALK_ENTRIES_MAX};
 
-use super::PathProgram;
 use super::program::{
     FilterPath, Op, SimpleStep, SimpleSteps, SinglePath, filter_operand, read_op,
 };
+use super::{ClassedPath, PathProgram};
 
 /// Evaluation bounds (ADR-0217 D6). `max_matches` is a product limit
 /// (documented at S22): the pathological `$..*` over a 16 MiB document
@@ -416,30 +418,36 @@ fn select_index<'a>(
 /// A read's matches, each one's value in raw order (ADR-0217 D3): a value is
 /// its item's view, so no reader walks to a match again.
 pub struct Evaluation<'a> {
-    values: Vec<MatchValue<'a>>,
+    kept: Kept<'a>,
+}
+
+enum Kept<'a> {
+    /// What a path of one value names, kept in place: no list is made for it.
+    One(Option<MatchValue<'a>>),
+    Listed(Vec<MatchValue<'a>>),
 }
 
 impl<'a> Evaluation<'a> {
     pub fn len(&self) -> usize {
-        self.values.len()
+        self.values().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
+        self.values().is_empty()
     }
 
+    #[inline]
     pub fn values(&self) -> &[MatchValue<'a>] {
-        &self.values
-    }
-
-    pub fn into_values(self) -> Vec<MatchValue<'a>> {
-        self.values
+        match &self.kept {
+            Kept::One(value) => value.as_slice(),
+            Kept::Listed(values) => values,
+        }
     }
 }
 
 impl core::fmt::Debug for Evaluation<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "Evaluation({} values)", self.values.len())
+        write!(f, "Evaluation({} values)", self.len())
     }
 }
 
@@ -502,6 +510,34 @@ impl<'a> Recorder<'a> for Values<'a> {
     #[cfg(debug_assertions)]
     fn assert_same(&self, again: &Self) {
         assert_same_values(&self.kept, &again.kept);
+    }
+}
+
+/// The read by hops': its one match, in place.
+#[derive(Default)]
+struct One<'a>(Option<MatchValue<'a>>);
+
+impl<'a> Recorder<'a> for One<'a> {
+    fn enter(&mut self, _step: Option<u32>) {}
+
+    fn leave(&mut self) {}
+
+    fn record(
+        &mut self,
+        value: MatchValue<'a>,
+        _step: Option<u32>,
+        cap: u32,
+    ) -> Result<(), EvalError> {
+        if cap == 0 {
+            return Err(EvalError::TooManyMatches);
+        }
+        self.0 = Some(value);
+        Ok(())
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_same(&self, again: &Self) {
+        assert_same_values(self.0.as_slice(), again.0.as_slice());
     }
 }
 
@@ -754,8 +790,57 @@ impl<'a> ProgramView<'a> {
 }
 
 /// A read's evaluation: each match's value, every selection charged to the
-/// command's `meter` (ADR-0217 D3, D6).
+/// command's `meter` (ADR-0217 D3, D6). A path of one value is read by its
+/// hops ([`SinglePath::read`]), any other by the frame walk. The class is
+/// read off the program here; an owner that evaluates one program many times
+/// keeps it ([`ClassedPath::eval`]).
 pub fn eval<'a>(
+    program: &PathProgram,
+    root: MatchValue<'a>,
+    limits: &EvalLimits,
+    meter: &mut EntryMeter,
+) -> Result<Evaluation<'a>, EvalError> {
+    match program.simple_steps() {
+        Some(steps) => eval_single(&SinglePath { steps }, root, limits, meter),
+        None => eval_frames(program, root, limits, meter),
+    }
+}
+
+impl ClassedPath {
+    /// [`eval`] by the class this path keeps: its program is not read for it.
+    pub fn eval<'a>(
+        &self,
+        root: MatchValue<'a>,
+        limits: &EvalLimits,
+        meter: &mut EntryMeter,
+    ) -> Result<Evaluation<'a>, EvalError> {
+        match self.single() {
+            Some(single) => eval_single(&single, root, limits, meter),
+            None => eval_frames(self.program(), root, limits, meter),
+        }
+    }
+}
+
+/// The read by hops, its one match under the caller's cap.
+#[inline]
+fn eval_single<'a>(
+    single: &SinglePath<'_>,
+    root: MatchValue<'a>,
+    limits: &EvalLimits,
+    meter: &mut EntryMeter,
+) -> Result<Evaluation<'a>, EvalError> {
+    let kept: One<'a> =
+        held_to_a_rerun(meter, |meter, kept: &mut One<'a>| match single.read(root, meter)? {
+            Some(value) => kept.record(value, None, limits.max_matches),
+            None => Ok(()),
+        })?;
+    Ok(Evaluation { kept: Kept::One(kept.0) })
+}
+
+/// The frame walk's read, of any program: what a read by hops is held to.
+/// Apart from [`eval`], so a path of one value pays for none of its state.
+#[inline(never)]
+fn eval_frames<'a>(
     program: &PathProgram,
     root: MatchValue<'a>,
     limits: &EvalLimits,
@@ -763,7 +848,7 @@ pub fn eval<'a>(
 ) -> Result<Evaluation<'a>, EvalError> {
     let view = ProgramView::new(program);
     let kept: Values<'a> = run(view, root, limits, meter, &mut NoFilter)?;
-    Ok(Evaluation { values: kept.kept })
+    Ok(Evaluation { kept: Kept::Listed(kept.kept) })
 }
 
 /// A filter path's read (ADR-0246 D3): [`eval`]'s walk, each `Filter(k)`
@@ -778,7 +863,7 @@ pub fn eval_filtered<'a, F: NodeFilter>(
 ) -> Result<Evaluation<'a>, FilteredError> {
     let view = ProgramView::filtered(path);
     let kept: Values<'a> = run(view, root, limits, meter, &mut Charged(filters))?;
-    Ok(Evaluation { values: kept.kept })
+    Ok(Evaluation { kept: Kept::Listed(kept.kept) })
 }
 
 /// A mutation's: each match's value and its location path, the step stream
@@ -808,10 +893,7 @@ pub(crate) fn eval_located_filtered<'a, F: NodeFilter>(
     Ok(Located { matches: kept.trail.matches, values: kept.values })
 }
 
-/// One whole walk. In debug builds it runs twice, and the two agree in their
-/// end, their spend and what they kept: the determinism invariant, absent
-/// from release hot paths (ADR-0217 D5). A filter's tests run in both, and
-/// a test is pure, so both spend alike (ADR-0246 I9).
+/// One whole frame walk, its re-run beside it.
 fn run<'a, R: Recorder<'a> + Default, J: Judge>(
     program: ProgramView<'_>,
     root: MatchValue<'a>,
@@ -819,15 +901,27 @@ fn run<'a, R: Recorder<'a> + Default, J: Judge>(
     meter: &mut EntryMeter,
     judge: &mut J,
 ) -> Result<R, J::Stop> {
+    held_to_a_rerun(meter, |meter, kept| walk(program, root, limits, meter, kept, judge))
+}
+
+/// A walk by `once`. In debug builds it runs twice, and the two agree in
+/// their end, their spend and what they kept: the determinism invariant,
+/// absent from release hot paths (ADR-0217 D5). A filter's tests run in
+/// both, and a test is pure, so both spend alike (ADR-0246 I9).
+#[inline]
+fn held_to_a_rerun<'a, R: Recorder<'a> + Default, E: core::fmt::Debug + PartialEq>(
+    meter: &mut EntryMeter,
+    mut once: impl FnMut(&mut EntryMeter, &mut R) -> Result<(), E>,
+) -> Result<R, E> {
     #[cfg(debug_assertions)]
     #[allow(clippy::disallowed_methods, reason = "meter: the debug re-run's own (ADR-0217 D6)")]
     let mut scratch = meter.scratch();
     let mut kept = R::default();
-    let ended = walk(program, root, limits, meter, &mut kept, judge);
+    let ended = once(meter, &mut kept);
     #[cfg(debug_assertions)]
     {
         let mut again = R::default();
-        let end_again = walk(program, root, limits, &mut scratch, &mut again, judge);
+        let end_again = once(&mut scratch, &mut again);
         debug_assert_eq!(ended, end_again, "a re-run ends as the first run did");
         debug_assert_eq!(meter.left, scratch.left, "a re-run spends what the first run spent");
         kept.assert_same(&again);
@@ -987,8 +1081,8 @@ pub struct VisitOutcome {
 /// being recorded as a location path — the predicate VM tests values
 /// existentially and never materializes the match set (no `Evaluation`, no
 /// step trail).
-/// Selector semantics and charges are [`advance`], the same core [`eval`]
-/// drives, so this cannot diverge from the frozen order/dedup rules
+/// Selector semantics and charges are [`advance`], the same core the
+/// recorded walks drive, so this cannot diverge from the frozen order/dedup rules
 /// (ADR-0217 D4) — this loop differs only in match
 /// delivery and storage discipline; plain `Child`/`Index` chains take
 /// the established ADR-0043 D1 simple lane ([`visit_simple`]) with
@@ -1096,16 +1190,16 @@ fn hop<'a>(
 }
 
 impl SinglePath<'_> {
-    /// The value the path names below `root`, or none: [`eval`]'s one match,
-    /// its charge and its stop, with no frame and no match vector. No match
+    /// The value the path names below `root`, or none: the frame walk's one
+    /// match, its charge and its stop, with no frame and no list. No match
     /// cap applies; a caller that has one holds it.
     pub fn read<'a>(
-        self,
+        &self,
         root: MatchValue<'a>,
         meter: &mut EntryMeter,
     ) -> Result<Option<MatchValue<'a>>, EvalError> {
         let mut node = root;
-        for step in self.steps {
+        for step in self.steps.clone() {
             let before = meter.left;
             let child = hop(step, node, meter);
             // The planted canary reads every entry free.
@@ -1485,8 +1579,8 @@ mod charge_tests {
     use core::ops::ControlFlow;
 
     use super::{
-        EntryMeter, EvalLimits, PATH_WALK_ENTRIES_MAX, VisitEnd, VisitOutcome, eval, eval_visit,
-        visit_frames, visit_simple,
+        EntryMeter, EvalLimits, PATH_WALK_ENTRIES_MAX, VisitEnd, VisitOutcome, eval_frames,
+        eval_visit, visit_frames, visit_simple,
     };
     use crate::cursor::MatchValue;
     use crate::path::{PathProgram, compile};
@@ -1520,7 +1614,8 @@ mod charge_tests {
             let mut lane = EntryMeter::new();
             assert_eq!(visit(&program, root, &mut lane).end, VisitEnd::Complete, "{path}");
             let mut frames = EntryMeter::new();
-            eval(&program, root, &EvalLimits::default(), &mut frames).expect("under the ceiling");
+            eval_frames(&program, root, &EvalLimits::default(), &mut frames)
+                .expect("under the ceiling");
             assert_eq!(PATH_WALK_ENTRIES_MAX - lane.left(), charged, "{path}: the lane's charge");
             assert_eq!(lane.left(), frames.left(), "{path}: the frame walk's charge");
             if let Some(short) = u64::checked_sub(charged, 1) {
@@ -1707,6 +1802,60 @@ mod ident_tests {
     }
 }
 
+/// The debug re-run is live in each thing it compares: a walk that is no
+/// function of its inputs is red by it (ADR-0217 D5).
+#[cfg(all(test, debug_assertions))]
+#[allow(clippy::disallowed_methods, reason = "test-only: each walk starts its own meter")]
+mod rerun_tests {
+    use super::{EntryMeter, EvalError, One, Recorder, held_to_a_rerun};
+    use crate::cursor::MatchValue;
+
+    /// A walk that is told which of the two runs it is.
+    fn told(walk: impl Fn(u32, &mut EntryMeter, &mut One<'static>) -> Result<(), EvalError>) {
+        let mut runs = 0;
+        let kept = held_to_a_rerun(&mut EntryMeter::new(), |meter, kept| {
+            runs += 1;
+            walk(runs, meter, kept)
+        });
+        assert!(kept.is_ok_and(|kept: One<'static>| kept.0.is_some()), "a walk that keeps a value");
+    }
+
+    fn keep(value: u32, kept: &mut One<'static>) -> Result<(), EvalError> {
+        kept.record(MatchValue::I64(i64::from(value)), None, 1)
+    }
+
+    #[test]
+    fn a_walk_of_its_inputs_alone_passes() {
+        told(|_, meter, kept| meter.charge(3).and_then(|()| keep(7, kept)));
+    }
+
+    #[test]
+    #[should_panic(expected = "a re-run ends as the first run did")]
+    fn a_re_run_that_ends_otherwise_is_red() {
+        told(|run, _, kept| {
+            keep(7, kept).and(if run == 1 { Ok(()) } else { Err(EvalError::TooManyMatches) })
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "a re-run spends what the first run spent")]
+    fn a_re_run_that_spends_otherwise_is_red() {
+        told(|run, meter, kept| meter.charge(u64::from(run)).and_then(|()| keep(7, kept)));
+    }
+
+    #[test]
+    #[should_panic(expected = "a re-run matches as many")]
+    fn a_re_run_that_matches_fewer_is_red() {
+        told(|run, _, kept| if run == 1 { keep(7, kept) } else { Ok(()) });
+    }
+
+    #[test]
+    #[should_panic(expected = "a re-run matches the same places")]
+    fn a_re_run_that_matches_elsewhere_is_red() {
+        told(|run, _, kept| keep(run, kept));
+    }
+}
+
 /// A one-value path's direct read against the evaluator: one value, one
 /// charge, one stop, whatever the document, the path and the meter.
 #[cfg(test)]
@@ -1718,7 +1867,9 @@ mod single_tests {
     use proptest::prelude::*;
     use proptest::test_runner::{RngAlgorithm, TestRng, TestRunner};
 
-    use super::{EntryMeter, EvalError, EvalLimits, PATH_WALK_ENTRIES_MAX, eval};
+    use super::{
+        EntryMeter, EvalError, EvalLimits, Evaluation, PATH_WALK_ENTRIES_MAX, eval, eval_frames,
+    };
     use crate::cursor::{MatchValue, ValueIdent};
     use crate::model::{self, Value};
     use crate::path::{ClassedPath, PathProgram, SEGMENTS_MAX, compile};
@@ -1754,16 +1905,52 @@ mod single_tests {
     /// and what it left of its meter.
     type Read = (Result<Vec<ValueIdent>, EvalError>, u64);
 
+    type Walk = for<'a> fn(
+        &PathProgram,
+        MatchValue<'a>,
+        &EvalLimits,
+        &mut EntryMeter,
+    ) -> Result<Evaluation<'a>, EvalError>;
+
     fn direct(path: &ClassedPath, root: MatchValue<'_>, entries_max: u64) -> Option<Read> {
         let mut meter = EntryMeter::with_limit(entries_max);
         let read = path.single()?.read(root, &mut meter);
         Some((read.map(|value| value.iter().map(MatchValue::ident).collect()), meter.left()))
     }
 
-    fn evaluated(program: &PathProgram, root: MatchValue<'_>, entries_max: u64) -> Read {
+    fn read_by(
+        walk: Walk,
+        program: &PathProgram,
+        root: MatchValue<'_>,
+        max_matches: u32,
+        entries_max: u64,
+    ) -> Read {
         let mut meter = EntryMeter::with_limit(entries_max);
-        let read = eval(program, root, &EvalLimits::default(), &mut meter);
+        let read = walk(program, root, &EvalLimits { max_matches }, &mut meter);
         (read.map(|kept| kept.values().iter().map(MatchValue::ident).collect()), meter.left())
+    }
+
+    /// The frame walk's read, which every other is held to.
+    fn evaluated(program: &PathProgram, root: MatchValue<'_>, entries_max: u64) -> Read {
+        read_by(eval_frames, program, root, EvalLimits::default().max_matches, entries_max)
+    }
+
+    /// Holds [`eval`] and [`ClassedPath::eval`], which take the direct read
+    /// where a path has one, to the frame walk: at the default match cap, and
+    /// at none, where a match is refused once it is paid for.
+    fn assert_command_alike(at: &str, path: &ClassedPath, root: MatchValue<'_>, entries: u64) {
+        let program = path.program();
+        for max_matches in [EvalLimits::default().max_matches, 0] {
+            let frames = read_by(eval_frames, program, root, max_matches, entries);
+            let command = read_by(eval, program, root, max_matches, entries);
+            assert_eq!(command, frames, "{at}: a command's read under {max_matches} matches");
+            let mut meter = EntryMeter::with_limit(entries);
+            let kept = path.eval(root, &EvalLimits { max_matches }, &mut meter);
+            let values =
+                |kept: Evaluation<'_>| kept.values().iter().map(MatchValue::ident).collect();
+            let classed: Read = (kept.map(values), meter.left());
+            assert_eq!(classed, frames, "{at}: a recheck's read under {max_matches} matches");
+        }
     }
 
     fn assert_alike(at: &str, direct: &Read, evaluated: &Read) {
@@ -1786,16 +1973,19 @@ mod single_tests {
             let evaluator = evaluated(program, root, PATH_WALK_ENTRIES_MAX);
             let Some(whole) = direct(&classed, root, PATH_WALK_ENTRIES_MAX) else {
                 assert!(!one_value, "{at}: a path of one-value steps has its direct read");
+                assert_command_alike(&at, &classed, root, PATH_WALK_ENTRIES_MAX);
                 bump(&seen.general);
                 continue;
             };
             assert_alike(&at, &whole, &evaluator);
+            assert_command_alike(&at, &classed, root, PATH_WALK_ENTRIES_MAX);
             let missed = whole.0.as_ref().is_ok_and(Vec::is_empty);
             bump(if missed { &seen.missed } else { &seen.found });
             for entries_max in 0..PATH_WALK_ENTRIES_MAX - whole.1 {
                 let short = direct(&classed, root, entries_max).expect("classed alike");
                 assert_eq!(short.0, Err(EvalError::TooManyEntries), "{at}: {entries_max} entries");
                 assert_alike(&at, &short, &evaluated(program, root, entries_max));
+                assert_command_alike(&at, &classed, root, entries_max);
                 bump(&seen.stopped);
             }
         }

@@ -112,32 +112,34 @@ const CUT_STEPS_MAX: u64 = 48;
 
 /// `MEM-BUDGET` + `MAINTAIN-SLICE` at the smallest admissible pair: the
 /// alloc-admission window (budget + slice) must clear four region pages
-/// (4 × `REGION_PAGE_BYTES` = 4 MiB), and 3 MiB + 1 MiB lands exactly on
-/// it with a 4 MiB ring — the `node_e2e` proven shape.
-const MEM_BUDGET: &[u8] = b"3mb";
-const MAINTAIN_SLICE: &[u8] = b"1mb";
-/// `MUTABLE-FRACTION` 100‰ of 3 MiB = a ~300 KiB per-cell mutable
+/// (4 × `REGION_PAGE_BYTES` = 4 MiB), and 2 MiB + 2 MiB lands exactly on
+/// it with a 4 MiB ring. The slice is the whole budget, so the head follows
+/// every flush (ADR-0053 D1): the phases below stand on records that are cold
+/// long before their cell has written a window.
+const MEM_BUDGET: &[u8] = b"2mb";
+const MAINTAIN_SLICE: &[u8] = b"2mb";
+/// `MUTABLE-FRACTION` 150‰ of 2 MiB = a ~300 KiB per-cell mutable
 /// target: phase-2 traffic overflows it, so demotion, flush, and cold
 /// reads happen inside the run, not past its end.
-const MUTABLE_FRACTION: &[u8] = b"100";
-/// The shadow arm's phase-2 target (M4.5-S37): 20‰ ≈ 60 KiB per cell —
+const MUTABLE_FRACTION: &[u8] = b"150";
+/// The shadow arm's phase-2 target (M4.5-S37): 30‰ ≈ 60 KiB per cell —
 /// the 144-key corpus (≈ 250 KiB per cell) sits mostly cold, so a SET
 /// over a demoted key — the shape ADR-0093 exists for — is the common
-/// case, not the exception (at 100‰ the sweep opened five tickets in
+/// case, not the exception (at the ~300 KiB target the sweep opened five tickets in
 /// 750 arm seeds; coverage is disclosed per seed either way).
-const MUTABLE_FRACTION_SHADOW: &[u8] = b"20";
-/// The phase-6 clamp (hot-reload): 10‰ = ~30 KiB — any recovered tail
+const MUTABLE_FRACTION_SHADOW: &[u8] = b"30";
+/// The phase-6 clamp (hot-reload): 15‰ = ~30 KiB — any recovered tail
 /// plus the re-pressure fill overflows it by construction, making the
 /// flush-liveness oracle structural rather than statistical.
-const MUTABLE_FRACTION_CLAMP: &[u8] = b"10";
+const MUTABLE_FRACTION_CLAMP: &[u8] = b"15";
 /// `BLOB-THRESHOLD` at its 4 KiB floor: the blob generator arm (≥ 6 KiB
 /// values) stores out of line, the inline arm (≤ 4 KiB) never does.
 const BLOB_THRESHOLD: &[u8] = b"4kb";
 /// The same threshold as the generator reads it (a value at or above it
 /// stores out of line and re-appends as a 24-byte reference at replay).
 const BLOB_THRESHOLD_BYTES: usize = 4 << 10;
-/// Each cell's replay window, `MEM-BUDGET` + `MAINTAIN-SLICE` (3 MiB +
-/// 1 MiB, the smallest legal pair): a boot whose re-appended records
+/// Each cell's replay window, `MEM-BUDGET` + `MAINTAIN-SLICE` (2 MiB +
+/// 2 MiB, the smallest legal sum): a boot whose re-appended records
 /// exceed it must demote during replay (ADR-0174 D1).
 const WINDOW_BYTES: u64 = 4 << 20;
 /// The replay-above-window seed class's phase-2 volume, in multiples of

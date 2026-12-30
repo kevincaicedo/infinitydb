@@ -29,8 +29,8 @@ use inf_foundation::CellId;
 use inf_log::fs::sim::DEFAULT_SECTOR_BYTES;
 use inf_log::fs::{SegmentFile, SegmentFs};
 use inf_log::{
-    DocLineage, FRAME_HEADER_LEN, FrameBuilder, FrameLayout, FrameStamp, Lsn, NsId, ReaderConfig,
-    RecordView, SegmentId, SegmentReader, parse_segment_file_name, segment_file_name,
+    DocLineage, FRAME_ALIGN, FRAME_HEADER_LEN, FrameBuilder, FrameLayout, FrameStamp, Lsn, NsId,
+    ReaderConfig, RecordView, SegmentId, SegmentReader, parse_segment_file_name, segment_file_name,
 };
 use inf_server::SimDisk;
 use inf_store::SlotRouter;
@@ -132,6 +132,42 @@ fn resume_point(
     Err("no data-bearing segment".to_owned())
 }
 
+/// Where each cell's log ends on the image: the end of its last whole frame.
+pub(crate) fn log_ends(disk: &SimDisk, data_dir: &Path, cells: u16) -> Result<Vec<u32>, String> {
+    (0..cells)
+        .map(|cell| {
+            let log_dir = data_dir.join(format!("shard-{cell}")).join("log");
+            resume_point(disk, &log_dir)
+                .map(|(_, end, _, _)| end)
+                .map_err(|e| format!("cell {cell}: {e}"))
+        })
+        .collect()
+}
+
+/// Appends one whole packed frame that ends on the next 4 KiB with room for it.
+fn fill_to_alignment(disk: &SimDisk, log_dir: &Path, ns: NsId, key: &[u8]) -> Result<(), String> {
+    let (seg, end, last, size) = resume_point(disk, log_dir)?;
+    let stamp = FrameStamp {
+        epoch: last.epoch,
+        seq: last.seq + 1,
+        covered_lsn: Lsn::new(seg, end).to_u64(),
+    };
+    let aligned =
+        |whole: &Vec<u8>| (end as usize + whole.len()).is_multiple_of(FRAME_ALIGN as usize);
+    let whole = (0..2 * FRAME_ALIGN as usize)
+        .map(|len| {
+            let value = vec![b'f'; len];
+            frame(seg, end, &[RecordView::StringPostImage { ns, key, value: &value }], stamp)
+        })
+        .find(aligned)
+        .ok_or("no filler ends aligned")?;
+    if u64::from(end) + whole.len() as u64 > size {
+        return Err(format!("a filler of {} from {end} passes {size}", whole.len()));
+    }
+    poke(disk, &log_dir.join(segment_file_name(seg)), u64::from(end), &whole)
+        .map_err(|e| format!("filler: {e}"))
+}
+
 /// The torn-tail plant (batch 35, N17): the FLUSH → FUA prelude's cut
 /// lands after its traffic drained, its frames are sub-sector, and the
 /// rotor's immediate prealloc left an empty next segment — so recovery
@@ -142,16 +178,24 @@ fn resume_point(
 /// sector boundaries. Recovery then truncates at the last whole frame, removes
 /// the empty next segment and reopens the packed tail under the `Direct` rotor
 /// (ADR-0086 D4 as amended). Returns the planted cells.
+///
+/// `aligned` names a cell whose packed log is first filled, by one whole
+/// record, to the next 4 KiB: its torn frame then starts on the alignment.
 pub(crate) fn plant_torn_tail(
     disk: &SimDisk,
     data_dir: &Path,
     cells: u16,
     ns: NsId,
+    aligned: Option<usize>,
 ) -> Result<Vec<usize>, String> {
     let sector = usize::try_from(DEFAULT_SECTOR_BYTES).expect("sector fits usize");
     let mut planted = Vec::new();
     for cell in 0..usize::from(cells) {
         let log_dir: PathBuf = data_dir.join(format!("shard-{cell}")).join("log");
+        if aligned == Some(cell) {
+            fill_to_alignment(disk, &log_dir, ns, &local_key("fill", cell, cells))
+                .map_err(|e| format!("cell {cell}: {e}"))?;
+        }
         let (seg, end, last, size) =
             resume_point(disk, &log_dir).map_err(|e| format!("cell {cell}: {e}"))?;
         let key = local_key("torn", cell, cells);

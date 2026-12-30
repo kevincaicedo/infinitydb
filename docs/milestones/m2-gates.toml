@@ -25,6 +25,7 @@ comparator = "<="
 unit = "% worse than M1 build (improvements clamp to 0, signed value in notes)"
 tier = "linux-reference-box"
 source = "ab:mem_pipelined_ops_delta_pct"
+reader = "gate-run m2"
 measured_by = "gate-run m2: M1-baseline vs M2 infinityd, conns 64 P16 1:10 mix, interleaved replicates"
 
 [[gate]]
@@ -35,6 +36,7 @@ comparator = "<="
 unit = "% worse than M1 build (improvements clamp to 0, signed value in notes)"
 tier = "linux-reference-box"
 source = "ab:mem_pipelined_p999_delta_pct"
+reader = "gate-run m2"
 measured_by = "same row; LogHistogram quantizes at ~3%/bucket — 0 means same bucket (disclosed)"
 
 [[gate]]
@@ -45,6 +47,7 @@ comparator = "<="
 unit = "% worse than M1 build (improvements clamp to 0, signed value in notes)"
 tier = "linux-reference-box"
 source = "ab:mem_unpipelined_ops_delta_pct"
+reader = "gate-run m2"
 measured_by = "gate-run m2: conns 512 pipeline 1"
 
 [[gate]]
@@ -55,6 +58,7 @@ comparator = "<="
 unit = "% worse than M1 build (improvements clamp to 0, signed value in notes)"
 tier = "linux-reference-box"
 source = "ab:mem_unpipelined_p999_delta_pct"
+reader = "gate-run m2"
 measured_by = "same row"
 
 [[gate]]
@@ -65,6 +69,7 @@ comparator = "<="
 unit = "% worse than M1 build (improvements clamp to 0, signed value in notes)"
 tier = "linux-reference-box"
 source = "ab:mem_ttl_ops_delta_pct"
+reader = "gate-run m2"
 measured_by = "gate-run m2: 1:1 set:get, PX 100..5000 — the mutation path the ns-mode branch lives on"
 
 [[gate]]
@@ -75,6 +80,7 @@ comparator = "<="
 unit = "% worse than M1 build (improvements clamp to 0, signed value in notes)"
 tier = "linux-reference-box"
 source = "ab:mem_ttl_p999_delta_pct"
+reader = "gate-run m2"
 measured_by = "same row"
 
 [[gate]]
@@ -85,6 +91,7 @@ comparator = "<="
 unit = "records"
 tier = "any"
 source = "tripwire:mem_only_log_records_appended"
+reader = "gate-run m2"
 measured_by = "gate-run m2: INFO log_records_appended summed across cells after every memory-only row; also hard-fails the run"
 
 # ---- STOP gates (S22 campaign; PENDING until their rows land) -----------
@@ -97,6 +104,7 @@ comparator = "<"
 unit = "%"
 tier = "linux-reference-box"
 source = "loadgen:everysec_penalty_pct"
+reader = "gate-run m2 --only-everysec"
 measured_by = "S22: A/B same workload, memory-mode vs everysec ns, same box, 3-5 replicates, fsync histograms attached"
 
 [[gate]]
@@ -107,6 +115,7 @@ comparator = ">="
 unit = "w/s"
 tier = "linux-reference-box"
 source = "loadgen:always_grouped_wps"
+reader = "gate-run m2 --only-always"
 measured_by = "S22: reference NVMe Gen4, grouped writers, fsync HDR histogram attached to the same run"
 
 [[gate]]
@@ -117,6 +126,7 @@ comparator = ">="
 unit = "GB/s/cell"
 tier = "linux-reference-box"
 source = "external:recovery_gbps_per_cell"
+reader = "replay.py"
 measured_by = "S13 artifact: per-cell replay throughput counters on the reference NVMe"
 
 [[gate]]
@@ -127,6 +137,7 @@ comparator = "<"
 unit = "s"
 tier = "linux-reference-box"
 source = "external:recovery_10gb_boot_s"
+reader = "s17.py boot"
 measured_by = "S15 artifact: timed cold boot, 8-cell 10 GB dataset"
 
 [[gate]]
@@ -137,6 +148,7 @@ comparator = "<="
 unit = "violations"
 tier = "any"
 source = "external:dst_sweep_violations"
+reader = "just durable-sweep"
 measured_by = "S19 sweep manifest + per-seed results, reproducible by seed"
 
 [[gate]]
@@ -147,6 +159,7 @@ comparator = "<="
 unit = "failures"
 tier = "any"
 source = "external:crash_matrix_failures"
+reader = "cargo test -p crash-matrix"
 measured_by = "S17 CI matrix run, every named fault point covered"
 
 [[gate]]
@@ -157,6 +170,7 @@ comparator = "<"
 unit = "us"
 tier = "linux-reference-box"
 source = "loadgen:ckpt_under_load_p999_us"
+reader = "gate-run m2"
 measured_by = "S12 pressure row: saturating writes + continuous checkpoints, foreground latency histogram"
 
 [[gate]]
@@ -167,6 +181,7 @@ comparator = "<="
 unit = "MiB peak-VmRSS delta (ckpt buffer domain is ~0.5 MiB/cell; a fork/COW would be dataset-sized)"
 tier = "linux-reference-box"
 source = "loadgen:ckpt_rss_overhead_mib"
+reader = "gate-run m2"
 measured_by = "S12 pressure row: identical fill+mix with interval 0 vs continuous cycling, VmRSS sampled at 100 ms in both legs; per-run ckpt_buffer_bytes gauge disclosed in the notes (the S22 attribution row binds the exact-budget assert)"
 
 [[gate]]
@@ -177,6 +192,7 @@ comparator = "<="
 unit = "% vs M1 artifact"
 tier = "linux-reference-box"
 source = "external:m0m1_regression_pct"
+reader = "sweep.py"
 measured_by = "S22: gate-run m0/m1 on the M2 tree A/B vs the archived baselines, same box"
 
 # ---- Tripwires (supporting; report-enforced in the same runs) ------------
@@ -189,6 +205,7 @@ comparator = "<="
 unit = "writes/iter"
 tier = "any"
 source = "tripwire:log_writes_per_iter"
+reader = "gate-run m2 --only-always"
 measured_by = "S22 durable rows: counter deltas around each replicate (L3)"
 
 [[gate]]
@@ -199,6 +216,7 @@ comparator = ">="
 unit = "acks per fsync"
 tier = "any"
 source = "tripwire:acks_per_fsync"
+reader = "gate-run m2 --only-always"
 informational = true
 measured_by = "S21: the always row computes acks_gated/fsyncs_completed and HARD-FAILS the run below the floor (report-enforced; the canary mode proves the wire fires); the verdict row stays informational — enforcement is in-row"
 
@@ -210,4 +228,5 @@ comparator = "<="
 unit = "%"
 tier = "any"
 source = "attribution_divergence_pct"
+reader = "gate-run m2"
 measured_by = "S22: domain counters incl. log staging + ckpt buffer vs VmRSS in the fill leg"

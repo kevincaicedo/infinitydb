@@ -621,6 +621,28 @@ impl ExtentRefs {
         self.refs.get(&addr).copied()
     }
 
+    /// Device bytes of the extent that the record at `addr` alone references, 0
+    /// where it has none or another record names it too: what the disk is given
+    /// back once that record is displaced.
+    #[must_use]
+    pub fn sole_device_bytes_at(&self, addr: u64) -> u64 {
+        let sole = self.refs.get(&addr).filter(|(id, _)| self.refcount(*id) == 1);
+        sole.map_or(0, |&(_, len)| inf_log::blob::extent_device_bytes(len))
+    }
+
+    /// Device bytes of the extents that a record references. O(extents).
+    #[must_use]
+    pub fn live_disk_bytes(&self) -> u64 {
+        let live = self.extents.values().map(|extent| extent.len);
+        live.map(inf_log::blob::extent_device_bytes).fold(0, u64::saturating_add)
+    }
+
+    /// Whether a dead extent is still on the disk: its unlink comes by itself.
+    #[must_use]
+    pub fn unlinks_owed(&self) -> bool {
+        !(self.parked.is_empty() && self.reclaimable.is_empty() && self.in_reclaim.is_empty())
+    }
+
     /// Live refcount of one extent (0 = unreferenced).
     #[must_use]
     pub fn refcount(&self, extent_id: u64) -> u64 {
@@ -696,6 +718,19 @@ mod tests {
 
     use super::*;
 
+    /// What a displaced record gives back is asked of its own extent: none where
+    /// another record names that one too, whatever was asked before.
+    #[test]
+    fn a_displaced_record_gives_back_the_extent_that_it_alone_names() {
+        let mut refs = ExtentRefs::new();
+        for (addr, id, len) in [(100, 7, 5_000), (200, 7, 5_000), (300, 8, 60_000)] {
+            refs.register(addr, id, len);
+        }
+        let given = [100, 300, 200, 400].map(|addr| refs.sole_device_bytes_at(addr));
+        let own = inf_log::blob::extent_device_bytes(60_000);
+        assert_eq!(given, [0, own, 0, 0], "the shared one, its own, the shared one, inline");
+    }
+
     #[test]
     fn device_accounting_never_wraps_across_reclaim_states() {
         let max_frames = (u128::from(u64::MAX) - inf_log::blob::BLOB_HEADER_BYTES as u128)
@@ -720,6 +755,28 @@ mod tests {
         refs.register(1, 1, max_data);
         refs.register(2, 2, max_data);
         assert_eq!(refs.stats().live_bytes, u64::MAX);
+    }
+
+    /// An overwritten record gives its extent's bytes back where it is the last to
+    /// name it, and an extent's unlink is owed from its death to its reclaim's end.
+    #[test]
+    fn an_extent_is_displaced_by_its_last_reference_and_owed_until_it_is_gone() {
+        let mut refs = ExtentRefs::new();
+        assert!(!refs.unlinks_owed());
+        refs.register(1, 7, 5_000);
+        assert_eq!(refs.sole_device_bytes_at(1), inf_log::blob::extent_device_bytes(5_000));
+        refs.register(2, 7, 5_000);
+        assert_eq!([1, 2, 3].map(|at| refs.sole_device_bytes_at(at)), [0; 3], "two name it");
+        assert_eq!(refs.live_disk_bytes(), inf_log::blob::extent_device_bytes(5_000), "once");
+        refs.note_death(1);
+        assert!(refs.sole_device_bytes_at(2) > 0 && !refs.unlinks_owed());
+        refs.note_death(2);
+        assert!(refs.unlinks_owed(), "parked");
+        refs.stamp(1);
+        assert!(refs.unlinks_owed(), "queued");
+        assert_eq!(refs.reclaim_work(1, 1).len(), 1);
+        assert!(refs.unlinks_owed(), "in hand");
+        assert_eq!(refs.live_disk_bytes(), 0);
     }
 
     #[test]

@@ -54,7 +54,9 @@ use crate::gaterun::{
     Measurements, env_gate, finish_report, load_gates, median, scrape_cells, spawn_infinityd,
     sum_field,
 };
+use crate::gates::Reader;
 use crate::load::{LoadSpec, run as run_load};
+use crate::node::{NodeFile, RunNodes};
 use crate::resp::{connect, request};
 
 mod index_memory;
@@ -145,8 +147,9 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     let replicates: usize = flags.usize_or("replicates", 3)?;
     let duration: u64 = flags.u64_or("duration", 10)?;
     let cells: u16 = flags.u16_or("cells", 4)?;
-    let infinityd = flags.str_or("infinityd-bin", &crate::cli::default_infinityd_bin());
-    let reference_box = flags.bool("reference-box");
+    let nodes = RunNodes::of(flags)?;
+    let infinityd = &nodes.candidate;
+    let reference_box = nodes.reference_box;
     // Server data lives on a real filesystem: an fsync against tmpfs
     // (p50 ~77 µs) measures nothing this row cares about.
     let data_root = flags.str_or("data-root", ".artifacts/m4.5/s29-gate-data");
@@ -203,7 +206,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
         if !only_s17 {
             return Err("--smoke is --only-s17's".into());
         }
-        return index_rows::smoke(flags, &infinityd, &data_root, &gates_list);
+        return index_rows::smoke(flags, infinityd, &data_root, &gates_list);
     }
 
     let env = env_gate(flags, measured_node(flags, cells)?)?;
@@ -212,7 +215,8 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     // a FUA arm on a memory filesystem refuses here.
     let root_fstype =
         crate::gaterun::admit_device_root(flags, std::path::Path::new(&data_root), reference_box)?;
-    let mut m = Measurements::new();
+    let mut m = Measurements::owing(&readers(flags)?);
+    m.drive = Some(crate::drive::Drive::of(flags)?);
     if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");
     }
@@ -239,20 +243,20 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!("index memory rows only · log {log}"),
         );
     }
     if only_s27 {
         m.note("--only-s27: the S29 scaling row was skipped; its gate keys are absent");
-        s27_write_repeat_row(flags, &infinityd, cells, duration, &data_root, &mut m)?;
+        s27_write_repeat_row(flags, infinityd, cells, duration, &data_root, &mut m)?;
         return finish_report(
             "m4.5",
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!("binary {infinityd} · cells {cells} · S27 row only · {arms_note}"),
         );
@@ -263,13 +267,13 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
         );
         let duration =
             if flags.get("duration").is_some() { duration } else { S39B_DEFAULT_DURATION_S };
-        s39b_recycle_row(flags, &infinityd, cells, duration, replicates, &data_root, &mut m)?;
+        s39b_recycle_row(flags, infinityd, cells, duration, replicates, &data_root, &mut m)?;
         return finish_report(
             "m4.5",
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!(
                 "binary {infinityd} · cells {cells} · {replicates} replicates · S39b row only · \
@@ -280,13 +284,13 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     if only_s14 {
         m.note("--only-s14: every other row was skipped; their gate keys are absent");
         let tier = if reference_box { scan_storm::Tier::Reference } else { scan_storm::Tier::Dev };
-        scan_storm::scan_storm_row(&infinityd, &data_root, &mut m, tier)?;
+        scan_storm::scan_storm_row(infinityd, &data_root, &mut m, tier)?;
         return finish_report(
             "m4.5",
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!("binary {infinityd} · 8 cells · 3 sessions · the .SCAN storm row only"),
         );
@@ -294,26 +298,26 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     if only_s17 {
         m.note("--only-s17: every other row was skipped; their gate keys are absent");
         let citable = env.citable(reference_box).then_some(&env);
-        index_rows::index_rows(flags, &infinityd, &data_root, &gates_list, citable, &mut m)?;
+        index_rows::index_rows(flags, infinityd, &data_root, &gates_list, citable, &mut m)?;
         return finish_report(
             "m4.5",
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &flags.str_or("artifacts-root", ".artifacts/m4.5/s17"),
             &format!("binary {infinityd} · the indexed corpus's rows only"),
         );
     }
     if only_s42 {
         m.note("--only-s42: every other row was skipped; their gate keys are absent");
-        s42_first_boot_row(flags, &infinityd, cells, duration, replicates, &data_root, &mut m)?;
+        s42_first_boot_row(flags, infinityd, cells, duration, replicates, &data_root, &mut m)?;
         return finish_report(
             "m4.5",
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!(
                 "binary {infinityd} · cells {cells} · {replicates} replicates · S42 stock \
@@ -329,11 +333,11 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             return Err("--s37-dbsize is a separate row from DEL and shadow throughput".into());
         }
         if dbsize {
-            s37measure::dbsize_row(flags, &infinityd, cells, replicates, &data_root, &mut m)?;
+            s37measure::dbsize_row(flags, infinityd, cells, replicates, &data_root, &mut m)?;
         } else if ticketed_del {
-            s37_ticketed_del_row(flags, &infinityd, cells, replicates, &data_root, &mut m)?;
+            s37_ticketed_del_row(flags, infinityd, cells, replicates, &data_root, &mut m)?;
         } else {
-            s37_row(flags, &infinityd, cells, duration, replicates, &data_root, &mut m)?;
+            s37_row(flags, infinityd, cells, duration, replicates, &data_root, &mut m)?;
         }
         let shipping = dbsize
             || ticketed_del
@@ -344,7 +348,7 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!(
                 "binary {infinityd}{} · cells {cells} · {replicates} replicates · S37 {} row \
@@ -367,13 +371,13 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     if only_s40 {
         m.note("--only-s40: every other row was skipped; their gate keys are absent");
         let duration = if flags.get("duration").is_some() { duration } else { 60 };
-        s40_stall_row(flags, &infinityd, cells, duration, replicates, &data_root, &mut m)?;
+        s40_stall_row(flags, infinityd, cells, duration, replicates, &data_root, &mut m)?;
         return finish_report(
             "m4.5",
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!(
                 "binary {infinityd} · cells {cells} · {replicates} legs · S40 row only · \
@@ -386,13 +390,13 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             "--only-s39d: the S29, S27, S35, S36 and S39b rows were skipped; their gate keys \
              are absent",
         );
-        s39d_recovery_row(flags, &infinityd, cells, replicates, &data_root, &mut m)?;
+        s39d_recovery_row(flags, infinityd, cells, replicates, &data_root, &mut m)?;
         return finish_report(
             "m4.5",
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!(
                 "binary {infinityd} · cells {cells} · {replicates} replicates · S39d row only · \
@@ -402,26 +406,26 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     }
     if only_s36 {
         m.note("--only-s36: the S29, S27 and S35 rows were skipped; their gate keys are absent");
-        s36_device_budget_row(flags, &infinityd, cells, duration, &data_root, &mut m)?;
+        s36_device_budget_row(flags, infinityd, cells, duration, &data_root, &mut m)?;
         return finish_report(
             "m4.5",
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!("binary {infinityd} · cells {cells} · S36 row only · {arms_note}"),
         );
     }
     if only_s35 {
         m.note("--only-s35: the S29 and S27 rows were skipped; their gate keys are absent");
-        s35_frame_pipeline_row(flags, &infinityd, cells, duration, replicates, &data_root, &mut m)?;
+        s35_frame_pipeline_row(flags, infinityd, cells, duration, replicates, &data_root, &mut m)?;
         return finish_report(
             "m4.5",
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!(
                 "binary {infinityd} · cells {cells} · {replicates} replicates · S35 row only · \
@@ -429,10 +433,12 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             ),
         );
     }
+    let idle_s = reference_idle_s(flags)?;
     m.note(format!(
         "row shape: {FILL_KEYS} keys × 1 KiB per namespace, tiered MEM-BUDGET {MEM_BUDGET}/cell \
          (demoter active), 100% SET closed-loop (pipeline 1), conns {CONNS_LOW} vs {CONNS_HIGH}, \
-         {duration}s legs, median of {replicates} replicates, fresh server + data-dir per replicate"
+         {duration}s legs, {idle_s}s idle before each, median of {replicates} replicates, fresh \
+         server + data-dir per replicate"
     ));
     m.note(
         "data-root must not be tmpfs — the row's fsyncs must hit a real device or the \
@@ -465,7 +471,9 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
         // this row would have compared the default against itself).
         extra.extend(crate::m2rows::pipeline_args(flags));
         let extra_refs: Vec<&str> = extra.iter().map(String::as_str).collect();
-        let server = spawn_infinityd(&infinityd, cells, &extra_refs)?;
+        m.await_drive(&dir, &format!("s29 rep{rep}"))?;
+        crate::m2rows::copy_probe_file(flags, std::path::Path::new(&dir))?;
+        let server = spawn_infinityd(infinityd, cells, &extra_refs)?;
         let port = server.port;
 
         create_ns(
@@ -507,12 +515,15 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
             }
         }
 
+        m.tell_node(&format!("s29 rep{rep}"), true, &scrape_cells(port, cells)?);
+
         for (ns, conns) in [
             ("s29tiered", CONNS_LOW),
             ("s29tiered", CONNS_HIGH),
             ("s29flat", CONNS_LOW),
             ("s29flat", CONNS_HIGH),
         ] {
+            s35_idle(idle_s, &format!("s29 rep{rep} {ns} c{conns}"));
             let sample = write_leg(port, ns, conns, duration, cells, &mut raw, rep)?;
             match (ns, conns) {
                 ("s29tiered", CONNS_LOW) => {
@@ -564,9 +575,9 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
              gate keys are absent",
         );
     } else {
-        s27_write_repeat_row(flags, &infinityd, cells, duration, &data_root, &mut m)?;
-        s35_frame_pipeline_row(flags, &infinityd, cells, duration, replicates, &data_root, &mut m)?;
-        s36_device_budget_row(flags, &infinityd, cells, duration, &data_root, &mut m)?;
+        s27_write_repeat_row(flags, infinityd, cells, duration, &data_root, &mut m)?;
+        s35_frame_pipeline_row(flags, infinityd, cells, duration, replicates, &data_root, &mut m)?;
+        s36_device_budget_row(flags, infinityd, cells, duration, &data_root, &mut m)?;
     }
 
     finish_report(
@@ -574,10 +585,55 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
         &gates_list,
         &m,
         &env,
-        reference_box,
+        &nodes,
         &artifacts_root,
         &format!("binary {infinityd} · cells {cells} · {replicates} replicates · {arms_note}"),
     )
+}
+
+/// The commands a `gate-run m4.5` covers, whose rows it owes (ADR-0132 A1).
+/// Without an `--only-*` it runs four of them.
+///
+/// # Errors
+/// An unknown name in `--parts`.
+pub(crate) fn readers(flags: &Flags) -> Result<Vec<Reader>, String> {
+    if flags.get("index-memory").is_some() {
+        return Ok(vec![Reader::IndexMemory]);
+    }
+    if flags.bool("only-s17") {
+        return Ok(index_rows::Part::of(flags)?
+            .into_iter()
+            .map(index_rows::Part::reader)
+            .collect());
+    }
+    if flags.bool("only-s14") {
+        return Ok(Vec::new());
+    }
+    if flags.bool("only-s37") {
+        return Ok(if flags.bool("s37-dbsize") || flags.bool("s37-ticketed-del") {
+            Vec::new()
+        } else if flags.bool("s37-shadow") {
+            vec![Reader::S37Shadow]
+        } else if flags.get("s37-cold-read-qd").is_some() {
+            vec![Reader::S37ColdReadQd]
+        } else {
+            vec![Reader::S37Ceiling]
+        });
+    }
+    let alone = [
+        ("only-s27", Reader::S27),
+        ("only-s29", Reader::S29),
+        ("only-s35", Reader::S35),
+        ("only-s36", Reader::S36),
+        ("only-s39b", Reader::S39b),
+        ("only-s39d", Reader::S39d),
+        ("only-s40", Reader::S40),
+        ("only-s42", Reader::S42),
+    ];
+    Ok(match alone.into_iter().find(|(flag, _)| flags.bool(flag)) {
+        Some((_, reader)) => vec![reader],
+        None => vec![Reader::S29, Reader::S27, Reader::S35, Reader::S36],
+    })
 }
 
 /// The node a run's figures come from: the storm row's floats, the indexed
@@ -609,7 +665,7 @@ fn measured_node(flags: &Flags, cells: u16) -> Result<MeasuredNode, String> {
 /// section proves the regime engaged.
 fn s27_write_repeat_row(
     flags: &Flags,
-    infinityd: &str,
+    infinityd: &NodeFile,
     cells: u16,
     duration: u64,
     data_root: &str,
@@ -623,9 +679,14 @@ fn s27_write_repeat_row(
     let mut raw = String::new();
     let mut replies_total: u64 = 0;
     let mut busy_total: u64 = 0;
+    // Before each leg-set, never between its repeats: whether they decay is the row.
+    let idle_s = reference_idle_s(flags)?;
+    s35_idle(idle_s, "the s27 provoked set");
     {
+        m.await_drive(&s27_dir(data_root), "s27 provoked")?;
         let (server, port) = s27_spawn(flags, infinityd, cells, data_root, Some(1))?;
         let before = scrape_cells(port, cells)?;
+        m.tell_node("s27 provoked", false, &before);
         for rep in 0..S27_REPEATS {
             let report = s27_leg(port, "s27press", 4, duration)?;
             check_non_busy(&report, &format!("s27 provoked rep{rep}"))?;
@@ -646,7 +707,8 @@ fn s27_write_repeat_row(
             .unwrap_or(0);
         raw.push_str(&format!(
             "provoked regime: parked_total(delta)={parked} \
-             write_stall_p99_us(worst cell)={stall_p99}\n"
+             write_stall_p99_us(worst cell)={stall_p99} {}\n",
+            leg_sync(&before, &after)
         ));
         if parked == 0 {
             m.note(
@@ -674,8 +736,12 @@ fn s27_write_repeat_row(
     let mut max_us_worst: u64 = 0;
     let mut first_rep_ops_per_sec = 0.0f64;
     let mut last_rep_ops_per_sec = 0.0f64;
+    s35_idle(idle_s, "the s27 D5 set");
     {
+        m.await_drive(&s27_dir(data_root), "s27 D5")?;
         let (server, port) = s27_spawn(flags, infinityd, cells, data_root, None)?;
+        let before = scrape_cells(port, cells)?;
+        m.tell_node("s27 D5", false, &before);
         for rep in 0..S27_REPEATS {
             let report = s27_leg(port, "s27press", 1, duration)?;
             check_non_busy(&report, &format!("s27 d5 rep{rep}"))?;
@@ -691,6 +757,8 @@ fn s27_write_repeat_row(
                 report.ops_per_sec, report.p99_us, report.max_us, report.busy_retryable
             ));
         }
+        let after = scrape_cells(port, cells)?;
+        raw.push_str(&format!("d5-shape regime: {}\n", leg_sync(&before, &after)));
         drop(server);
     }
 
@@ -718,6 +786,13 @@ fn s27_write_repeat_row(
 /// tail goes bimodal — 7 of 18 preview runs at 20 s, 0 of 9 at 40 s).
 /// `--leg-idle-s` overrides; 0 for harness smoke.
 const S35_LEG_IDLE_S: u64 = 40;
+
+/// The idle before a drive leg of S27's and S29's rows and of M2's: on the reference box
+/// `--leg-idle-s`, [`S35_LEG_IDLE_S`] where it is not given; elsewhere none.
+pub(crate) fn reference_idle_s(flags: &Flags) -> Result<u64, String> {
+    let default = if flags.bool("reference-box") { S35_LEG_IDLE_S } else { 0 };
+    flags.u64_or("leg-idle-s", default)
+}
 
 /// The S35 AC shape: the closed loop S33's bound-2 arm lost.
 const S35_CONNS_AC: usize = 32;
@@ -787,7 +862,7 @@ struct S35Leg {
 #[allow(clippy::too_many_arguments)] // orchestration script
 fn s35_frame_pipeline_row(
     flags: &Flags,
-    infinityd: &str,
+    infinityd: &NodeFile,
     cells: u16,
     duration: u64,
     replicates: usize,
@@ -1171,6 +1246,8 @@ struct S36Leg {
     cpu_pct: f64,
     parked: u64,
     write_stall_p99_us: u64,
+    /// [`leg_sync`] of this leg.
+    leg_sync: String,
 }
 
 /// The M4.5-S36 device-budget row (ADR-0088 D7/D9). On the device root:
@@ -1187,7 +1264,7 @@ struct S36Leg {
 /// root the admission rule exempts, labelled): the 0.85× denominator.
 fn s36_device_budget_row(
     flags: &Flags,
-    infinityd: &str,
+    infinityd: &NodeFile,
     cells: u16,
     duration: u64,
     data_root: &str,
@@ -1205,18 +1282,21 @@ fn s36_device_budget_row(
     // offered-rate max leg.
     let dir = format!("{data_root}/s36-device");
     s35_idle(idle_s, &format!("s36 device leg ({cells} cells)"));
+    m.await_drive(&dir, "s36 device")?;
     let (server, port) = s36_spawn(flags, infinityd, cells, &dir, None)?;
+    m.tell_node("s36 device", false, &scrape_cells(port, cells)?);
     let device = s36_write_leg(&server, port, cells, 2 * duration, None)?;
     raw.push_str(&format!(
         "device closed-loop c32 everysec ops/s={:<8.0} p99_us={:<7.0} max_us={:<8.0} \
-         server_cpu_pct={:<5.0} parked={} write_stall_p99_us={}
+         server_cpu_pct={:<5.0} parked={} write_stall_p99_us={} {}
 ",
         device.ops_per_sec,
         device.p99_us,
         device.max_us,
         device.cpu_pct,
         device.parked,
-        device.write_stall_p99_us
+        device.write_stall_p99_us,
+        device.leg_sync
     ));
     let infos = scrape_cells(port, cells)?;
     let undefined = crate::gaterun::max_field(&infos, "write_amp_log_checkpoint_undefined");
@@ -1273,14 +1353,15 @@ fn s36_device_budget_row(
     let paced = s36_write_leg(&server, port, cells, duration, Some(offered))?;
     raw.push_str(&format!(
         "device offered-rate c32 P16 target={offered} everysec achieved ops/s={:<8.0} \
-         p99_us={:<7.0} max_us={:<8.0} refused_pct={:.2} server_cpu_pct={:<5.0} parked={}
+         p99_us={:<7.0} max_us={:<8.0} refused_pct={:.2} server_cpu_pct={:<5.0} parked={} {}
 ",
         paced.ops_per_sec,
         paced.p99_us,
         paced.max_us,
         paced.refused_pct,
         paced.cpu_pct,
-        paced.parked
+        paced.parked,
+        paced.leg_sync
     ));
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1344,7 +1425,7 @@ fn s36_device_budget_row(
 /// control runs the flush class and says so).
 fn s36_spawn(
     flags: &Flags,
-    infinityd: &str,
+    infinityd: &NodeFile,
     cells: u16,
     dir: &str,
     barrier_override: Option<&str>,
@@ -1432,14 +1513,30 @@ fn s36_write_leg(
         parked: sum_field(&after, "log_admission_parked_total")
             .saturating_sub(sum_field(&before, "log_admission_parked_total")),
         write_stall_p99_us: crate::gaterun::max_field(&after, "log_write_stall_p99_us"),
+        leg_sync: leg_sync(&before, &after),
     })
+}
+
+/// The last field of a drive leg's raw line: a sync at least so slow ended
+/// during this leg, on its worst cell; 0 where none is shown. The node's own
+/// figure is since its boot, and legs share a node, so only a rise is the
+/// leg's: quick syncs never raise a percentile. A slow one that raises
+/// nothing is not told, and the leg is then judged as it reads (ADR-0279 D9).
+fn leg_sync(
+    before: &[std::collections::BTreeMap<String, String>],
+    after: &[std::collections::BTreeMap<String, String>],
+) -> String {
+    let p999 =
+        |cell| crate::gaterun::max_field(std::slice::from_ref(cell), "fsync_latency_p999_us");
+    let risen = before.iter().zip(after).filter(|(was, is)| p999(is) > p999(was));
+    format!("leg_sync_us={}", risen.map(|(_, is)| p999(is)).max().unwrap_or(0))
 }
 
 /// Drive-state idle before a durable leg (disclosed on stdout so a
 /// reader of the terminal log can see the campaign rule being applied).
-fn s35_idle(idle_s: u64, leg: &str) {
+pub(crate) fn s35_idle(idle_s: u64, leg: &str) {
     if idle_s > 0 {
-        println!("  s35: {idle_s}s drive-state idle before {leg}");
+        println!("  {idle_s}s drive-state idle before {leg}");
         #[allow(clippy::disallowed_methods)] // bench orchestration idle, not cell code
         std::thread::sleep(Duration::from_secs(idle_s));
     }
@@ -1449,7 +1546,7 @@ fn s35_idle(idle_s: u64, leg: &str) {
 /// durable arms and creates + fans the flat `always` namespace.
 fn s35_spawn(
     flags: &Flags,
-    infinityd: &str,
+    infinityd: &NodeFile,
     cells: u16,
     dir: &str,
 ) -> Result<(crate::gaterun::ServerGuard, u16), String> {
@@ -1547,19 +1644,25 @@ fn s35_write_leg(
     })
 }
 
+/// Where both of the S27 row's nodes keep their data, one after the other.
+fn s27_dir(data_root: &str) -> String {
+    format!("{data_root}/s27")
+}
+
 /// Spawns the S27 row's server (fresh data dir per spawn; optional
 /// shrunk staging = the provoked regime) and creates + fans both
 /// namespaces.
 fn s27_spawn(
     flags: &Flags,
-    infinityd: &str,
+    infinityd: &NodeFile,
     cells: u16,
     data_root: &str,
     staging_mib: Option<u32>,
 ) -> Result<(crate::gaterun::ServerGuard, u16), String> {
-    let dir = format!("{data_root}/s27");
+    let dir = s27_dir(data_root);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{dir}: {e}"))?;
+    crate::m2rows::copy_probe_file(flags, std::path::Path::new(&dir))?;
     let mut extra: Vec<String> = vec!["--data-dir".into(), dir];
     if let Some(mib) = staging_mib {
         extra.push("--log-staging-mib".into());
@@ -1757,8 +1860,13 @@ fn write_leg(
     raw.push_str(&format!(
         "rep{rep} {ns:<9} c{conns:<3} ops/s={:<8.0} p50_us={:<6} p99_us={:<7} p999_us={:<7} \
          busy={} acks/fsync={group:.2} flush_rounds={rounds} cold_reads={cold} \
-         promotions={promos}\n",
-        report.ops_per_sec, report.p50_us, report.p99_us, report.p999_us, report.busy_retryable
+         promotions={promos} {}\n",
+        report.ops_per_sec,
+        report.p50_us,
+        report.p99_us,
+        report.p999_us,
+        report.busy_retryable,
+        leg_sync(&before, &after)
     ));
     Ok(LegSample {
         ops_per_sec: report.ops_per_sec,
@@ -1773,7 +1881,52 @@ mod tests {
 
     fn leg(ops_per_sec: f64, max_us: f64, refused_pct: f64) -> S36Leg {
         let (p99_us, cpu_pct, parked, write_stall_p99_us) = (0.0, 0.0, 0, 0);
-        S36Leg { ops_per_sec, p99_us, max_us, refused_pct, cpu_pct, parked, write_stall_p99_us }
+        S36Leg {
+            ops_per_sec,
+            p99_us,
+            max_us,
+            refused_pct,
+            cpu_pct,
+            parked,
+            write_stall_p99_us,
+            leg_sync: String::new(),
+        }
+    }
+
+    /// The field that the reader of a drive leg's line looks for, over the
+    /// scrapes of legs that share a node.
+    #[test]
+    fn a_drive_legs_line_ends_with_the_slow_sync_of_that_leg_alone() {
+        let node = |p999: [u64; 2]| {
+            p999.map(|us| {
+                let info = format!("fsync_latency_p99_us:900000\r\nfsync_latency_p999_us:{us}\r\n");
+                crate::resp::parse_info(info.as_bytes())
+            })
+        };
+        let leg = |was, is| leg_sync(&node(was), &node(is));
+        assert_eq!(leg([0, 0], [9540, 398_767]), "leg_sync_us=398767", "a fresh node's first");
+        assert_eq!(leg([9540, 398_767], [9540, 398_767]), "leg_sync_us=0", "an earlier leg's");
+        assert_eq!(leg([9540, 398_767], [14_206, 398_767]), "leg_sync_us=14206", "cell by cell");
+        assert_eq!(leg([9540, 398_767], [9540, 41_711]), "leg_sync_us=0", "diluted");
+        assert_eq!(leg_sync(&[], &[]), "leg_sync_us=0");
+    }
+
+    /// What [`leg_sync`] rests on: quick syncs never raise the percentile
+    /// that the node tells.
+    #[test]
+    fn only_a_new_slow_sync_raises_the_nodes_percentile() {
+        let mut hist = inf_foundation::LogHistogram::new();
+        for slow in [0, 1, 3] {
+            (0..slow).for_each(|_| hist.record(400_000));
+            for _ in 0..3000 {
+                let was = hist.percentile(99.9);
+                hist.record(5000);
+                assert!(hist.percentile(99.9) <= was.max(5000));
+            }
+        }
+        let was = hist.percentile(99.9);
+        (0..20).for_each(|_| hist.record(400_000));
+        assert!(was <= 5120 && hist.percentile(99.9) >= 400_000, "from {was}");
     }
 
     /// The bar is read at the comparators' rate or above it, and only where

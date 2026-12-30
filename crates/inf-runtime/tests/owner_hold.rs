@@ -548,18 +548,20 @@ fn direct(dir: &Path) -> std::fs::OpenOptions {
 
 /// A node's life, as far as its writes go: both locks, the ring over the
 /// directory, `frames` writes of a sparse file, and SIGKILL of itself as their
-/// submit returns. A kill from outside comes too late to leave any.
+/// submit returns. A kill from outside comes too late to leave any. Every write reads the one
+/// frame, so the kernel frees 4 MiB and not `frames` times that before it is dead.
 fn dead_owner(dir: &Path, frames: usize) -> ! {
     let lock = File::options().write(true).open(dir.join("LOCK")).expect("LOCK");
     lock.try_lock().expect("the last owner is dead");
     let mut driver = pinned(hold(dir));
     let file = direct(dir).open(dir.join("frames")).expect("frames");
+    let bytes: &'static [u8] = frame(0x5a);
     for at in 0..frames {
         driver.push(IoOp::LogWrite {
             fd: file.as_raw_fd(),
             offset: FileOffset::new((at * FRAME_BYTES) as u64).expect("a file offset"),
             // SAFETY: the bytes are leaked: they outlive the ring.
-            data: unsafe { StableBytes::new(frame(0x5a)) },
+            data: unsafe { StableBytes::new(bytes) },
             token: CompletionToken::new(TokenClass::LogWrite, at as u32, 0),
             barrier: WriteBarrier::WriteThrough,
         });
@@ -621,14 +623,19 @@ fn vacuous(why: &str) {
 /// can land (ADR-0222 D1.2): a real ring, a real device, a real kill. Read with
 /// `LOCK` alone (A, each frame's ends), with the directory too (B, the ends and
 /// then whole), and 2 s later (C); B is C in every run. A run is engaged when a
-/// frame's ends are absent at A and it is whole at C; fewer than 5 of 24 doubles
-/// the frames, to 192 MiB, and fewer there is `VACUOUS`.
+/// frame's ends are absent at A and it is whole at C: 24 runs and more, to 120,
+/// until 5 are, and fewer there is `VACUOUS`.
 // nextest-long: 49 s
 #[test]
 fn nothing_of_a_killed_owners_ring_lands_once_the_directory_is_locked() {
     const NAME: &str = "nothing_of_a_killed_owners_ring_lands_once_the_directory_is_locked";
     const RUNS: usize = 24;
+    const RUNS_MOST: usize = 120;
     const ENGAGED: usize = 5;
+    /// Few: a dying process waits until its workers have handed each write to the drive, and so
+    /// for all but the last of many. Which few outlive it moves with the CPU's clock and the
+    /// drive's state: on one of 7 GB/s each of these read from 0 or 1 of 60 to 33 or 60.
+    const FRAMES: [usize; 5] = [3, 1, 2, 4, 5];
     if let Ok(owner) = std::env::var(DEAD_OWNER) {
         let (frames, dir) = owner.split_once(':').expect("frames:dir");
         dead_owner(Path::new(dir), frames.parse().expect("frames"));
@@ -640,40 +647,37 @@ fn nothing_of_a_killed_owners_ring_lands_once_the_directory_is_locked() {
     }
     File::create(dir.join("LOCK")).expect("LOCK");
     let (into, test) = (frame(0), std::env::current_exe().expect("this test"));
-    let mut said = String::new();
-    for frames in [3, 6, 12, 24, 48] {
-        let mut engaged = 0;
-        for run in 0..RUNS {
-            let file = direct(&dir).open(dir.join("frames")).expect("frames");
-            file.set_len(0).expect("empty");
-            file.set_len((frames * FRAME_BYTES) as u64).expect("sparse");
-            file.sync_all().expect("sync");
-            let mut owner = std::process::Command::new(&test);
-            owner.args(["--exact", NAME]).env(DEAD_OWNER, format!("{frames}:{}", dir.display()));
-            owner.stdout(Stdio::null()).stderr(Stdio::piped());
-            let child = {
-                let _alone = no_child_starts();
-                owner.spawn().expect("a child")
-            };
-            let died = child.wait_with_output().expect("the child's end");
-            let signal = std::os::unix::process::ExitStatusExt::signal(&died.status);
-            assert_eq!(signal, Some(libc::SIGKILL), "{}", String::from_utf8_lossy(&died.stderr));
-            let lock = File::options().write(true).open(dir.join("LOCK")).expect("LOCK");
-            lock.try_lock().expect("the owner is dead");
-            let a = read_ends(&file, frames, into);
-            assert!(freed_in_time(&dir), "the ring never gave the directory back");
-            let b = (read_ends(&file, frames, into), read_frames(&file, frames, into));
-            std::thread::sleep(Duration::from_secs(2));
-            let c = (read_ends(&file, frames, into), read_frames(&file, frames, into));
-            assert_eq!(b, c, "run {run} of {frames} frames: a dead owner's write landed (B, C)");
-            let late = a.iter().zip(&c.1).any(|(a, c)| *a == [false; 2] && *c == Read::Whole);
-            engaged += usize::from(late);
+    let (mut runs, mut engaged) = (0, 0);
+    while runs < RUNS || engaged < ENGAGED {
+        if runs == RUNS_MOST {
+            return vacuous(&format!("this device showed {engaged} late writes in {runs} runs"));
         }
-        said.push_str(&format!("{frames} frames: {engaged} of {RUNS} engaged; "));
-        if engaged >= ENGAGED {
-            println!("{said}");
-            return;
-        }
+        let frames = FRAMES[runs % FRAMES.len()];
+        let file = direct(&dir).open(dir.join("frames")).expect("frames");
+        file.set_len(0).expect("empty");
+        file.set_len((frames * FRAME_BYTES) as u64).expect("sparse");
+        file.sync_all().expect("sync");
+        let mut owner = std::process::Command::new(&test);
+        owner.args(["--exact", NAME]).env(DEAD_OWNER, format!("{frames}:{}", dir.display()));
+        owner.stdout(Stdio::null()).stderr(Stdio::piped());
+        let child = {
+            let _alone = no_child_starts();
+            owner.spawn().expect("a child")
+        };
+        let died = child.wait_with_output().expect("the child's end");
+        let signal = std::os::unix::process::ExitStatusExt::signal(&died.status);
+        assert_eq!(signal, Some(libc::SIGKILL), "{}", String::from_utf8_lossy(&died.stderr));
+        let lock = File::options().write(true).open(dir.join("LOCK")).expect("LOCK");
+        lock.try_lock().expect("the owner is dead");
+        let a = read_ends(&file, frames, into);
+        assert!(freed_in_time(&dir), "the ring never gave the directory back");
+        let b = (read_ends(&file, frames, into), read_frames(&file, frames, into));
+        std::thread::sleep(Duration::from_secs(2));
+        let c = (read_ends(&file, frames, into), read_frames(&file, frames, into));
+        assert_eq!(b, c, "run {runs}, {frames} frames: a dead owner's write landed (B, C)");
+        let late = a.iter().zip(&c.1).any(|(a, c)| *a == [false; 2] && *c == Read::Whole);
+        engaged += usize::from(late);
+        runs += 1;
     }
-    vacuous(&format!("this device showed no late write: {said}"));
+    println!("{engaged} of {runs} engaged");
 }

@@ -63,7 +63,7 @@ live keys.
 | `TTL` | full | M0 | readonly fast | 2 | 23 | 22 | a clamped deadline reads as the u40 bound (ADR-0111) |
 | `PTTL` | full | M0 | readonly fast | 2 | 3 | 3 | a clamped deadline reads as the u40 bound (ADR-0111) |
 | `PERSIST` | full | M0 | write fast | 2 | 3 | 3 |  |
-| `INFO` | partial | M0 | admin | -1 | 1 | 1 | sections + field vocabulary present; every name appears once per reply — `# Memory` and `# Keyspace` are the node fold (`memory_scope`/`keyspace_scope`, the attribution family under `used_memory_*`, `used_memory_pool` = the figure `maxmemory` compares against (ADR-0068 A2), the process-wide `process_rss`; `# Keyspace` lags a peer's publish by ≤ one period, `DBSIZE` is exact), `# Stats` carries `expiry_debt_ms` (the worst wheel debt across every store) and two pub/sub sums, the same fold under `pubsub_sums_scope`, and the node's `stderr_lines_unwritten` (lines said and not written to standard error); `# Tiering` and `# Tripwires` are this cell's slice only (`tripwire_scope:cell`; ADR-0122 D3 + A1 + A2); `# Persistence` is this cell's slice except the values it renders from node state, among them `loading` and the `loading_*` fields, the catalog writer's `ns_drop_*`, `ns_ddl_*` and `catalog_epoch` fields, the oldest cell's `everysec_uncovered_age_ms` and its maximum, and the `recover_node_tier_` fields; an unknown section name selects nothing (empty body, Redis shape); the `idx_*` stat lines are this cell's, cumulative per boot, fields Redis lacks, among them the index states' `idx_backfill_queued`, `idx_walk_ticks_cut` and `idx_attach_defects` and the maintenance meter's `idx_meter_refused`, `idx_meter_removal_degraded`, `idx_prune_counted`, `idx_kept_struck` and `idx_death_runs_cut`, and the admits' `idx_prospect_refused` (ADR-0227 D8); client-smoke CI is the open M1-S14 AC |
+| `INFO` | partial | M0 | admin | -1 | 1 | 1 | sections + field vocabulary present; every name appears once per reply — `# Memory` and `# Keyspace` are the node fold (`memory_scope`/`keyspace_scope`, the attribution family under `used_memory_*`, `used_memory_pool` = the figure `maxmemory` compares against (ADR-0068 A2), the process-wide `process_rss`, the tiered budgets' sum against this process's memory under `tiering_budget_*`; `# Keyspace` lags a peer's publish by ≤ one period, `DBSIZE` is exact), `# Stats` carries `expiry_debt_ms` (the worst wheel debt across every store) and two pub/sub sums, the same fold under `pubsub_sums_scope`, and the node's `stderr_lines_unwritten` (lines said and not written to standard error); `# Tiering` and `# Tripwires` are this cell's slice only (`tripwire_scope:cell`; ADR-0122 D3 + A1 + A2); `# Persistence` is this cell's slice except the values it renders from node state, among them `loading` and the `loading_*` fields, the catalog writer's `ns_drop_*`, `ns_ddl_*` and `catalog_epoch` fields, the oldest cell's `everysec_uncovered_age_ms` and its maximum, and the `recover_node_tier_` fields; an unknown section name selects nothing (empty body, Redis shape); the `idx_*` stat lines are this cell's, cumulative per boot, fields Redis lacks, among them the index states' `idx_backfill_queued`, `idx_walk_ticks_cut` and `idx_attach_defects` and the maintenance meter's `idx_meter_refused`, `idx_meter_removal_degraded`, `idx_prune_counted`, `idx_kept_struck` and `idx_death_runs_cut`, and the admits' `idx_prospect_refused` (ADR-0227 D8); client-smoke CI is the open M1-S14 AC |
 | `COMMAND` | partial | M0 | admin | -1 | 3 | 2 | COMMAND DOCS is an honest empty map; the registry covers the implemented surface only |
 | `MGET` | full | M1 | readonly fast | -2 | 4 | 4 |  |
 | `MSET` | partial | M1 | write denyoom | -3 | 4 | 1 | bulk values are bounded by `proto-max-bulk-len` (default 16 MiB — the record bound; Redis 512 MiB): a longer one is a protocol error that closes the connection, as in Redis past its own cap (ADR-0122); the whole frame is bounded at the bulk cap + 64 KiB (Redis bounds the query buffer separately at 1 GiB); a bounds error (a key or a value over its limit) implies no mutation on a single-cell, non-tiered path only: a cross-cell `MSET` skips the bounds pre-pass, applies each local pair whose `SET` succeeds and, when no local pair failed, sends each remote pair to its owner, which applies or refuses it on its own, and a tiered `MSET` refuses a pair above the namespace's BLOB-MAX, or one no empty log staging buffer holds, before its first pair, then applies pair by pair and stops at the first other error (the log out of space among them), so either can answer an error after applying some of the pairs (on a tiered namespace, a prefix); on a durable namespace that is not tiered, a single-cell `MSET` is bounded as one command: refused before its first pair where the conservative estimate of all its pairs' records is above an empty log staging buffer; an out-of-memory refusal part-way keeps the pairs already applied on every path |
@@ -348,13 +348,19 @@ What every `JSON.*` command shares; it makes each with a path `partial` at least
 
 Durable namespaces under log-staging pressure **pace** (the reply is
 delayed while the command stays suspended) instead of erroring — every
-path, local and fabric-routed (ADR-0083 D1). Redis has no equivalent
+path, local and fabric-routed (ADR-0083 D1). That wait has no bound yet while
+other writes keep the buffer full ([deployment](deployment.md), *Durable writes
+that outrun the disk*). Redis has no equivalent
 surface (no durable log). Mainstream Redis clients do not auto-retry
 `-BUSY`, which is why refusal is not the design response to pressure;
 the remaining typed `-BUSY` emitters are the document exact late
 admission and the tiered cold-read queue cap, both counted
 (`log_admission_busy`) and expected ≈ 0 — a climbing rate is a finding,
-not designed behaviour. One more is a tiered command's: when other clients
+not designed behaviour. The first of them judges an edit in place too: a
+`JSON.NUMINCRBY`, `JSON.NUMMULTBY` or `JSON.TOGGLE` of a document whose image
+is within some 300 bytes of the staging bound below (1,500 under the longest
+key, and four more for each byte of its path) can answer it while other writes
+wait in the buffer. One more is a tiered command's: when other clients
 or compaction move its key's record inside every wait of it, past 32 restarts
 it answers `BUSY the key kept changing under this command's cold reads —
 retry`, with nothing of that key changed. More than 32 clients that rewrite
@@ -370,7 +376,8 @@ default `--log-staging-mib 4`** (2 MiB − 44 B under the measured
 `--frames-in-flight 3 --log-staging-mib 2` arm, ADR-0087 D1). It is judged per
 command, by a conservative estimate of all the command logs: a `SET` is refused
 from about 190 bytes plus twice the key under it, and an `MSET` by its pairs
-together, though each would fit (a document by its exact record). A tiered
+together, though each would fit (a document by its exact record and an expiry's,
+which it need not have). A tiered
 namespace judges pair by pair, each by its record and 40 bytes. The bound is below the
 16 MiB − 1 record-format cap memory namespaces honour in full; tiered
 namespaces route values at or above `BLOB-THRESHOLD` out of line, where the
@@ -408,17 +415,25 @@ second, a write can stay unsafe for several seconds. A write that may not be
 lost belongs in an `FSYNC always` namespace.
 
 A killed process loses the `everysec` records that are still in its memory, the
-**process-crash** exposure. Under the frame-fill policy (M4.5-S39a, ADR-0089;
-on by default at `--fill-window-us 1000` since the third amendment of
-2026-08-22 — the rerun at the shipping K = 1 / 4 MiB; 0 turns it off) a
-barrier-less frame on an aligned segment may hold un-sealed for up to the
-window before it reaches the device, so the exposure is about 1 ms of writes
-per cell and the log write in flight, where Redis's AOF buffer reaches the page
-cache every event loop. It is longer while a frame waits for something else:
+**process-crash** exposure. Under the frame-fill policy (ADR-0277; on by default
+at `--fill-window-us 1000`, 0 turns it off) a frame that nothing waits for may
+hold un-sealed for up to the window before it is written, on either barrier
+class, so the exposure is about 1 ms of writes per cell and the log write in
+flight, where Redis's AOF buffer reaches the page cache every event loop. A cell
+with nothing else to do wakes on a whole millisecond, so there it is under 2 ms.
+It is longer while a frame waits for something else:
 for the log writes in flight before a flush or a new segment, or for the
 flushes of large values written beside it, which on a slow disk can take
 seconds. The fill window adds at most its own length to the power-loss window;
 `always` acks are never held (their frames carry the barrier the ack waits on).
+
+That one log write can hold much. A cell on the FLUSH class has one out at a time,
+three on the FUA class. While they last, `everysec` writes are answered and wait in
+the next staging buffer, and then go out as one frame. So where the disk or a busy
+machine is slow to take a write, a kill can lose all that a cell answered since the
+last one that ended: at most the buffers it has, two of `--log-staging-mib` on the
+FLUSH class and four on the FUA class, 4 MiB each by default. No limit in time
+stands beside that yet (ADR-0263 D2 is not built). `always` loses no acked write.
 
 On the FLUSH class (a device the probe ruled `flush`, or `--device-probe off`
 with no model) a due barrier frame on a packed segment may wait, bounded, for

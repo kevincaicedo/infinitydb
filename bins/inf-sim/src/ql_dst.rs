@@ -35,6 +35,7 @@ macro_rules! count {
     };
 }
 
+mod ambient;
 mod ddl;
 mod judge;
 pub(crate) mod lines;
@@ -43,6 +44,7 @@ mod statement;
 mod storm;
 mod ttl;
 
+pub use ambient::{AmbientFold, AmbientReport, run_ambient_single};
 pub use ddl::QlDdlScenario;
 pub use storm::StormScenario;
 pub use ttl::QlTtlScenario;
@@ -58,7 +60,7 @@ use inf_store::NsId;
 
 use crate::backfill::{BackfillScenario, base};
 use crate::driver::{Clause, Violations};
-use crate::durable::{MiniClient, Node, TraceObserver, boot, build_disk};
+use crate::durable::{DurableScenario, MiniClient, Node, TraceObserver, boot, build_disk};
 use shadow::{Mark, Shadow, Write};
 use statement::Fields;
 
@@ -316,6 +318,8 @@ pub(crate) struct Life {
     pub(crate) node: Node,
     pub(crate) rng: SplitMix64,
     pub(crate) clock: Rc<VirtualClock>,
+    /// The node's shape, which a boot after a cut takes again.
+    scenario: DurableScenario,
     disk: SimDisk,
     observer: TraceObserver,
     pub(crate) step_ns_max: u64,
@@ -350,8 +354,7 @@ impl Life {
         let backfill = BackfillScenario { seed, cells, docs: 0, step_ns_max };
         // A frame holds a large document whole: segments of 4 MiB, the
         // harness's most per buffer (ADR-0221 D3).
-        let scenario =
-            crate::durable::DurableScenario { segment_bytes: 4 << 20, ..base(&backfill) };
+        let scenario = DurableScenario { segment_bytes: 4 << 20, ..base(&backfill) };
         let clock = Rc::new(VirtualClock::new(Nanos(1)));
         let disk = build_disk(seed, scenario.stall.as_ref());
         let observer = TraceObserver::default();
@@ -364,6 +367,7 @@ impl Life {
             node,
             rng: SplitMix64::new(seed ^ 0x0051_D570),
             clock,
+            scenario,
             disk,
             observer,
             step_ns_max,
@@ -393,6 +397,13 @@ impl Life {
     /// A flip writer's merge is sent before the step and timed by the feed:
     /// its event lands in the step it was sent before, or it is late.
     pub(crate) fn step(&mut self) -> bool {
+        self.step_watched(None)
+    }
+
+    /// [`step`](Self::step) under `watch`, which reads what the step left. An
+    /// error is the step's violation, unless a strike the watch armed stopped
+    /// the catalog's writer: the writer runs no more, and the cells may.
+    pub(crate) fn step_watched(&mut self, watch: Option<&mut ambient::Watch>) -> bool {
         if self.stalled {
             return false;
         }
@@ -406,10 +417,17 @@ impl Life {
         self.flips_send();
         self.steps += 1;
         let (rng, clock, disk) = (&mut self.rng, &self.clock, &self.disk);
-        if let Err(err) = self.node.step(rng, clock, disk, self.step_ns_max) {
-            self.stalled = true;
-            self.violations.push(Clause::here(), format!("step failed: {err}"));
-            return false;
+        let stepped = self.node.step(rng, clock, disk, self.step_ns_max);
+        let stopped = watch.is_some_and(|watch| {
+            watch.after_step((self.steps, stepped.is_err()), &self.node, &mut self.violations)
+        });
+        if let Err(err) = stepped {
+            if !stopped {
+                self.stalled = true;
+                self.violations.push(Clause::here(), format!("step failed: {err}"));
+                return false;
+            }
+            self.node.hold_inbox = true;
         }
         for applied in self.observer.take_applied() {
             if let Some(Write::Version(stamp)) = self.shadow.apply(&applied) {
@@ -791,9 +809,14 @@ impl Life {
     /// Declares `ns` and its index `by_p` over `$.p` (`i64`), writes the corpus
     /// before the index, and waits until a statement pages: the life's setup.
     pub(crate) fn setup(&mut self, ns: &'static str) -> Option<NsId> {
+        self.setup_at(ns, "everysec")
+    }
+
+    /// [`setup`](Self::setup) with the namespace's `FSYNC` at `fsync`.
+    pub(crate) fn setup_at(&mut self, ns: &'static str, fsync: &str) -> Option<NsId> {
         let admin = self.connect(0);
         let create: [&[u8]; 7] =
-            [b"INF.NS", b"CREATE", ns.as_bytes(), b"MODE", b"durable", b"FSYNC", b"everysec"];
+            [b"INF.NS", b"CREATE", ns.as_bytes(), b"MODE", b"durable", b"FSYNC", fsync.as_bytes()];
         if !self.expect(admin, &create, b"+OK\r\n") || !self.corpus(ns) {
             return None;
         }
@@ -886,9 +909,12 @@ impl Life {
             if self.violations.is_empty() { shortfalls(engagement) } else { BTreeMap::new() };
         let trace_hash = self.observer.fold_trace(self.trace_hash);
         let (observer, steps) = (self.observer.clone(), self.steps);
-        let Life { seed, cells, violations, tally, node, .. } = self;
+        let Life { seed, cells, mut violations, tally, node, .. } = self;
         drop(node);
-        let state_hash = observer.seal().state_hash;
+        // Every node's own verdict, its cells' census and its nets', is the
+        // life's too.
+        let sealed = observer.seal();
+        violations.extend(sealed.census.violations);
         QlReport {
             seed,
             cells,
@@ -897,7 +923,7 @@ impl Life {
             tally,
             scheduler_steps: steps,
             trace_hash,
-            state_hash,
+            state_hash: sealed.state_hash,
         }
     }
 }
@@ -942,7 +968,7 @@ pub fn single(mut report: QlReport) -> QlReport {
 }
 
 /// The scenarios' names, as the registry and the CLI name them.
-pub const SCENARIO_NAMES: [&str; 3] = ["m45-ql-storm", "m45-ql-ddl", "m45-ql-ttl"];
+pub const SCENARIO_NAMES: [&str; 4] = ["m45-ql-storm", "m45-ql-ddl", "m45-ql-ttl", "m45-ambient"];
 
 /// The sweep's cell counts, drawn by seed: 2, 4 or 8.
 const SWEEP_CELLS: [u16; 3] = [2, 4, 8];
@@ -979,6 +1005,9 @@ pub fn run_cli(
     sweep: Option<&crate::driver::Sweep>,
     cells: Option<u16>,
 ) -> Option<crate::driver::Exit> {
+    if name == "m45-ambient" {
+        return Some(ambient::run_cli(seed, verify, sweep, cells));
+    }
     let name: &'static str = SCENARIO_NAMES.iter().find(|n| **n == name)?;
     if let Some(sweep) = sweep {
         let run_one = |seed: u64| {

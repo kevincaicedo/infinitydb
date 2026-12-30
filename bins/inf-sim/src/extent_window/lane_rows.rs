@@ -17,10 +17,17 @@ use inf_server::StopPhase;
 use inf_store::SlotRouter;
 
 mod account;
+mod cold_writes;
 mod full_device;
 mod full_in_place;
+mod held_head;
+mod lane_numbers;
 mod origin;
+mod own_order;
+mod pump_state;
+mod room_waits;
 mod settings;
+mod still_device;
 mod thin_copy;
 mod walk;
 mod walk_cut;
@@ -107,7 +114,26 @@ impl Rig {
         Rig::over(harness, shape, fsync, b"4kb")
     }
 
+    /// Two cells whose cold queue reads `depth` at once.
+    fn with_read_depth(fsync: &[u8], depth: &[u8]) -> Rig {
+        let leg = ExtentWindowLeg::Peer;
+        let shape = BootShape { mesh: leg.mesh(), ..BootShape::default() };
+        let harness = ExtentWindowScenario::m4_extent_window(SEED, leg).harness();
+        Rig::over_with(harness, shape, fsync, b"4kb", &[b"COLD-READ-QD", depth])
+    }
+
     fn over(harness: DurableScenario, shape: BootShape, fsync: &[u8], threshold: &[u8]) -> Rig {
+        Rig::over_with(harness, shape, fsync, threshold, &[])
+    }
+
+    /// The same, whose namespace has the settings `more` too.
+    fn over_with(
+        harness: DurableScenario,
+        shape: BootShape,
+        fsync: &[u8],
+        threshold: &[u8],
+        more: &[&[u8]],
+    ) -> Rig {
         let clock = Rc::new(VirtualClock::new(Nanos(1)));
         let disk = build_disk(SEED, harness.stall.as_ref());
         let (observer, rng) = (TraceObserver::default(), SplitMix64::new(SEED ^ 0x1A7E));
@@ -134,7 +160,7 @@ impl Rig {
             b"TIER-IO-MODE",
             b"buffered",
         ];
-        assert_eq!(rig.call(setup, &create), OK);
+        assert_eq!(rig.call(setup, &[&create, more].concat()), OK);
         rig
     }
 
@@ -804,6 +830,8 @@ fn info_names_the_lanes_and_the_extents_counts() {
         ("blob_lanes_opened", &node.blob_lanes_opened, 1_001),
         ("blob_lane_turns", &node.blob_lane_turns, 1_002),
         ("blob_writes_refused", &node.blob_writes_refused, 1_003),
+        ("read_lanes_opened", &node.read_lanes_opened, 1_006),
+        ("read_lanes_full", &node.read_lanes_full, 1_007),
         ("blob_extents_made", &node.blob_extents_made, 1_004),
         ("blob_extents_read", &node.blob_extents_read, 1_005),
     ]

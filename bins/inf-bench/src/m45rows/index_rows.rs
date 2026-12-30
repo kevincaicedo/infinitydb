@@ -55,13 +55,14 @@ use crate::gaterun::{
     CLOCK_TICKS_PER_S, EnvGate, Measurements, ProcSample, ServerGuard, attributed_bytes, median,
     spawn_serving, sum_field,
 };
-use crate::gates::Gate;
+use crate::gates::{Gate, Reader};
 use crate::index_corpus::{
     Corpus, DOCUMENT_BYTES, FIELDS, Field, INDEXED, RowHeader, SEED, WriteClass, WriteMix,
     WriteStream,
 };
 use crate::load::split_line;
 use crate::loop_histogram::LoadWindow;
+use crate::node::NodeFile;
 
 use super::ql_load::{Acked, PIPELINE, WriteLoad, WriteReport, fill};
 use super::ql_talk::{Order, Touched};
@@ -447,6 +448,14 @@ impl Bar {
             Side::AtMost => -over,
         }
     }
+
+    /// `value`, worse by `distance` of its own unit.
+    fn worse(self, value: f64, distance: f64) -> f64 {
+        match self.side {
+            Side::AtLeast => value - distance,
+            Side::AtMost => value + distance,
+        }
+    }
 }
 
 /// A row's readings, taken after its last leg ended.
@@ -745,7 +754,7 @@ struct Node {
 impl Node {
     /// A node of `cells` pinned cells on a fresh directory, serving.
     fn launch(
-        infinityd: &str,
+        infinityd: &NodeFile,
         dir: &str,
         (cells, documents): (NonZeroUsize, u64),
         size: &'static Size,
@@ -770,7 +779,12 @@ impl Node {
     }
 
     /// The write row's node: its three namespaces.
-    fn up(infinityd: &str, dir: &str, size: &'static Size, log: &mut Log) -> Result<Node, String> {
+    fn up(
+        infinityd: &NodeFile,
+        dir: &str,
+        size: &'static Size,
+        log: &mut Log,
+    ) -> Result<Node, String> {
         let mut node = Node::launch(infinityd, dir, (CELLS, size.documents), size)?;
         for arm in [Arm::Zero, Arm::One, Arm::Four] {
             node.namespace(arm.namespace(), &FIELDS[..arm.indexes()], log)?;
@@ -1076,7 +1090,7 @@ struct Session {
 }
 
 fn write_session(
-    infinityd: &str,
+    infinityd: &NodeFile,
     dir: &str,
     gates: &[Gate],
     size: &'static Size,
@@ -1354,6 +1368,17 @@ impl Part {
             .collect()
     }
 
+    /// The command that reads this part's rows alone (ADR-0132 A1).
+    pub(super) const fn reader(self) -> Reader {
+        match self {
+            Part::Writes => Reader::IndexWrites,
+            Part::Backfill => Reader::IndexBackfill,
+            Part::Queries => Reader::IndexQueries,
+            Part::OneCell => Reader::IndexOneCell,
+            Part::Boot => Reader::IndexBoot,
+        }
+    }
+
     /// The cells of the widest node `parts` start: the CPUs a run judges.
     pub(super) fn widest(parts: &[Part]) -> u16 {
         parts.iter().map(|part| part.cells().get() as u16).max().unwrap_or(1)
@@ -1373,7 +1398,7 @@ impl Part {
 /// What every part of a run is given.
 struct Run<'a> {
     flags: &'a Flags,
-    infinityd: &'a str,
+    infinityd: &'a NodeFile,
     data_root: &'a str,
     gates: &'a [Gate],
     size: &'static Size,
@@ -1400,7 +1425,7 @@ impl Run<'_> {
 /// box, where it lets a row be cited.
 pub(super) fn index_rows(
     flags: &Flags,
-    infinityd: &str,
+    infinityd: &NodeFile,
     data_root: &str,
     gates: &[Gate],
     citable: Option<&EnvGate>,
@@ -1595,7 +1620,7 @@ fn source(gate: &str) -> String {
 /// broken leg, a counter that did not move, or a planted red that read green.
 pub(super) fn smoke(
     flags: &Flags,
-    infinityd: &str,
+    infinityd: &NodeFile,
     data_root: &str,
     gates: &[Gate],
 ) -> Result<(), String> {

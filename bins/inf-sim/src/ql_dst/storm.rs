@@ -21,7 +21,7 @@ const NS: &str = "qs";
 /// The values of `p` no small document takes, the cursor writer's moves
 /// included: the large documents sit at all but one, so a fetch-race range
 /// from a large document's `p` holds it first in index order.
-const RESERVED_P: [i64; 9] = [100, 200, 300, 400, 500, 600, 700, 800, 900];
+pub(super) const RESERVED_P: [i64; 9] = [100, 200, 300, 400, 500, 600, 700, 800, 900];
 /// A fetch-race range's widest span of `p`, from its large document's.
 const FETCH_WIDTH_MAX: u64 = 16;
 

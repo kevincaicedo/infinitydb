@@ -70,6 +70,11 @@ pub struct CompactCursor {
 }
 
 impl CompactCursor {
+    /// The file under scan.
+    pub(super) fn file(&self) -> u32 {
+        self.file_id
+    }
+
     /// The scan of the whole of `file`.
     fn of(file: &FileLiveSet) -> CompactCursor {
         CompactCursor {
@@ -102,7 +107,7 @@ enum Pick {
     Take(CompactCursor),
     /// Dead bytes stand that no copy may give back now, or may stand uncounted:
     /// they come with a checkpoint's landing, a shadow ticket's end, room on the
-    /// device or the measure of their file.
+    /// device, the measure of their file or the head's way past it.
     Waits,
     /// No file that a copy or a landing could empty holds a dead byte within
     /// the pressure's [`Reach`].
@@ -318,7 +323,9 @@ impl TieredTable {
                 Pick::Take(cursor) => self.compact = Some(cursor),
                 // The planted canary forgets the refused write here too: below
                 // the 7/8 nothing then asks for the bytes that wait.
-                Pick::Waits if cfg!(inf_canary_idle_forgets_refusal) => self.disk_admit.refused = 0,
+                Pick::Waits if cfg!(inf_canary_idle_forgets_refusal) => {
+                    self.disk_admit.forget_refused();
+                }
                 Pick::Waits => {}
                 // ADR-0063 D5: pressure asked for space and no eligible file
                 // has a dead byte within its reach — the counted
@@ -329,7 +336,7 @@ impl TieredTable {
                 // refusal asks again.
                 Pick::Nothing if pressure => {
                     self.compact_idle_pressure += 1;
-                    self.disk_admit.refused = 0;
+                    self.disk_admit.forget_refused();
                 }
                 Pick::Nothing => {}
             }
@@ -480,10 +487,13 @@ impl TieredTable {
             // only kept records has nothing left to move: offered again, as
             // the lowest base it would starve every file above it.
             if let Some(record) = cur.deferred {
+                self.live.note_left(cur.file_id);
                 self.live.note_deferred(cur.file_id, record);
             } else if cur.again {
+                self.live.note_left(cur.file_id);
                 // Neither mark: the next turn offers it.
             } else if kept > 0 {
+                self.live.note_left(cur.file_id);
                 self.live.note_kept(cur.file_id);
             } else {
                 self.live.finalize_scanned(cur.file_id);
@@ -552,7 +562,18 @@ impl TieredTable {
             origins.retain(|&(_, stamp)| stamp >= landed);
             !origins.is_empty()
         });
+        let room =
+            |table: &TieredTable| table.disk_sums(table.disk_admit.used).room_for_rewrites(false);
+        let before = cfg!(debug_assertions).then(|| room(self));
+        self.disk_admit.note_given_up(self.live.retiring_bytes());
         let ids = self.live.commit_retirement();
+        // Whatever the sums read of a file, a landing takes no part of it off one
+        // before the other.
+        debug_assert!(
+            before.is_none_or(|before| room(self) >= before)
+                || cfg!(inf_canary_landing_ends_the_file),
+            "a landing took room from the rewrites"
+        );
         debug_assert!(
             self.compact.is_none_or(|cur| !ids.contains(&cur.file_id)),
             "retire_scan already abandoned a retiring candidate's cursor"
@@ -597,13 +618,14 @@ impl TieredTable {
         let reach = self.reach(pressure);
         // The index and the catalog are asked last, of a file that passes all
         // the rest.
-        let candidate = |f: &FileLiveSet| {
+        let wanted = |f: &FileLiveSet| {
             (worth(f) || reach.holds(f))
                 && !(f.kept || f.is_dead())
-                && f.base + f.data_len <= head
                 && self.left_for(f).is_none()
                 && is_sealed(flush, f.id)
         };
+        let below_head = |f: &FileLiveSet| f.base + f.data_len <= head;
+        let candidate = |f: &FileLiveSet| below_head(f) && wanted(f);
         // Worth a copy, lowest base first (files are address-ordered); then,
         // under pressure, the highest dead ratio, the lowest base of two alike.
         let ahead = |f: &FileLiveSet, of: &FileLiveSet| match (worth(f), worth(of)) {
@@ -611,23 +633,25 @@ impl TieredTable {
             (_, of) => !of,
         };
         let projected = self.disk_projected();
-        // The planted canary takes the first candidate whatever its copy adds.
-        let fits = |f: &FileLiveSet| {
-            let with = |used: u64| used.saturating_add(f.copy_bytes());
-            cfg!(inf_canary_pick_ignores_budget)
-                || projected.is_none_or(|used| with(used) <= self.disk_budget_bytes)
-        };
 
         // One pass over the files: what waits, whether one is a candidate, and
         // the first whose copy fits.
         let mut waits = Waits::default();
         let (mut any, mut fitting) = (false, None::<&FileLiveSet>);
+        // One that would be taken ends above the head, which follows the flush while
+        // the disk is pressed (ADR-0053 D1) and so comes past it.
+        let mut in_memory = false;
         for f in self.live.files() {
             waits.note(f, || is_sealed(flush, f.id), || self.left_for(f));
-            if candidate(f) {
-                any = true;
-                if fits(f) && fitting.is_none_or(|of| ahead(f, of)) {
-                    fitting = Some(f);
+            if wanted(f) {
+                if below_head(f) {
+                    any = true;
+                    if self.copy_fits(f, projected) && fitting.is_none_or(|of| ahead(f, of)) {
+                        fitting = Some(f);
+                    }
+                } else {
+                    // The planted canary calls a file that the budget holds in memory nothing.
+                    in_memory |= !cfg!(inf_canary_file_in_memory_called_nothing);
                 }
             }
         }
@@ -655,26 +679,55 @@ impl TieredTable {
         // A commit seals the open file that a walk's reference may name, and none
         // names a byte above the walk's watermark (ADR-0247 D3): one that begins
         // there no landing brings within reach. The planted canary asks for one.
-        let short = pressure && taken.is_none();
+        let short = pressure && taken.is_none() && !in_memory;
         let open = if short { self.open_with_dead(flush, reach) } else { None };
         let flushed = self.space.flushed().to_raw();
         let unclaimed =
             open.filter(|&(base, _)| base >= flushed && !cfg!(inf_canary_unclaimed_file_asked));
         let landing = short && (waits.origins || (open.is_some() && unclaimed.is_none()));
+        let past = taken.filter(|_| fitting.is_none()).map(|f| (f.id, f.copy_bytes()));
         let pick = match taken {
             Some(f) => Pick::Take(CompactCursor::of(f)),
             None if any || waiting || landing || unclaimed.is_some() => Pick::Waits,
-            None if waits.ticket || waits.low => Pick::Waits,
-            None => Pick::Nothing,
+            None if waits.ticket || waits.low || in_memory => Pick::Waits,
+            None => self.pick_region(pressure),
         };
         // Its end is what a refused write needs, once no landing gives it bytes:
         // the flush seals the file for the need (ADR-0257 D4).
-        let asks = self.disk_admit.refused > 0 && !waiting && !landing;
+        let asks = self.disk_admit.refused() && !waiting && !landing;
         if let Some((_, end)) = unclaimed.filter(|_| asks) {
             self.leave_need(end);
         }
+        if let Some((id, live)) = past {
+            self.live.note_past(id, live);
+        }
         self.note_waits(waits, landing);
         pick
+    }
+
+    /// Whether the disk budget holds what a copy of `f` adds to `projected`. The
+    /// planted canary takes the first candidate whatever its copy adds.
+    fn copy_fits(&self, f: &FileLiveSet, projected: Option<u64>) -> bool {
+        cfg!(inf_canary_pick_ignores_budget)
+            || projected
+                .is_none_or(|used| used.saturating_add(f.copy_bytes()) <= self.disk_budget_bytes)
+    }
+
+    /// The picker's answer where no file and no landing gives a byte. An extent's
+    /// unlink comes by itself. What died in the region comes with the region's
+    /// seal, which a refused write alone asks for, by its need at the tail
+    /// (ADR-0266 D6): the flush and the file's seal follow. No alarm beside either.
+    fn pick_region(&mut self, pressure: bool) -> Pick {
+        if self.extents.unlinks_owed() {
+            return Pick::Waits;
+        }
+        // The planted canary leaves the region's dead bytes to a client's next
+        // write, which is refused for them.
+        if pressure && self.the_regions_dead_would_do() && !cfg!(inf_canary_region_never_cut) {
+            self.leave_need(self.space.tail());
+            return Pick::Waits;
+        }
+        if self.region_dead > 0 { Pick::Waits } else { Pick::Nothing }
     }
 
     /// What the picker may take under this `pressure`. A copy goes to the tail and
@@ -682,7 +735,9 @@ impl TieredTable {
     /// costs more than it gives, since the hot keys are then below the region and
     /// each write to one needs bytes where it needed none.
     fn reach(&self, pressure: bool) -> Reach {
-        let refusal_alone = self.disk_admit.refused > 0
+        // A refused rewrite stands at the higher line: any dead byte is worth it.
+        let refusal_alone = self.disk_admit.refused_add > 0
+            && self.disk_admit.refused_rewrite == 0
             && !self.pressed_at(self.disk_admit.used)
             && self.disk_full().is_none();
         match pressure {
@@ -717,13 +772,18 @@ impl TieredTable {
 
     /// Finalizes the recovered files observed empty by count: they need no
     /// scan, and their byte counters heal to exact on sight (bounded by the
-    /// file count; control-plane work protecting an O(1) verdict).
+    /// file count; control-plane work protecting an O(1) verdict). The picker's
+    /// first step, so no scan is under way.
     fn finalize_empty_files(&mut self) {
         let empty = |f: &&FileLiveSet| f.is_dead() && !f.retiring && f.live_bytes() != Some(0);
         let heal: Vec<u32> = self.live.files().iter().filter(empty).map(|f| f.id).collect();
         for id in heal {
             self.live.finalize_scanned(id);
         }
+        debug_assert!(
+            self.live.coming_bytes() <= self.live.emptied_copies(),
+            "no scan is under way, and bytes are awaited of a file that is not empty"
+        );
     }
 
     /// Why the live record of `hash` at the cold `addr` may not move yet,
@@ -1041,6 +1101,29 @@ pub(super) mod tests {
         assert_eq!((applied.relocated, applied.file_scanned), (1, true));
         let file = &table.live_set().files()[0];
         assert_eq!((file.dead_bytes, file.live_count), (file.data_len, 0), "its counts are final");
+    }
+
+    /// A scan that is to be made again leaves a record behind, whatever it copied:
+    /// no landing gives those bytes back, and no rewrite is let in on them
+    /// (ADR-0266 D2).
+    #[test]
+    fn a_scan_to_be_made_again_has_no_bytes_coming() {
+        let (mut table, cold) = cold_table_of(7 * PAGE, &[&[1, 3 * PAGE as usize, 1]]);
+        let bytes: Vec<u8> = cold.iter().flat_map(|record| record.image.clone()).collect();
+        let flush = recovered_flush(&[bytes.len() as u64]);
+        table.set_compaction_config(CompactionConfig { dead_ratio_pct: 0, slice_bytes: 1 << 20 });
+        table.set_demotion(DemotionConfig::for_budget(3 * PAGE, PAGE)).expect("lowered");
+        let work = table.compaction_work(&flush, false, 1 << 20);
+        assert!(matches!(work, CompactionWork::Read { .. }), "engagement: {work:?}");
+        let last = cold[2].addr;
+        let (front, back) = bytes.split_at(usize::try_from(last.to_raw()).expect("fits"));
+        assert_eq!(table.compaction_apply(0, LogicalAddr::ZERO, front).kept, 1);
+        let copied = cold[0].image.len() as u64;
+        assert_eq!(table.live_set().coming_bytes(), copied, "under way");
+        table.set_demotion(DemotionConfig::for_budget(7 * PAGE, PAGE)).expect("raised");
+        assert_eq!(table.compaction_apply(0, last, back).relocated, 1);
+        assert_eq!(table.live_set().kept_files(), 0, "VACUOUS: nothing is to be made again");
+        assert_eq!(table.live_set().coming_bytes(), 0, "PROMISED: what no landing gives back");
     }
 
     /// The bound alone decides which record is long, so a change of a setting
@@ -1390,6 +1473,41 @@ pub(super) mod tests {
         assert_eq!(turns.table.compact_idle_pressure(), 1, "nothing dead is left: the alarm");
     }
 
+    /// A landing gives an emptied file up, and its bytes leave the disk at its unlink,
+    /// some turns later. The rewrites' room falls at neither step, whichever half of
+    /// their line binds (ADR-0266 D2): what a copy and its source both hold, or the disk's
+    /// top beside a file taken past the budget. New settings between two turns read the
+    /// same.
+    #[test]
+    fn no_room_of_the_rewrites_is_lost_between_a_landing_and_the_unlink() {
+        // A file of 40 records, half of them dead, by the budget in records.
+        for (what, budget, past) in [("a copy that fits", 64, 0), ("one past the budget", 52, 20)] {
+            let mut turns = Turns::of(40, &[20]);
+            let (record, len) = (turns.record(), 40 * turns.record());
+            turns.used.used = len;
+            turns.table.set_disk_budget(budget * record);
+            assert_eq!(turns.turn(), Some(0), "VACUOUS: {what}: no copy");
+            assert_eq!(turns.table.live.past_bytes(), past * record, "VACUOUS: {what}");
+            let room = |table: &TieredTable| {
+                table.disk_admit.headroom.expect("a budget") + table.disk_admit.rewrites_further
+            };
+            turns.table.refresh_disk_admission(turns.used);
+            let copied = room(&turns.table);
+            assert_eq!(turns.land(1), [0]);
+            turns.table.set_disk_budget(budget * record);
+            let landed = room(&turns.table);
+            turns.used.unlinking = len;
+            turns.table.refresh_disk_admission(turns.used);
+            let unlinking = room(&turns.table);
+            turns.used = TierFileBytes::standing(turns.used.used - len);
+            turns.table.refresh_disk_admission(turns.used);
+            let rooms = [copied, landed, unlinking, room(&turns.table)];
+            assert!(rooms.is_sorted(), "READ TWICE: {what}: the file on its way out: {rooms:?}");
+            assert_eq!(landed, unlinking, "{what}: the cell counts what the landing gave up");
+            assert_eq!(turns.table.live.past_bytes(), 0, "{what}: the file has left the disk");
+        }
+    }
+
     /// A file that a scan left for a record at its cap of origins waits for a
     /// landing too: beside it none is taken past the budget.
     #[test]
@@ -1402,6 +1520,33 @@ pub(super) mod tests {
         assert!(turns.waits(), "BESIDE: a file waits for its origins, and the next was taken");
         assert_eq!(turns.land(2), [], "the swap drains the record's origins");
         assert_eq!([turns.turn(), turns.turn()], [Some(0), None], "and its file is emptied");
+    }
+
+    /// Such a file alone on the disk: what is dead in it comes with a landing, so the
+    /// owner is not told that nothing is left to give.
+    #[test]
+    fn beside_a_file_left_for_its_origins_alone_no_alarm_is_raised() {
+        let mut turns = Turns::over(&[2]);
+        let (hash, addr) = (turns.cold[2].hash, turns.cold[2].addr.to_raw());
+        turns.table.reloc_origins.insert((hash, addr), vec![(1, 1), (2, 1), (3, 1)]);
+        assert_eq!(turns.turn(), Some(0));
+        assert!(turns.waits(), "ALARM: a landing brings the dead bytes of the file");
+    }
+
+    /// Two files, each left for a ticket's record: neither has bytes coming, whichever
+    /// was read last (ADR-0266 D2).
+    #[test]
+    fn no_file_that_a_scan_left_has_bytes_coming() {
+        let mut turns = Turns::over(&[2, 2]);
+        turns.ticket(2);
+        turns.ticket(6);
+        turns.used.used = BUDGET / 2;
+        for file in 0..2 {
+            assert_eq!(turns.turn(), Some(file));
+            let left = &turns.cold[file as usize * 4 + 2];
+            assert!(turns.table.contains_pair(left.hash, left.addr), "VACUOUS: no record left");
+            assert_eq!(turns.table.live.coming_bytes(), 0, "PROMISED: what file {file} holds yet");
+        }
     }
 
     /// A file that holds an open ticket's cold record would stay on the disk
@@ -1611,7 +1756,7 @@ pub(super) mod tests {
         assert_eq!(turns.land(1), [0]);
         assert!(turns.waits(), "the open file has a dead byte");
         assert_eq!(turns.owed(), Some((true, true)), "OPEN FILE: its dead bytes are not asked for");
-        turns.table.disk_admit.refused = 0;
+        turns.table.disk_admit.forget_refused();
         assert_eq!(turns.owed(), None, "with no write refused the next one's bytes seal it");
 
         let mut live = Turns::over(&[0, 0]);
@@ -1630,6 +1775,60 @@ pub(super) mod tests {
             kept.refuse();
             assert_eq!(kept.owed(), None, "KEPT: owed a landing, the last file open {open}");
         }
+    }
+
+    /// Where dead bytes are on their way no owner is told of a table full of live
+    /// data, and the region with its hot keys is not cut: an extent's come with its
+    /// unlink, an open file's with the landing that seals it, the region's own with
+    /// the region (ADR-0266 D6).
+    #[test]
+    fn dead_bytes_on_their_way_raise_no_alarm_and_cut_no_region() {
+        for (what, open, extent) in
+            [("the region's", 0, false), ("an extent's", 0, true), ("an open file's", 1, false)]
+        {
+            let mut turns = Turns::over(&[0, open]);
+            let hash = turns.table.hash_key(b"hot");
+            let at = turns.table.insert(b"hot", b"value", hash).expect("no usage is known yet");
+            turns.table.delete(hash, at, turns.table.record(at).encoded_len);
+            if open > 0 {
+                turns.open_last();
+            }
+            if extent {
+                turns.table.extents.register(1, 7, 5_000);
+                turns.table.extents.note_death(1);
+            }
+            turns.refuse_a_write();
+            // A rewrite of 40 bytes, whose room is taken by the region's 16 dead ones
+            // beside another's alone.
+            let line = crate::limits::disk_rewrites_line_bytes(BUDGET);
+            let beside = turns.table.disk_admit.used - BUDGET;
+            let left = if open + usize::from(extent) > 0 { 40 } else { 0 };
+            turns.used.used = line - beside - left;
+            turns.table.disk_admit.forget_refused();
+            turns.table.disk_admit.refused_rewrite = 40;
+            assert!(turns.waits(), "ALARM beside {what}");
+            assert_eq!(turns.table.the_regions_dead_would_do(), what != "the region's", "{what}");
+            assert_eq!(turns.table.need_counters().left, 0, "CUT beside {what}");
+        }
+    }
+
+    /// A refused rewrite stands at the higher line, where any dead byte is worth a
+    /// copy; an add below the pressure's mark waits for a file that pays.
+    #[test]
+    fn a_refused_rewrite_takes_a_file_that_a_refused_add_leaves() {
+        let taken = |rewrite| {
+            let mut turns = Turns::of(16, &[1]);
+            turns.used.used = BUDGET / 4 * 3;
+            turns.table.refresh_disk_admission(turns.used);
+            turns.table.disk_admit.refused_add = BUDGET / 100 * 22;
+            turns.table.disk_admit.refused_rewrite = rewrite;
+            turns.table.refresh_disk_admission(turns.used);
+            let waits =
+                (turns.table.disk_admit.refused_add, turns.table.disk_admit.refused_rewrite);
+            assert_eq!(waits, (BUDGET / 100 * 22, rewrite), "VACUOUS: one is forgotten");
+            turns.turn()
+        };
+        assert_eq!([0, BUDGET / 4].map(taken), [None, Some(0)]);
     }
 
     /// Pressure is seven eighths of the budget, or more; without one there is

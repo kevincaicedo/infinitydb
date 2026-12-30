@@ -136,7 +136,7 @@ fn signal(server: &Server, signal: &str) {
 }
 
 /// 400 clients whose requests stand ready together are answered from a few entries that submit
-/// (ADR-0007 A1): the kernel finishes 20 receives in an entry, or 40 in one that submits, and a
+/// (ADR-0276 D2): the kernel finishes 20 receives in an entry, or 40 in one that submits, and a
 /// turn that stopped there would send their replies in ten submits and more. A stopped process
 /// reads nothing, so the requests reach the node's own loop at one reap once it runs again.
 #[test]
@@ -144,6 +144,9 @@ fn signal(server: &Server, signal: &str) {
 fn four_hundred_ready_requests_are_answered_in_a_few_submits() {
     const CLIENTS: usize = 400;
     const SUBMITS_MOST: u64 = 6;
+    /// The shortest request: a turn's 1,024 received bytes are 170 of these and 51 `GET`s, so 400
+    /// take three turns and not seven.
+    const SHORT: &[u8] = b"PING\r\n";
     let (server, port) = spawn(1);
     let mut scrape = resp::connect("127.0.0.1", port).unwrap();
     let mut clients: Vec<TcpStream> =
@@ -156,13 +159,13 @@ fn four_hundred_ready_requests_are_answered_in_a_few_submits() {
         let before = submits(&mut scrape);
         signal(&server, "-STOP");
         for client in &mut *clients {
-            client.write_all(&resp::encode_command(&[b"GET", b"k"])).unwrap();
+            client.write_all(SHORT).unwrap();
         }
         signal(&server, "-CONT");
         for client in clients {
-            let mut reply = [0; 5];
+            let mut reply = [0; 7];
             client.read_exact(&mut reply).unwrap();
-            assert_eq!(&reply, b"$-1\r\n");
+            assert_eq!(&reply, b"+PONG\r\n");
         }
         submits(&mut scrape) - before
     };

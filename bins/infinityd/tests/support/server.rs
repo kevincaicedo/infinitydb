@@ -5,7 +5,7 @@
 #![allow(clippy::disallowed_methods, reason = "test-only: a wait's pause between two looks")]
 
 use crate::hang;
-use crate::node::{Node, NodeBinary};
+use crate::node::{Node, NodeBinary, Ulimit};
 
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -42,6 +42,11 @@ pub struct Server {
 impl Server {
     /// The node over `dir`, recovered; or what its end printed.
     pub fn boot(dir: &Path, flags: &[&str]) -> Result<Server, String> {
+        Server::boot_under(dir, flags, None)
+    }
+
+    /// The same under a limit of the shell's.
+    pub fn boot_under(dir: &Path, flags: &[&str], limit: Option<Ulimit>) -> Result<Server, String> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let nth = NEXT.fetch_add(1, Ordering::Relaxed);
         let stderr = dir.join(format!("stderr-{}-{nth}", std::process::id()));
@@ -49,8 +54,12 @@ impl Server {
         // says otherwise.
         let defaults = [["--cells", "1"], ["--segment-bytes", "16777216"]];
         let unsaid = defaults.iter().filter(|pair| !flags.contains(&pair[0])).flatten();
-        let child = NodeBinary::built()
-            .command()
+        let command = NodeBinary::built().command();
+        let command = match limit {
+            Some(limit) => command.ulimit(limit),
+            None => command,
+        };
+        let child = command
             .on_free_port()
             .args(unsaid)
             .args(["--device-probe", "off"])
@@ -88,6 +97,13 @@ impl Server {
 
     pub fn text(&self) -> String {
         std::fs::read_to_string(&self.stderr).unwrap_or_default()
+    }
+
+    /// Descriptors the node holds now.
+    pub fn open_descriptors(&self) -> usize {
+        std::fs::read_dir(format!("/proc/{}/fd", self.child.id()))
+            .expect("the node's descriptor table")
+            .count()
     }
 
     pub fn end(mut self, end: End) {

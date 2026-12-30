@@ -24,7 +24,10 @@ use crate::gaterun::{
     Measurements, PeakRssSampler, ServerGuard, attributed_bytes, env_gate, finish_report,
     load_gates, max_field, median, scrape_cells, spawn_infinityd, sum_field,
 };
+use crate::gates::Reader;
 use crate::load::{LoadSpec, render, run_checked as run_load};
+use crate::m45rows::{reference_idle_s, s35_idle};
+use crate::node::{NodeFile, RunNodes};
 use crate::resp::{connect, request};
 
 /// Measurement keys for one A/B row (`Measurements` keys are `'static`).
@@ -72,8 +75,8 @@ fn ab_row(
     name: &str,
     keys: &RowKeys,
     replicates: usize,
-    infinityd_bin: &str,
-    baseline_bin: Option<&str>,
+    infinityd_bin: &NodeFile,
+    baseline_bin: Option<&NodeFile>,
     cells: u16,
     server_extra: &[&str],
     spec_for: impl Fn(u16) -> LoadSpec,
@@ -85,7 +88,7 @@ fn ab_row(
     let mut m2_p999: Vec<f64> = Vec::new();
     for rep in 0..replicates {
         // Slot order this replicate: (binary, is_m2) in spawn order.
-        let order: Vec<(&str, bool)> = match baseline_bin {
+        let order: Vec<(&NodeFile, bool)> = match baseline_bin {
             Some(base_bin) if rep.is_multiple_of(2) => {
                 vec![(infinityd_bin, true), (base_bin, false)]
             }
@@ -202,12 +205,18 @@ fn wait_loaded(port: u16, cells: u16) -> Result<(), String> {
 /// and a second wedge on the same spawn fails the run.
 fn spawn_durable_loaded(
     m: &mut Measurements,
-    infinityd: &str,
+    infinityd: &NodeFile,
     cells: u16,
     extra: &[&str],
     label: &str,
 ) -> Result<ServerGuard, String> {
+    let dir = extra.iter().position(|&arg| arg == "--data-dir").and_then(|at| extra.get(at + 1));
     for attempt in 0..2 {
+        if let Some(dir) = dir {
+            m.await_drive(dir, label)?;
+            // The model that the S35 row carries, for every arm of these rows.
+            m.give_model(dir)?;
+        }
         let server = spawn_infinityd(infinityd, cells, extra)?;
         match wait_loaded(server.port, cells) {
             Ok(()) => {
@@ -301,7 +310,7 @@ fn sweep_stale_row_dirs(data_root: &std::path::Path) {
 #[allow(clippy::too_many_lines, clippy::too_many_arguments, reason = "shape: orchestration script")]
 fn pressure_leg(
     m: &mut Measurements,
-    infinityd: &str,
+    infinityd: &NodeFile,
     cells: u16,
     server_extra: &[&str],
     duration: u64,
@@ -348,6 +357,7 @@ fn pressure_leg(
         setup: use_press.clone(),
         ..Default::default()
     })?;
+    m.tell_node(&format!("pressure {label}"), true, &scrape_cells(server.port, cells)?);
 
     // VmRSS + live ckpt-buffer sampler (100 ms) across the whole mix.
     let stop = AtomicBool::new(false);
@@ -423,13 +433,14 @@ fn pressure_leg(
 #[allow(clippy::too_many_arguments)] // orchestration script
 fn always_row(
     m: &mut Measurements,
-    infinityd: &str,
+    infinityd: &NodeFile,
     cells: u16,
     server_extra: &[&str],
     duration: u64,
     data_root: &std::path::Path,
     ratio_floor: f64,
     canary: bool,
+    idle_s: u64,
 ) -> Result<(), String> {
     let label = if canary { "grouping-canary" } else { "always-grouped" };
     println!("\n== row: always grouped writes (S21{}) ==", if canary { ", canary" } else { "" });
@@ -461,6 +472,7 @@ fn always_row(
 
     let (conns, pipeline) = if canary { (1, 1) } else { (64, 16) };
     let before = scrape_cells(server.port, cells)?;
+    m.tell_node("always row", false, &before);
     let (frames_0, iters_0) =
         (sum_field(&before, "log_frames_queued"), sum_field(&before, "raw_iterations"));
     let spec = LoadSpec {
@@ -476,6 +488,7 @@ fn always_row(
         setup: use_alw,
         ..Default::default()
     };
+    s35_idle(idle_s, "the always leg");
     let report = run_load(&spec)?;
     m.raw_section(&format!("always grouped writes ({label})"), &render(&report));
 
@@ -560,7 +573,7 @@ fn always_row(
 #[allow(clippy::too_many_arguments)]
 fn everysec_row(
     m: &mut Measurements,
-    infinityd: &str,
+    infinityd: &NodeFile,
     cells: u16,
     server_extra: &[&str],
     duration: u64,
@@ -571,14 +584,6 @@ fn everysec_row(
     println!("\n== row: everysec penalty vs memory-mode ns (interleaved ABBA × {replicates}) ==");
     let guard =
         DataDirGuard::create(data_root.join(format!("inf-m2-esec-{}", std::process::id())))?;
-    // M4.5-S34 (2026-08-25): the barrier-class A/B rides this row — a
-    // `--barrier-class fua` arm carries the device model the S35 row
-    // carries (`<data-root>/io-properties.toml`), `--model-absent`
-    // withholds it.
-    let probe_present = copy_probe_file(flags, guard.path())?;
-    if probe_present {
-        m.note("everysec row: io-properties.toml copied into the row's data dir");
-    }
     let dir_s = guard.path().to_string_lossy().into_owned();
     let seg_s = PRESSURE_SEGMENT_BYTES.to_string();
     let mut extra: Vec<&str> = server_extra.to_vec();
@@ -602,6 +607,7 @@ fn everysec_row(
             return Err(format!("everysec row DDL failed: {}", String::from_utf8_lossy(&reply)));
         }
     }
+    let idle_s = reference_idle_s(flags)?;
     let use_ns = |ns: &[u8]| -> Vec<Vec<Vec<u8>>> {
         vec![vec![b"INF.NS".to_vec(), b"USE".to_vec(), ns.to_vec()]]
     };
@@ -619,6 +625,7 @@ fn everysec_row(
             ..Default::default()
         })?;
     }
+    m.tell_node("everysec row", true, &scrape_cells(server.port, cells)?);
 
     let spec_for = |ns: &[u8]| LoadSpec {
         port: server.port,
@@ -641,6 +648,8 @@ fn everysec_row(
     for rep in 0..replicates {
         let mem_first = rep % 2 == 0;
         for leg in 0..2 {
+            // Both arms: what a rest does to a node is then in neither's favour.
+            s35_idle(idle_s, &format!("everysec rep {rep}, its leg {leg}"));
             if (leg == 0) == mem_first {
                 let report = run_load(&spec_for(b"memns"))?;
                 println!(
@@ -703,7 +712,7 @@ fn everysec_row(
 /// buffer — must sit within 10% of VmRSS (L5: no unattributed memory).
 fn attribution_row(
     m: &mut Measurements,
-    infinityd: &str,
+    infinityd: &NodeFile,
     cells: u16,
     server_extra: &[&str],
     keys: u64,
@@ -736,6 +745,7 @@ fn attribution_row(
         ..Default::default()
     })?;
     let infos = scrape_cells(server.port, cells)?;
+    m.tell_node("attribution row", true, &infos);
     let domains = attributed_bytes(&infos);
     let doc_domains = sum_field(&infos, "doc_resident_bytes")
         + sum_field(&infos, "doc_scratch_bytes")
@@ -759,13 +769,15 @@ fn attribution_row(
 /// `ckpt_rss_overhead` (anti-2×: peak-RSS delta vs the control).
 fn pressure_rows(
     m: &mut Measurements,
-    infinityd: &str,
+    infinityd: &NodeFile,
     cells: u16,
     server_extra: &[&str],
     duration: u64,
-    replicates: usize,
     data_root: &std::path::Path,
+    flags: &Flags,
 ) -> Result<(), String> {
+    let replicates = flags.usize_or("pressure-replicates", 3)?;
+    let idle_s = reference_idle_s(flags)?;
     println!("\n== row: checkpoint under full durable load (S12) × {replicates} ==");
     m.note(format!(
         "S12 pressure data root: {} (default is the system temp dir — often tmpfs; point \
@@ -786,6 +798,7 @@ fn pressure_rows(
     for rep in 0..replicates {
         // Alternate leg order (the ABBA discipline against drift).
         for leg in 0..2 {
+            s35_idle(idle_s, &format!("pressure rep {rep}, its leg {leg}"));
             if (leg == 0) == (rep % 2 == 0) {
                 let base = pressure_leg(
                     m,
@@ -898,6 +911,17 @@ const CARRIERS: [Carrier; 5] = {
     ]
 };
 
+/// The commands a `gate-run m2` covers, whose rows it owes (ADR-0132 A1).
+pub(crate) fn readers(flags: &Flags) -> Vec<Reader> {
+    if flags.bool("only-always") {
+        vec![Reader::M2Always]
+    } else if flags.bool("only-everysec") {
+        vec![Reader::M2Everysec]
+    } else {
+        vec![Reader::M2, Reader::M2Always, Reader::M2Everysec]
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "shape: orchestration script: linear rows, not branchy logic"
@@ -908,10 +932,12 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
     let artifacts_root = flags.str_or("artifacts-root", ".artifacts/m2");
     let replicates: usize = flags.usize_or("replicates", 5)?;
     let duration: u64 = flags.u64_or("duration", 10)?;
+    let idle_s = reference_idle_s(flags)?;
     let cells: u16 = flags.u16_or("cells", 4)?;
-    let infinityd = flags.str_or("infinityd-bin", &crate::cli::default_infinityd_bin());
-    let baseline_bin = flags.get("baseline-bin").map(str::to_string);
-    let reference_box = flags.bool("reference-box");
+    let nodes = RunNodes::of(flags)?;
+    let infinityd = &nodes.candidate;
+    let baseline_bin = nodes.baseline.as_ref();
+    let reference_box = nodes.reference_box;
     // Both legs share one pinned cpu set: they never carry load
     // concurrently, and identical placement is what makes the A/B fair.
     let mut pin_args: Vec<String> = flags
@@ -943,12 +969,14 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
     // filesystem refuses here (never a note the reader may miss).
     let root_fstype = crate::gaterun::admit_device_root(flags, &data_root, reference_box)?;
     sweep_stale_row_dirs(&data_root);
-    let mut m = Measurements::new();
+    let mut m = Measurements::owing(&readers(flags));
+    m.drive = Some(crate::drive::Drive::of(flags)?);
     m.note("generator scope: deterministic attribution fills measure memory, not capacity");
     if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");
     }
     m.note(format!("data root: {} ({root_fstype})", data_root.display()));
+    m.note(format!("{idle_s}s idle before each leg that writes to the drive (--leg-idle-s)"));
     if crate::gaterun::is_memory_fs(&root_fstype) {
         m.note(format!(
             "data root is {root_fstype} (memory-backed): the durable rows measure the page \
@@ -984,13 +1012,14 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
         // leg and succeed iff the tripwire fired.
         return always_row(
             &mut m,
-            &infinityd,
+            infinityd,
             cells,
             &server_extra,
             duration.min(5),
             &data_root,
             ratio_floor,
             true,
+            idle_s,
         );
     }
 
@@ -998,20 +1027,21 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
     if flags.bool("only-always") {
         always_row(
             &mut m,
-            &infinityd,
+            infinityd,
             cells,
             &server_extra,
             duration,
             &data_root,
             ratio_floor,
             false,
+            idle_s,
         )?;
         return finish_report(
             "m2",
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!(
                 "cells: {cells} · duration: {duration}s · ONLY-ALWAYS (A/B leg; {})",
@@ -1027,7 +1057,7 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
     if flags.bool("only-everysec") {
         everysec_row(
             &mut m,
-            &infinityd,
+            infinityd,
             cells,
             &server_extra,
             duration,
@@ -1040,7 +1070,7 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
             &gates_list,
             &m,
             &env,
-            reference_box,
+            &nodes,
             &artifacts_root,
             &format!(
                 "cells: {cells} · duration: {duration}s · ONLY-EVERYSEC (A/B leg; {})",
@@ -1108,8 +1138,8 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
             name,
             keys,
             replicates,
-            &infinityd,
-            baseline_bin.as_deref(),
+            infinityd,
+            baseline_bin,
             cells,
             &server_extra,
             |port| spec(port, duration),
@@ -1122,18 +1152,19 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
     } else {
         always_row(
             &mut m,
-            &infinityd,
+            infinityd,
             cells,
             &server_extra,
             duration,
             &data_root,
             ratio_floor,
             false,
+            idle_s,
         )?;
         // §6 everysec penalty + the durable attribution rows (S22).
         everysec_row(
             &mut m,
-            &infinityd,
+            infinityd,
             cells,
             &server_extra,
             duration,
@@ -1142,23 +1173,14 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
             flags,
         )?;
         let attr_keys = flags.u64_or("attribution-keys", 2_000_000)?;
-        attribution_row(&mut m, &infinityd, cells, &server_extra, attr_keys, &data_root)?;
+        attribution_row(&mut m, infinityd, cells, &server_extra, attr_keys, &data_root)?;
     }
 
     // S12: checkpoint under full durable load (anti-BGREWRITEAOF + RSS).
     if flags.bool("skip-pressure") {
         m.note("S12 pressure rows SKIPPED (--skip-pressure): ckpt gates stay UNMEASURED");
     } else {
-        let pressure_reps = flags.usize_or("pressure-replicates", 3)?;
-        pressure_rows(
-            &mut m,
-            &infinityd,
-            cells,
-            &server_extra,
-            duration,
-            pressure_reps,
-            &data_root,
-        )?;
+        pressure_rows(&mut m, infinityd, cells, &server_extra, duration, &data_root, flags)?;
     }
 
     carriers.bind(&mut m);
@@ -1184,7 +1206,7 @@ pub fn cmd_gate_run_m2(flags: &Flags) -> Result<(), String> {
         &gates_list,
         &m,
         &env,
-        reference_box,
+        &nodes,
         &artifacts_root,
         &format!("cells: {cells} · replicates: {replicates} · duration: {duration}s"),
     )
@@ -1237,15 +1259,26 @@ pub(crate) fn seal_pace_args(flags: &Flags, probe_present: bool) -> Vec<String> 
 /// fresh). Returns whether a file was copied. `--model-absent` skips it
 /// — the unbudgeted baseline arm, disclosed in the report.
 pub(crate) fn copy_probe_file(flags: &Flags, dir: &std::path::Path) -> Result<bool, String> {
-    if flags.bool("model-absent") {
-        return Ok(false);
-    }
+    lay_probe_file(probe_file(flags).as_deref(), dir)
+}
+
+const IO_PROPERTIES: &str = "io-properties.toml";
+
+/// The campaign root's model, or `None` where it has none or
+/// `--model-absent` withholds it.
+pub(crate) fn probe_file(flags: &Flags) -> Option<std::path::PathBuf> {
     let root = flags.str_or("data-root", ".artifacts/m4.5/s29-gate-data");
-    let probe = std::path::Path::new(&root).join("io-properties.toml");
-    if !probe.exists() {
-        return Ok(false);
-    }
-    std::fs::copy(&probe, dir.join("io-properties.toml"))
+    let probe = std::path::Path::new(&root).join(IO_PROPERTIES);
+    (!flags.bool("model-absent") && probe.exists()).then_some(probe)
+}
+
+/// [`copy_probe_file`] of a [`probe_file`] already looked up.
+pub(crate) fn lay_probe_file(
+    probe: Option<&std::path::Path>,
+    dir: &std::path::Path,
+) -> Result<bool, String> {
+    let Some(probe) = probe else { return Ok(false) };
+    std::fs::copy(probe, dir.join(IO_PROPERTIES))
         .map_err(|e| format!("copy {}: {e}", probe.display()))?;
     Ok(true)
 }

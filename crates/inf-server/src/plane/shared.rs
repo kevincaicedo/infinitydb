@@ -198,12 +198,19 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     /// The divert, ADR-0083 D1's one statement: an apply from `from` in `ns`
     /// joins `from`'s FIFO pump instead of running inline when `ns` is tiered
     /// (it can suspend on a cold read, M4-S26), or durable while the pump is
-    /// applying or holds `from`'s work: one connection's commands take effect
-    /// in the order it sent them (ADR-0255 D1). A connection's open lane is not
-    /// asked: only a tiered namespace opens one, and a connection changes its
-    /// namespace once it is owed no reply.
-    pub(super) fn diverts_to_pump(&self, from: CellId, ns: NsId) -> bool {
+    /// applying or holds `from`'s work, or while `lane` has a lane open: one
+    /// connection's commands take effect in the order it sent them (ADR-0255
+    /// D1). A connection has no lane of its own here, since it changes its
+    /// namespace once it is owed no reply; past 2^15 connections a cell its
+    /// number may be another's, whose lane then holds what it sent before.
+    pub(super) fn diverts_to_pump(&self, (from, lane): (CellId, LaneNumber), ns: NsId) -> bool {
         let store = self.store.borrow();
+        if store.is_tiered(ns) {
+            return true;
+        }
+        if store.ns_fsync_class(ns).is_none() {
+            return false;
+        }
         // The origin's pump holds its order while it is not idle.
         #[cfg(not(inf_canary_divert_queue_only))]
         let behind = self.ns_pumps.borrow()[usize::from(from.0)] != PumpState::Idle
@@ -212,7 +219,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         // inline while its origin's pump holds an apply on a cold read.
         #[cfg(inf_canary_divert_queue_only)]
         let behind = !self.ns_applies.borrow().is_empty_for(from);
-        store.is_tiered(ns) || (store.ns_fsync_class(ns).is_some() && behind)
+        // Canary: a lane of its number is not asked for.
+        behind
+            || (!cfg!(inf_canary_divert_passes_the_lane)
+                && self.ns_applies.borrow().has_lane(from, lane))
     }
 
     /// The cell's stall clock (ADR-0249 D9), one count in its keyspace, whose
@@ -327,7 +337,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             }
         }
         #[cfg(feature = "doc")]
-        self.node.doc_log_admission.set(None);
+        if let Some(admission) = self.node.doc_log_admission.take()
+            && let Some(cell) = self.durable.borrow_mut().as_mut()
+        {
+            if admission.passed > 0 {
+                cell.allowance.let_in(admission.passed);
+            }
+            cell.frame_refused |= admission.refused;
+        }
         #[cfg(feature = "doc")]
         if self.observe_stream(origin, scope, argv, now) {
             return cx.close_requested.get();
@@ -803,23 +820,24 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         #[cfg(not(feature = "doc"))]
         let arg_reserve = arg_bytes;
         let mut est = 64usize.saturating_add(arg_reserve);
-        let store = ks.ns_store(ns);
+        let image = |key: &[u8]| {
+            ks.ns_store(ns).and_then(|store| store.log_image_bytes(key, now)).unwrap_or(0)
+        };
         // Per-key reserve mirrors `stage_durable_effects` by effect class
         // (M4.5-S27, ADR-0083 D2). `stage()` treats a post-admission refusal
         // as an invariant violation, so the estimate must bound the staged
-        // bytes; the read-modify default below does not for `INCRBYFLOAT`,
-        // whose stored text can be longer than the current image and its
-        // arguments (`1e308` stores 309 bytes). Classes whose post-image
-        // provably excludes the current image must not charge it: with the old
-        // blanket `+image`, a DEL of a near-capacity value could never be
-        // admitted (a park livelock), and a replace-SET was double-billed.
-        for key in extract_keys_slices(meta, argv) {
+        // bytes. Classes whose post-image provably excludes the current image
+        // must not charge it: with the old blanket `+image`, a DEL of a
+        // near-capacity value could never be admitted (a park livelock), and a
+        // replace-SET was double-billed.
+        for key in extract_keys_iter(meta, argv) {
             let per_key = match meta.id {
                 // Delete effect only: `Delete { ns, key }` (+96 framing).
                 CommandId::Del | CommandId::Unlink | CommandId::Getdel => key.len() + 96,
-                // Replace class: the post-image is the new value, already
-                // counted in `arg_reserve`; the second key term covers the
-                // optional `ExpireAt` rider record.
+                // Replace class: a position stages the value its command
+                // carried there or none, and that is in `arg_reserve`
+                // already; the second key term covers the optional `ExpireAt`
+                // rider record.
                 CommandId::Set
                 | CommandId::Setnx
                 | CommandId::Setex
@@ -837,16 +855,17 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
                         .and_then(|a| std::str::from_utf8(a).ok())
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0);
-                    let image = store.and_then(|s| s.log_image_bytes(key, now)).unwrap_or(0);
-                    key.len() + 96 + image.max(offset)
+                    key.len() + 96 + image(key).max(offset)
                 }
                 // Read-modify default (APPEND, INCR-family, COPY, expiry
                 // rewrites, doc writes): charges the current image and the
-                // arguments, which the stored text of an `INCRBYFLOAT` result
-                // can exceed (`1e308` stores 309 bytes).
+                // arguments, and for a value the owner computes the longest
+                // text of a number, which neither bounds (`1e308` stores 309
+                // bytes).
                 _ => {
-                    let image = store.and_then(|s| s.log_image_bytes(key, now)).unwrap_or(0);
-                    key.len() + 96 + image
+                    let computed = meta.value == ValueSpec::Computed;
+                    let text = if computed { inf_wire::F64_DISPLAY_MAX } else { 0 };
+                    key.len() + 96 + image(key).max(text)
                 }
             };
             est = est.saturating_add(per_key);
@@ -880,7 +899,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     /// per written key, the post-image (+ `ExpireAt` when a deadline is
     /// set) or a `Delete` — the one hook covering every string/key/expiry
     /// command, error reply or not for the commands that can partially
-    /// apply. Returns the last staged seq (the `always` gate key).
+    /// apply. A position of a command that stores an argument whole stages
+    /// that argument or nothing: a key a refused condition or an error left as
+    /// it was, or one a later position wrote again, holds a value this
+    /// position did not write and its admission did not charge. Returns the
+    /// last staged seq (the `always` gate key), `None` when nothing is staged.
     pub(super) fn stage_durable_effects(
         &self,
         ns: NsId,
@@ -888,9 +911,18 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         argv: &[&[u8]],
         class: FsyncClass,
     ) -> Option<u64> {
-        let mut ks = self.store.borrow_mut();
         let mut durable = self.durable.borrow_mut();
         let cell = durable.as_mut().expect("emission requires the durable plane");
+        // The reply was no error: what a plain `SET` left is what it carried,
+        // so the store is not asked for it. Its `StringSet` clears at replay
+        // the deadline the key may have had.
+        if let Some((key, value)) = meta.plain_set(argv) {
+            let set = MutationEffect::StringSet { ns, key, value };
+            #[cfg(any(debug_assertions, feature = "test-support"))]
+            self.judge_plain_set((ns, key), &set);
+            return Some(cell.stage(&set, class));
+        }
+        let mut ks = self.store.borrow_mut();
         let mut store = ks.ns_store_mut(ns)?;
         let now = self.now.get();
         let anchor = self.wall_anchor();
@@ -898,8 +930,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
 
         #[cfg(feature = "doc")]
         if crate::json::is_json_write(meta.id) {
-            let keys = extract_keys_slices(meta, argv);
-            let key = *keys.first()?;
+            let key = extract_keys_iter(meta, argv).next()?;
             let scratch = self.node.doc_log.borrow();
             match &scratch.intent {
                 crate::json::DocLogIntent::None => {}
@@ -979,9 +1010,21 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             return last;
         }
 
-        let keys = extract_keys_slices(meta, argv);
-        for key in &keys {
-            match store.log_full_image(key, now) {
+        for (nth, key) in extract_keys_iter(meta, argv).enumerate() {
+            let carried = match meta.value.carried(nth, argv) {
+                // Canary: a position stages whatever its key holds.
+                _ if cfg!(inf_canary_stage_value_not_carried) => None,
+                // Canary: an empty value is taken for none.
+                Carried::Value([]) if cfg!(inf_canary_stage_empty_value_lost) => continue,
+                Carried::Value(value) => Some(value.len()),
+                Carried::Missing => continue,
+                Carried::Derived => None,
+            };
+            match store.log_full_image(key, carried, now) {
+                Some(LogFullImage::NotCarried) => {}
+                // Canary: what a command carried and wrote is not logged.
+                Some(LogFullImage::String(_))
+                    if cfg!(inf_canary_stage_carried_lost) && carried.is_some() => {}
                 #[cfg(feature = "doc")]
                 Some(LogFullImage::JsonDoc(JsonLogDecision::Full {
                     lineage,
@@ -1022,6 +1065,29 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         last
     }
 
+    /// The guard of a plain `SET`'s record, in debug and `test-support` builds:
+    /// it is, byte for byte, what its key's image in the store encodes to. So
+    /// every such write of every test and every simulated seed judges it.
+    #[cfg(any(debug_assertions, feature = "test-support"))]
+    fn judge_plain_set(&self, (ns, key): (NsId, &[u8]), made: &MutationEffect<'_>) {
+        let (mut carried, mut read) = (Vec::new(), Vec::new());
+        made.record().encode_into(&mut carried);
+        let mut ks = self.store.borrow_mut();
+        let mut store = ks.ns_store_mut(ns);
+        let image =
+            store.as_mut().and_then(|store| store.log_full_image(key, None, self.now.get()));
+        if let Some(LogFullImage::String(image)) = image {
+            MutationEffect::StringSet { ns, key, value: image.value }
+                .record()
+                .encode_into(&mut read);
+            if let Some(at_unix_ms) = image.expire_at_ms {
+                let deadline = MutationEffect::ExpireAt { ns, at_unix_ms, key };
+                deadline.record().encode_into(&mut read);
+            }
+        }
+        assert!(carried == read, "a plain write's record is not its key's image");
+    }
+
     /// Owner-side named-namespace apply (the `ApplyNs` handler): admission,
     /// execution, emission — and for `always` writes the deferred-reply
     /// verdict (the fabric reply waits for this cell's fsync watermark).
@@ -1033,6 +1099,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         &self,
         from: CellId,
         argv: &[&[u8]],
+        first: Option<HashedKey<'_>>,
         read: NsApplyRead,
         gate: ApplyGate<Watermark>,
         proto: Protocol,
@@ -1090,7 +1157,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         self.execute_owned_into(
             ExecOrigin::Fabric(from),
             argv,
-            None,
+            first,
             proto,
             0,
             0,
@@ -1182,10 +1249,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         let admission = cell.admit(est);
         #[cfg(feature = "doc")]
         if crate::json::is_json_write(meta.id) {
-            let verdict = self.settle_admission(doc_admission(cell, admission));
+            let late = admission == LogAdmission::Oversized;
+            let key_len = || extract_keys_iter(meta, argv).next().map_or(0, |key| key.len());
+            let verdict = self.settle_admission(doc_admission(cell, admission, key_len));
             if let DurableAdmission::Admit = verdict {
                 let (budget, record_max) = cell.staging_limits();
-                self.node.doc_log_admission.set(Some(DocLogAdmission { budget, record_max }));
+                let admission =
+                    DocLogAdmission { budget, record_max, late, passed: 0, refused: false };
+                self.node.doc_log_admission.set(Some(admission));
             }
             return verdict;
         }
@@ -1214,13 +1285,18 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
 /// A document write's answer. Its estimate is four times conservative, so one
 /// above an empty ring goes on to the exact late checks (`json.rs`, the
 /// record's and the budget's with the real encoded bytes); those read the
-/// ring alone, so the space is judged here, for no bytes.
+/// ring alone, so the space is judged here, for the one record that meets no
+/// late check: the key's `Delete`.
 #[cfg(feature = "doc")]
-fn doc_admission<F: SegmentFs>(cell: &DurableCell<F>, admission: LogAdmission) -> LogAdmission {
+fn doc_admission<F: SegmentFs>(
+    cell: &DurableCell<F>,
+    admission: LogAdmission,
+    key_len: impl FnOnce() -> usize,
+) -> LogAdmission {
     match admission {
         // Canary: a document above the ring's estimate skips the space.
         LogAdmission::Oversized if cfg!(inf_canary_log_doc_skips_space) => LogAdmission::Fits,
-        LogAdmission::Oversized => cell.admit(0),
+        LogAdmission::Oversized => cell.admit(key_len() + 96),
         LogAdmission::Full | LogAdmission::NoSpace | LogAdmission::Fits => admission,
     }
 }
@@ -1593,6 +1669,8 @@ pub(super) enum CreateRefused {
     Store(inf_store::NsError),
     /// The directory names no grant this cell can install it at.
     Grant(crate::tier_cell::InstallRefused),
+    /// Its directory could not be made or opened (`EMFILE` for one).
+    Directory(std::io::Error),
 }
 
 impl From<inf_store::NsError> for CreateRefused {
@@ -1614,6 +1692,9 @@ impl CreateRefused {
             CreateRefused::Grant(crate::tier_cell::InstallRefused::Occupied) => {
                 w.error("ERR internal: the namespace's grant position holds an owner on this cell");
             }
+            CreateRefused::Directory(err) => {
+                w.error(&format!("ERR the namespace's directory cannot be made or opened: {err}"));
+            }
         }
     }
 }
@@ -1625,6 +1706,9 @@ impl CreateRefused {
 /// `ns_create`: the grant admitted first (it moves nothing), the store's
 /// fallible reservation next, the pipeline last. A grant the directory
 /// does not name, or a position this cell holds, refuses before any effect.
+/// The namespace's own directories are made and opened between the admission
+/// and the reservation (ADR-0261 D4), and refuse with at most an empty one
+/// left; their syncs are the durable cell's from here.
 pub(super) fn apply_create<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     spec: inf_store::NsSpec,
@@ -1632,13 +1716,21 @@ pub(super) fn apply_create<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
     let Some(tier) = spec.tier else {
         return Ok(shared.store.borrow_mut().ns_create(spec, &shared.census)?);
     };
-    let permit = match shared.tier.borrow_mut().as_mut() {
-        Some(cell) => cell.admit_install(spec.id).map_err(CreateRefused::Grant)?,
+    let (permit, dirs) = match shared.tier.borrow_mut().as_mut() {
+        Some(cell) => {
+            let permit = cell.admit_install(spec.id).map_err(CreateRefused::Grant)?;
+            let dirs = cell.make_dirs(&permit).map_err(CreateRefused::Directory)?;
+            (permit, dirs)
+        }
         None => return Err(CreateRefused::Grant(crate::tier_cell::InstallRefused::NotDeclared)),
     };
     shared.store.borrow_mut().ns_create(spec, &shared.census)?;
     if let Some(cell) = shared.tier.borrow_mut().as_mut() {
-        cell.install(permit, &tier);
+        let owed = cell.install(permit, &tier, dirs);
+        // No durable plane, no syncs: such a cell promises no name.
+        if let Some(durable) = shared.durable.borrow_mut().as_mut() {
+            durable.extents.attach(owed);
+        }
     }
     Ok(())
 }

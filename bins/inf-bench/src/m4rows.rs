@@ -35,8 +35,10 @@ use crate::gaterun::{
     Measurements, ServerGuard, env_gate, finish_report, load_gates, median, scrape_cells,
     spawn_infinityd, sum_field,
 };
+use crate::gates::Reader;
 use crate::load::{LoadSpec, render, run as run_load};
 use crate::m2rows::{delta_pct, rel_spread_pct};
+use crate::node::{NodeFile, RunNodes};
 use crate::writeamp;
 
 mod memory;
@@ -93,8 +95,8 @@ fn degenerate_row(
     name: &str,
     keys: &RowKeys,
     replicates: usize,
-    infinityd_bin: &str,
-    baseline_bin: Option<&str>,
+    infinityd_bin: &NodeFile,
+    baseline_bin: Option<&NodeFile>,
     cells: u16,
     server_extra: &[&str],
     spec_for: impl Fn(u16) -> LoadSpec,
@@ -105,7 +107,7 @@ fn degenerate_row(
     let mut m4_scrape: Vec<BTreeMap<String, String>> = Vec::new();
     for rep in 0..replicates {
         // Slot order this replicate: (binary, is_m4) in spawn order.
-        let order: Vec<(&str, bool)> = match baseline_bin {
+        let order: Vec<(&NodeFile, bool)> = match baseline_bin {
             Some(base_bin) if rep.is_multiple_of(2) => {
                 vec![(infinityd_bin, true), (base_bin, false)]
             }
@@ -337,9 +339,10 @@ pub fn cmd_gate_run_m4(flags: &Flags) -> Result<(), String> {
     let replicates: usize = flags.usize_or("replicates", 6)?;
     let duration: u64 = flags.u64_or("duration", 10)?;
     let cells: u16 = flags.u16_or("cells", 4)?;
-    let infinityd = flags.str_or("infinityd-bin", &crate::cli::default_infinityd_bin());
-    let baseline_bin = flags.get("baseline-bin").map(str::to_string);
-    let reference_box = flags.bool("reference-box");
+    let nodes = RunNodes::of(flags)?;
+    let infinityd = &nodes.candidate;
+    let baseline_bin = nodes.baseline.as_ref();
+    let reference_box = nodes.reference_box;
     let pin_args: Vec<String> = flags
         .get("pin-start")
         .map(|v| vec!["--pin-start".to_string(), v.to_string()])
@@ -347,7 +350,7 @@ pub fn cmd_gate_run_m4(flags: &Flags) -> Result<(), String> {
     let server_extra: Vec<&str> = pin_args.iter().map(String::as_str).collect();
 
     let env = env_gate(flags, MeasuredNode::of(flags, cells)?)?;
-    let mut m = Measurements::new();
+    let mut m = Measurements::owing(&[Reader::M4]);
     if !env.ok() {
         m.note("env-check FAILED and was overridden (--unsafe-env): not citation-grade");
     }
@@ -362,13 +365,13 @@ pub fn cmd_gate_run_m4(flags: &Flags) -> Result<(), String> {
          since 2026-08-22; 32 ≈ 3% before): 0.0% = same bucket; any non-zero delta spans \
          ≥ 1 bucket",
     );
-    m.note(format!("m4 binary {}: {}", infinityd, binary_fingerprint(&infinityd)));
-    match &baseline_bin {
+    m.note(format!("m4 binary {}: {}", infinityd, binary_fingerprint(infinityd.path())));
+    match baseline_bin {
         Some(bin) => m.note(format!(
             "m3 baseline {}: {} — pin this fingerprint across the week-4 and S24 re-runs; \
              the commit it was built from is recorded in the ledger row (C15 lesson)",
             bin,
-            binary_fingerprint(bin)
+            binary_fingerprint(bin.path())
         )),
         None => m.note(
             "--baseline-bin not given: delta rows report UNMEASURED (build the M3 tip commit's \
@@ -454,8 +457,8 @@ pub fn cmd_gate_run_m4(flags: &Flags) -> Result<(), String> {
             name,
             keys,
             replicates,
-            &infinityd,
-            baseline_bin.as_deref(),
+            infinityd,
+            baseline_bin,
             cells,
             &server_extra,
             |port| spec(port, duration),
@@ -484,8 +487,8 @@ pub fn cmd_gate_run_m4(flags: &Flags) -> Result<(), String> {
         m.set("wa:write_amp_max", worst_write_amp);
     }
     carriers.bind(&mut m);
-    if let Some(base) = &baseline_bin {
-        let builds = memory::Builds { base, tip: &infinityd, cells, server_extra: &server_extra };
+    if let Some(base) = baseline_bin {
+        let builds = memory::Builds { base, tip: infinityd, cells, server_extra: &server_extra };
         memory::run(&mut m, &gates_list, &builds, reference_box);
     }
     m.set("tripwire:mem_only_log_records_appended", 0.0);
@@ -497,7 +500,7 @@ pub fn cmd_gate_run_m4(flags: &Flags) -> Result<(), String> {
         &gates_list,
         &m,
         &env,
-        reference_box,
+        &nodes,
         &artifacts_root,
         &format!(
             "cells: {cells} · duration: {duration}s · replicates: {replicates} · \

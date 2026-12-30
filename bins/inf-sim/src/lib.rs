@@ -37,7 +37,9 @@
 //! - ---|---
 //! - `m2-*`, `m3-document`, `m2-combined`, `m4-tiered`, `m2-ns-create-window`,
 //!   `m2-ns-drop-window`, `m2-ns-ddl-race` —
-//!   the m2 reference stall device (`durable::m2_stall_config`, writes 8 µs + tail)
+//!   the m2 reference stall device (`durable::m2_stall_config`, writes 8 µs + tail); on
+//!   `m2-slow-barrier` and `m2-combined-slow-barrier` the barrier of the seed's log class takes
+//!   3 ms
 //! - `m45-backfill`, `m45-sidecar`, `boot-storm` — `StallConfig::write_reorder()` — writes off the
 //!   timeline, fsyncs instant
 //! - `m4-steel`, `m4-cold`, `m4-pressure`, `m4-diskfull`, `m4-recovery` — **order-preserving by
@@ -132,7 +134,7 @@ pub use nsdrop::{DropCut, NsDropWindowReport, run_ns_drop_window_scenario};
 pub use nslifetimes::{LifetimesLeg, NsLifetimesReport, run_ns_lifetimes_scenario};
 pub use pressure::{PressureLeg, PressureReport, PressureScenario, run_pressure_scenario};
 pub use push_order::{PushOrderFold, PushOrderReport, run_push_order_scenario};
-pub use ql_dst::{QlDdlScenario, QlReport, QlTtlScenario, StormScenario};
+pub use ql_dst::{AmbientReport, QlDdlScenario, QlReport, QlTtlScenario, StormScenario};
 pub use recovery::{
     RecoveryReport, RecoveryScenario, SealCensus, SeedClass, SpecVariant, run_recovery_scenario,
 };
@@ -164,6 +166,7 @@ pub const SCENARIOS: &[ScenarioRow] = &[
     ScenarioRow::single("m0-capacity").with_default_leg(LegValue::Close(CloseLeg::Tasks)),
     ScenarioRow::single("m1-cache"),
     ScenarioRow::sweeps("m2-durable"),
+    ScenarioRow::sweeps("m2-slow-barrier"),
     ScenarioRow::sweeps("m2-clean-stop"),
     ScenarioRow::sweeps("m2-device-budget"),
     ScenarioRow::sweeps("m2-mode-transition"),
@@ -178,6 +181,7 @@ pub const SCENARIOS: &[ScenarioRow] = &[
     ScenarioRow::sweeps("m2-ckpt-refused"),
     ScenarioRow::sweeps("m2-recycle"),
     ScenarioRow::sweeps("m2-combined"),
+    ScenarioRow::sweeps("m2-combined-slow-barrier"),
     ScenarioRow::sweeps("m2-ns-create-window"),
     ScenarioRow::sweeps("m2-ns-drop-window"),
     ScenarioRow::sweeps("m2-ns-ddl-race"),
@@ -209,6 +213,7 @@ pub const SCENARIOS: &[ScenarioRow] = &[
     ScenarioRow::sweeps("m45-ql-storm"),
     ScenarioRow::sweeps("m45-ql-ddl"),
     ScenarioRow::sweeps("m45-ql-ttl"),
+    ScenarioRow::sweeps("m45-ambient"),
     ScenarioRow::single("m1-pub-cross").with_default_leg(LegValue::PubTarget(PubTarget::Next)),
 ];
 

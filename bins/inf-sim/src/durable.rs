@@ -59,12 +59,17 @@ use crate::resp::reply_len;
 use crate::root_judge::trace::{StepFacts, TraceWriter};
 pub(crate) use boot_shape::BootShape;
 
+#[cfg(test)]
+mod admit_keys;
+mod apply_stage;
 mod audit;
 mod boot_shape;
 #[cfg(test)]
 mod ckpt_gate;
 mod client;
 mod commit;
+#[cfg(test)]
+mod fill_hold;
 #[cfg(test)]
 mod idle;
 #[cfg(test)]
@@ -80,9 +85,13 @@ mod park;
 mod pool_wait;
 mod run;
 mod second_life;
+mod slow_barrier;
+#[cfg(test)]
+mod stage_bound;
 mod stop_tick;
 mod tier_budget;
 mod timers;
+mod transition;
 #[cfg(test)]
 mod watermark;
 mod wedge_class;
@@ -480,6 +489,9 @@ impl CkptOverrunArm {
 pub struct Prelude {
     pub io_mode: SegmentIoMode,
     pub ops_per_writer: u64,
+    /// The cell whose packed log the torn-tail plant first fills to the 4 KiB
+    /// alignment: about one seed in 4,000 ends one there by itself.
+    pub aligned_cell: Option<usize>,
 }
 
 /// Per-step log oracles (batch 42). One sample per cell per traffic
@@ -742,12 +754,11 @@ impl DurableScenario {
             ckpt_overrun: None,
             reorder_oracle: false,
             ckpt_direct_refused_after: None,
-            // M4.5-S39a: seeds ≡ 3 (mod 4) — odd, so the `Direct` class
-            // whose aligned frames the policy holds (on packed segments
-            // it never engages) — run the fill policy at its design
-            // point (1 ms window, 16 KiB target); the m2 durability and
-            // log-quiescence oracles hold unchanged.
-            fill: if seed % 4 == 3 { m2_fill_config() } else { Default::default() },
+            // The fill hold at its design point, as a node ships it
+            // (ADR-0277 D2): every `Buffered` seed, half of them with the
+            // group hold below, and half of the `Direct` ones. Seeds ≡ 1
+            // (mod 4) keep a log that holds nothing in every sweep.
+            fill: if seed % 4 == 1 { Default::default() } else { m2_fill_config() },
             // M4.5-S43 (ADR-0092 D3): seeds ≡ 0 (mod 4) — `Buffered`, K = 1 —
             // run the FLUSH-class group hold at the measured arm's window.
             group: if seed.is_multiple_of(4) {
@@ -993,8 +1004,7 @@ impl DurableScenario {
         scenario.io_mode = SegmentIoMode::Direct;
         scenario.frames_in_flight = 1 + ((seed / 2) % 4) as u8;
         scenario.segment_bytes = 256 << 10;
-        scenario.fill =
-            inf_server::FillConfig { window: Nanos::from_millis(50), target_bytes: 64 << 10 };
+        scenario.fill = inf_server::FillConfig::at(Nanos::from_millis(50), 64 << 10);
         scenario
     }
 
@@ -1044,7 +1054,7 @@ impl DurableScenario {
             (SegmentIoMode::Direct, SegmentIoMode::Buffered)
         };
         scenario.io_mode = second;
-        scenario.prelude = Some(Prelude { io_mode: first, ops_per_writer: 40 });
+        scenario.prelude = Some(Prelude { io_mode: first, ops_per_writer: 40, aligned_cell: None });
         // The device budget (ADR-0178 D2) at the `m2-device-budget`
         // model, 32 KiB/s per device: the zero-fill class's share grants
         // the 16 KiB next-segment fill only after ~1–2 sim-seconds, so
@@ -1359,7 +1369,7 @@ impl DurableScenario {
     }
 }
 
-/// The S39a fill policy at its accepted design point (ADR-0089).
+/// The fill policy at its accepted design point (ADR-0277 D2).
 pub(crate) fn m2_fill_config() -> inf_server::FillConfig {
     inf_server::FillConfig::DESIGN_POINT
 }
@@ -1511,8 +1521,11 @@ pub struct DurableReport {
     pub write_stall_max_us: u64,
     /// Packed tails reopened `Buffered` under a `Direct` rotor at the
     /// transition boot (ADR-0086 D4 as amended) — the `m2-mode-transition`
-    /// FLUSH → FUA seeds report ≥ 1 per cell that had a v2 tail.
+    /// FLUSH → FUA seeds report 1 for each cell whose packed log ended off
+    /// the 4 KiB alignment.
     pub reopened_packed_tails: u64,
+    /// The cells whose packed log ended on it: their boot reopens `Direct`.
+    pub packed_ends_aligned: u64,
     /// M4.5-S39b (ADR-0090 D5): recycling coverage scraped at the cut —
     /// segments recycled, pool misses, fallbacks, rotations — and what
     /// the reboot proved about the residue (segment stops + slacks). A
@@ -2530,6 +2543,7 @@ fn boot_cells(
         )
         .map_err(std::io::Error::other)?;
         crate::dispatch_path::arm(&mut plane, scenario.seed, clock.now(), i as u16);
+        apply_stage::arm(&mut plane, scenario.seed, clock.now(), i as u16);
         let part = node.tier.take_part(i as u16).ok_or_else(|| {
             std::io::Error::other("the boot reservation made one transport part per cell")
         })?;

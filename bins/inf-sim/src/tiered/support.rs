@@ -558,9 +558,9 @@ pub(super) fn walk_cells(
         keys: Vec<Vec<u8>>,
         set: BTreeSet<Vec<u8>>,
     }
-    // The namespace's `CREATE` (`MEM-BUDGET 3mb`) sets no `COLD-READ-QD`, so
+    // The namespace's `CREATE` (`MEM-BUDGET 2mb`) sets no `COLD-READ-QD`, so
     // each cell's cold host runs at a budget-only spec's.
-    let qd = u64::from(inf_store::TierSpec::for_budget(3 << 20).cold_read_qd);
+    let qd = u64::from(inf_store::TierSpec::for_budget(2 << 20).cold_read_qd);
     assert!(
         SCAN_ORACLE_READS_MIN >= 2 * SCAN_PAGE_SLOTS.div_ceil(qd),
         "the SCAN batching floor ({SCAN_ORACLE_READS_MIN} reads) is under twice the rounds of a \

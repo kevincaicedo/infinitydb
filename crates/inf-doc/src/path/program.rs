@@ -163,6 +163,7 @@ pub(crate) enum SimpleStep<'a> {
     Index(i64),
 }
 
+#[derive(Clone)]
 pub(crate) struct SimpleSteps<'a> {
     bytes: &'a [u8],
     at: usize,

@@ -153,11 +153,36 @@ impl TieredTable {
             chosen = Some(tail);
         }
         let Some(to) = chosen else { return 0 };
-        self.space.advance_ro_boundary(LogicalAddr::from_raw(to).expect("marks are 48-bit"));
+        self.advance_region(LogicalAddr::from_raw(to).expect("marks are 48-bit"));
         self.note_sealed_to(to);
         let sealed = to - ro;
         self.space.note_demote_slice(sealed);
         sealed
+    }
+
+    /// Whether the head has to follow the flush now (ADR-0053 D1): the committed window is
+    /// within a slice of the budget, a write or a move waits for room above the head
+    /// (ADR-0257 D4), or the disk is pressed at `tier_file_bytes`, since compaction takes a file
+    /// that lies wholly below the head (ADR-0059 D1). Else the flushed records stay in memory,
+    /// and a command on one of them reads no disk.
+    #[must_use]
+    fn release_due(&self, tier_file_bytes: u64) -> bool {
+        let low = self.demote.mem_budget_bytes.saturating_sub(self.demote.slice_bytes);
+        let needed = self.need_above(self.space.head().to_raw());
+        let pressed = self.disk_admit.device_full || self.compaction_pressure(tier_file_bytes);
+        // Canaries: the budget alone moves the head, so a write's need waits for good, or a
+        // pressed disk keeps the files it holds; and the head follows each flush, so a table far
+        // under its budget reads the disk.
+        self.space.report().committed_bytes > low
+            || needed && !cfg!(inf_canary_held_head_deaf_to_need)
+            || pressed && !cfg!(inf_canary_held_head_deaf_to_disk)
+            || cfg!(inf_canary_release_at_flush)
+    }
+
+    /// The cell's release step: [`release_slice`](Self::release_slice) where the head has to
+    /// follow the flush, `0` where the flushed records stay.
+    pub fn release_if_due(&mut self, tier_file_bytes: u64) -> u64 {
+        if self.release_due(tier_file_bytes) { self.release_slice() } else { 0 }
     }
 
     /// One release step (ADR-0053 D3): advances the head toward the
@@ -249,14 +274,8 @@ impl TieredTable {
                 FlushChunk::Gap { at, len } => {
                     debug_assert_eq!(at.to_raw(), cursor, "gap starts at the cursor");
                     flush.seal_for_gap()?;
-                    let to = at.to_raw() + len;
-                    self.space.advance_flushed(
-                        LogicalAddr::from_raw(to).expect("watermarks stay 48-bit"),
-                    );
-                    while self.flush_ends.front().is_some_and(|&e| e <= to) {
-                        self.flush_ends.pop_front();
-                    }
-                    cursor = to;
+                    cursor = at.to_raw() + len;
+                    self.cross_gap(cursor);
                     outcome.gaps_crossed += 1;
                 }
                 FlushChunk::Records { addr, len } => {
@@ -311,6 +330,21 @@ impl TieredTable {
         }
         self.charge_flush_device(flush);
         Ok(outcome)
+    }
+
+    /// The flush passes the sealed-dead hole that ends at `to`, by either drive. No
+    /// file will hold its bytes, so what is filed ends behind it as what is flushed
+    /// does: left at the hole, the filed end would call them bytes still to come
+    /// until the next span is filed, and a table that waits for room files none.
+    fn cross_gap(&mut self, to: u64) {
+        self.space.advance_flushed(LogicalAddr::from_raw(to).expect("watermarks stay 48-bit"));
+        // The planted canary leaves the filed end where the last span put it.
+        if !cfg!(inf_canary_gap_left_unfiled) {
+            self.live.note_gap_crossed(to);
+        }
+        while self.flush_ends.front().is_some_and(|&end| end <= to) {
+            self.flush_ends.pop_front();
+        }
     }
 
     /// Drains the flush completely (shutdown, tests, DST quiesce, the
@@ -564,12 +598,7 @@ impl TieredTable {
                 inf_log::RoundEffect::DurableTo { data_len } => flush.confirm_durable_to(data_len),
                 inf_log::RoundEffect::SealCommit => sealed_files.push(flush.commit_oldest_seal()),
                 inf_log::RoundEffect::GapCross { to } => {
-                    self.space.advance_flushed(
-                        LogicalAddr::from_raw(to).expect("watermarks stay 48-bit"),
-                    );
-                    while self.flush_ends.front().is_some_and(|&e| e <= to) {
-                        self.flush_ends.pop_front();
-                    }
+                    self.cross_gap(to);
                     outcome.gaps_crossed += 1;
                 }
             }

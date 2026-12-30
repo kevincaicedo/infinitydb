@@ -450,8 +450,8 @@ pub struct SubmitStats {
     /// Completions harvested by the last reap.
     pub cqes: u64,
     /// Of `syscalls`, the entries past the call's own made only to reap:
-    /// they submit nothing, so the L3 ratio leaves them out (ADR-0007
-    /// A1.2). Zero on every backend but io_uring.
+    /// they submit nothing, so the L3 ratio leaves them out (ADR-0276
+    /// D1). Zero on every backend but io_uring.
     pub harvests: u64,
 }
 
@@ -467,7 +467,7 @@ pub trait BackendDriver {
     /// for all queued submissions and their reap (L3); on io_uring further
     /// entries that only reap, within
     /// [`HARVEST_COMPLETIONS_MAX`](crate::limits::HARVEST_COMPLETIONS_MAX) and
-    /// [`HARVEST_BYTES_MAX`](crate::limits::HARVEST_BYTES_MAX) (ADR-0007 A1).
+    /// [`HARVEST_BYTES_MAX`](crate::limits::HARVEST_BYTES_MAX) (ADR-0276 D2).
     /// Returns the number of completions appended to `out`.
     ///
     /// # Errors

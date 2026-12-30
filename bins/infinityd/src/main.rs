@@ -143,17 +143,11 @@ struct Args {
     /// qd4` (`--seal-pace probe`); `Some(Some(n))` = `n` barriers/s per
     /// device (`--seal-pace N`).
     seal_pace: Option<Option<u64>>,
-    /// M4.5-S39a (ADR-0089): the frame-fill policy on aligned segments —
-    /// the hold window in µs (1 000 = the design point; 0 = off) and the
-    /// on-device target in KiB (16). **Default 1 000 by the third
-    /// amendment (2026-08-22):** after the second amendment reverted it
-    /// (the first A/B ran at K = 3 / 2 MiB and its falsifier fired as
-    /// written), the predeclared rerun at the shipping K = 1 / 4 MiB
-    /// passed every clause — 8 of 8 pairs ≥ baseline, padding 10–17 % →
-    /// 7–10 %, zero stalls in sixteen offered legs
-    /// (`.artifacts/m4.5/review3/`).
+    /// The frame-fill policy's hold window in µs (ADR-0277 D1; 0 = off).
     fill_window_us: u64,
-    fill_target_kib: u32,
+    /// One target for both segment layouts; none given, each has its own
+    /// (ADR-0277 D2).
+    fill_target_kib: Option<u32>,
     /// M4.5-S43 (ADR-0092): the FLUSH-class group hold's window in µs
     /// (0 = off, the shipped default until the reference-box A/B; 250 =
     /// the measured arm). Inert on the FUA class by construction.
@@ -256,7 +250,7 @@ impl Default for Args {
             device_write_mbps: None,
             seal_pace: None,
             fill_window_us: 1_000,
-            fill_target_kib: 16,
+            fill_target_kib: None,
             // M4.5-S43 (ADR-0092, campaign K 2026-08-26): the FLUSH-class
             // group hold ships at the measured arm's window — 250 µs; `0`
             // is the off arm; inert under the FUA class (rule 3).
@@ -436,12 +430,13 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--fill-target-kib" => {
-                args.fill_target_kib = take("--fill-target-kib")?
+                let kib = take("--fill-target-kib")?
                     .parse()
                     .map_err(|e| format!("--fill-target-kib: {e}"))?;
-                if !(4..=1024).contains(&args.fill_target_kib) {
+                if !(4..=1024).contains(&kib) {
                     return Err("--fill-target-kib is 4..=1024 (one block to the FUA bound)".into());
                 }
+                args.fill_target_kib = Some(kib);
             }
             "--flush-group-window-us" => {
                 args.flush_group_window_us = take("--flush-group-window-us")?
@@ -515,7 +510,7 @@ fn parse_args() -> Result<Args, String> {
                      [--conn-default-ns NAME] [--doc-path-cache-size N] \
                      [--frames-in-flight auto|K] \
                      [--barrier-class flush|fua] [--device-write-mbps N] [--seal-pace probe|N] \
-                     [--fill-window-us 1000] [--fill-target-kib 16] \
+                     [--fill-window-us 1000] [--fill-target-kib N] \
                      [--flush-group-window-us 250] [--device-probe auto|off] \
                      [--probe-seconds 1] [--log-staging-mib 4] \
                      [--shutdown-timeout-ms {}] [--shutdown-checkpoint on|off] \
@@ -829,6 +824,27 @@ fn refuse_log_geometry(refused: inf_server::LogGeometryError, least: u64) -> ! {
     );
 }
 
+/// Ends a start that the process's open-file limit cannot carry, before a cell
+/// exists: past it a directory or a segment is refused halfway through a boot.
+fn require_open_files(
+    limit: inf_runtime::open_files::OpenFiles,
+    cells: inf_foundation::CellCount,
+    tiered: usize,
+) {
+    let need = inf_server::boot_descriptors(cells, tiered);
+    if limit.now < need {
+        let refused = format!(
+            "infinityd: boot refused: {cells} cells with {tiered} tiered namespaces hold {need} \
+             files open at once, and the open-file limit is {} at most: raise the hard limit \
+             (ulimit -Hn, LimitNOFILE= of a systemd unit) to {need} and one for each client \
+             and each file of a tiered table",
+            limit.now,
+            cells = cells.get(),
+        );
+        lines::end(1, refused, LINE_LATE);
+    }
+}
+
 fn short_uuid(uuid: &str) -> String {
     if uuid.is_empty() {
         "(no uuid)".to_owned()
@@ -862,6 +878,14 @@ fn main() {
             lines::end(2, format!("infinityd: {e}"), LINE_LATE);
         }
     };
+    // Before the mesh, whose wakeups are the first descriptors a cell has.
+    let open_files = match inf_runtime::open_files::raise_open_files() {
+        Ok(limit) => limit,
+        Err(e) => {
+            lines::end(1, format!("infinityd: the open-file limit: {e}"), LINE_LATE);
+        }
+    };
+    require_open_files(open_files, args.cells, 0);
     // The graceful stop (ADR-0124 D1): one flag every cell polls.
     let stop = match inf_runtime::signal::install_stop_flag() {
         Ok(flag) => flag,
@@ -1051,6 +1075,10 @@ fn main() {
             if catalog.found().is_some() { "META" } else { "none yet" },
             took.as_millis()
         ));
+        let tiered = catalog.found().map_or(0, |found| {
+            found.entries.iter().filter(|namespace| namespace.tier.is_some()).count()
+        });
+        require_open_files(open_files, args.cells, tiered);
         #[allow(
             clippy::disallowed_methods,
             reason = "process main thread: the wall-clock boot stamp, never oracle input"
@@ -1074,6 +1102,7 @@ fn main() {
                 lines::end(1, format!("infinityd: boot refused: {refused}"), LINE_LATE);
             }
         };
+        control.set_machine_memory(inf_runtime::net::machine_memory_bytes().unwrap_or(0));
         // Device-model lifecycle (M4.5-S42, ADR-0091 D1): the file, the
         // device's identity, and — under `auto` — the probe, before any
         // cell starts. A malformed or foreign file is a refusal, never a
@@ -1210,16 +1239,18 @@ fn main() {
             }
         };
         let boot = (dir, catalog, control, io, seal_barriers_per_s, geometry, provenance);
-        (boot, ckpt_issuers, parts)
+        (boot, ckpt_issuers, parts, tiered)
     });
     // Each cell takes its own checkpoint allowance (ADR-0159 A1.2). The
     // control writer's quota paid the boot restamp; this binary makes no
     // direct requests, so the host drops it. Each cell's tier-file
     // transport part stays with the spawns until its thread exists; no exit
     // from here drops one (`lines::end` runs no destructor).
-    let (boot, mut cell_issuers, mut cell_parts) = match boot {
-        Some((boot, issuers, parts)) => (Some(boot), issuers.cells.into_iter(), parts.into_iter()),
-        None => (None, Vec::new().into_iter(), Vec::new().into_iter()),
+    let (boot, mut cell_issuers, mut cell_parts, tiered) = match boot {
+        Some((boot, issuers, parts, tiered)) => {
+            (Some(boot), issuers.cells.into_iter(), parts.into_iter(), tiered)
+        }
+        None => (None, Vec::new().into_iter(), Vec::new().into_iter(), 0),
     };
 
     say(version_line());
@@ -1230,6 +1261,13 @@ fn main() {
         backend_name(),
         if args.route_local_only { "local-only" } else { "natural" },
         if args.accept_handoff { "on" } else { "off" }
+    ));
+    say(format!(
+        "infinityd: open files: limit {}, started with {}; this start holds {}, and each client \
+         and each file of a tiered table one more",
+        open_files.now,
+        open_files.found,
+        inf_server::boot_descriptors(args.cells, tiered)
     ));
     let mut cache_boot = inf_server::CacheBootGroup::new(args.cells.non_zero());
     let reports = std::sync::Arc::clone(&wiring);
@@ -1549,12 +1587,14 @@ fn cell_main(
                 seal_barriers_per_s: seal_barriers_per_s / u64::from(args.cells.get()),
                 provenance: *provenance,
             },
-            // M4.5-S39a (ADR-0089, third amendment): the fill policy at
-            // the design point by default; `--fill-window-us 0` is the
-            // pre-S39a cadence (the baseline arm).
-            fill: inf_server::FillConfig {
-                window: inf_foundation::time::Nanos::from_micros(args.fill_window_us),
-                target_bytes: args.fill_target_kib << 10,
+            // ADR-0277 D2: the fill policy at the design point by default;
+            // `--fill-window-us 0` is one frame a turn (the baseline arm).
+            fill: {
+                let window = inf_foundation::time::Nanos::from_micros(args.fill_window_us);
+                let design = inf_server::FillConfig::DESIGN_POINT;
+                args.fill_target_kib.map_or(inf_server::FillConfig { window, ..design }, |kib| {
+                    inf_server::FillConfig::at(window, kib << 10)
+                })
             },
             // M4.5-S43 (ADR-0092, campaign K): the FLUSH-class group hold —
             // 250 µs by default since 2026-08-26, `0` the off arm.

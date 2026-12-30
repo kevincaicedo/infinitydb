@@ -26,6 +26,13 @@
   A node that ends with `driver setup (ring create): Cannot allocate memory` was
   refused one: free some memory on the host and start the node again. Kernels
   from 6.14 until 7.3 may charge rings to `RLIMIT_MEMLOCK`; raise it there.
+- **Memory before the first key.** A node that holds nothing takes about 57 MiB
+  with one cell, 139 MiB with four (the default) and 232 MiB with eight. With
+  `--data-dir` it takes about 60, 143 and 242 MiB. This was measured on
+  2026-12-25 with build `3ea6d4899` at the default options, a minute after the
+  start. `used_memory_rss` in `INFO memory` includes it; no field of `INFO`
+  shows it by itself yet. What to give a container is
+  [below](#running-with-docker).
 - For Docker: a runtime that lets you set a seccomp profile (Docker, Podman,
   containerd) — see [below](#the-io_uring--seccomp-requirement).
 - macOS builds for development and correctness testing (via `kqueue`) but is
@@ -261,6 +268,42 @@ any cell creates a log, and every later boot reads them:
 | `io-properties.toml` | The device model and barrier class the probe measured (ADR-0091); identity-bound to the filesystem + device. |
 | `key-hash.toml` | The **key-hash secret** (ADR-0232): the index hashes every key with SipHash-1-3 under a 128-bit secret drawn from the OS at this first boot. Every checkpoint ref and index sidecar under the directory is placed by it — never edit it, never copy it between directories, and back it up with the directory. A directory that holds data without it (one written by an older build, before this file existed) is refused at boot with a typed message: reload from a dump into a new directory. A node without `--data-dir` draws a fresh secret per boot. |
 
+#### If the first boot met a busy drive
+
+The first boot of a data directory measures the drive and keeps the figures
+in `io-properties.toml`. Later boots use them as they are, and measure again
+only when the directory has moved to another device.
+
+If the drive was busy or slow during that first boot, the write rate it
+measured is too low. A node writes a tiered namespace's records out at about
+that rate and no faster, so heavy writes to it stay slow. **A plain restart does
+not help:** it reads the same file. On our test computer, 10 of 30 first boots
+on 2026-12-28 and 29 kept a rate of 31 to 196 MiB/s, some of them beside other
+work. The rest read 455 or more.
+
+**To see it,** read `io_budget_write_bytes_per_s` in `INFO persistence`. It is
+one cell's share in bytes a second: multiply it by the number of cells. Each
+start also prints the whole rate, in the line `device model probed`. Doubt a
+rate far under what the drive's maker states for long writes. For an NVMe
+drive, doubt anything under 200 MiB/s: with four cells, a share under 52428800.
+
+**The way at once,** for one start only: start the node with
+`--device-write-mbps <N>`, the whole drive's write rate in MiB/s. It is used in
+place of the kept rate and is not kept itself. A start without it reads the
+file again.
+
+**The lasting way:** stop the node, leave the drive idle for a minute, run
+`inf probe-device <data-dir>`, and start the node again. This measures the
+drive anew and replaces the file. The measurement writes several gigabytes
+in about 25 seconds, so leave the drive another minute before a heavy load.
+
+We tried both on 2026-12-29, on a directory whose file said 40 MiB/s. A bulk
+load into a tiered namespace ran at 55,000 to 76,000 writes a second, before and
+after a plain restart. It ran at 268,000 with the flag, and at 295,000 after
+`inf probe-device`.
+
+#### Files of a tiered namespace, and a boot after a crash
+
 A tiered namespace's cold directory (`shard-N/ns-N/cold/`) may also hold
 `blob-NNNNNN.iblob.quarantine` files (ADR-0096): a boot that finds a
 well-formed blob extent no durable artifact references **quarantines** it
@@ -325,6 +368,30 @@ at most 1 s for its last line to be written.
   a disk request the device never answers, keeps the process until the kernel
   returns, after a `SIGKILL` too. Its data directory stays locked until then,
   as an old write may still reach it.
+
+### What a crash or a kill can lose
+
+For a process that ends with no stop: a `SIGKILL`, the kernel's out-of-memory
+killer, a fault. What the kernel already has survives it; a power cut is another
+matter, for which see `FSYNC` in the
+[compatibility matrix](compat-matrix.md).
+
+- **`FSYNC always` loses no answered write.** The answer waits for the disk.
+- **`FSYNC everysec` can lose the writes answered last.** They are answered before
+  they are written. On a machine that keeps up that is about the last millisecond
+  and the log write under way.
+- **Behind a slow log write it is more.** What a cell answers meanwhile waits in
+  its memory, and nothing limits for how long. The buffers limit how much: 8 MiB a
+  cell by default, 16 where the disk is probed as `fua`, which is
+  `--log-staging-mib` times one more than the frames in flight that the boot
+  prints.
+- **What to watch.** `INFO persistence` has no field for those bytes.
+  `log_write_stall_p999_us` shows log writes that take long, and
+  `everysec_uncovered_age_ms` the age of the oldest write that no flush covers,
+  which is what a power cut takes.
+- **What comes back** is the log up to its first frame that is not whole, in the
+  order the cell made the writes: never a later write without an earlier one of the
+  same cell.
 
 ### A start after a crash or a kill
 
@@ -480,7 +547,93 @@ redis-cli INF.NS SET sessions MAXMEMORY 0
   disappear); their `EVICTION`/`MAXMEMORY` refuse typed. **Tiered
   namespaces** budget memory with `MEM-BUDGET` (demotion to disk, not key
   death) and refuse these keys too — one budget authority per namespace.
-- Like `maxmemory`, a per-namespace budget divides across cells.
+  The budget is each cell's, and a namespace fills it: a cell keeps up to
+  `MEM-BUDGET` + `MAINTAIN-SLICE` of its records in memory and lets the
+  oldest go past that. That saves reads of the drive; a bulk load pays for
+  it with a somewhat slower p99. A disk under pressure ends that: from 7/8 of
+  `DISK-BUDGET`, or while a write stands refused for want of disk, a cell
+  lets go of what it has flushed, so that compaction can take the files.
+  Neither `maxmemory` nor `used_memory` counts these records, so plan
+  cells × (`MEM-BUDGET` + `MAINTAIN-SLICE`) for each tiered namespace beside
+  `maxmemory`; `INFO tiering` reports `tiering_committed_bytes`, of the cell
+  that answers alone.
+  A lowered `MEM-BUDGET` is given back one `MAINTAIN-SLICE` a turn of the
+  cell's loop. A write that needs room meanwhile waits for it,
+  `TAIL-STALL-TIMEOUT` at most, and is then answered `-STALLED`: lower a
+  large budget in steps.
+  `INFO memory` adds those budgets up (`tiering_budget_bytes`) beside the
+  memory this process may take (`tiering_budget_memory_bytes`: the machine's,
+  or its cgroup's limit where that is less, cgroup v2 alone, read at boot; 0
+  is not known, as on macOS). `tiering_budget_over_memory:1`, and one `WARNING` line in the
+  log, say that the first is past the second; nothing is refused. The sum
+  holds neither `maxmemory`, nor the tables' indexes, nor the buffers of the
+  log and the connections: 0 is no promise that the node fits.
+- Like `maxmemory`, a namespace's `MAXMEMORY` divides across cells; a tiered
+  namespace's `MEM-BUDGET` does not: each cell has all of it.
+
+### Memory that compaction of a tiered namespace takes
+
+When compaction moves a record of a tiered namespace, the node keeps 127 to 174
+bytes of memory for it, whatever the record's size. It does the same for a record
+that repeated reads bring back from the disk. A start after a crash can add
+entries too. An entry goes when its record is written again or deleted, or when a
+checkpoint that began after the move is complete.
+
+- **This memory is outside the namespace's `MEM-BUDGET`, and no field of `INFO`
+  shows it yet.** Its only bound is one entry for each record of the namespace.
+  On 2026-12-29 a node with four cells took 48 MB for 378,000 moved records, and
+  99 MB for 734,000.
+- **Leave room for it.** Allow 225 bytes for each record that may move between two
+  checkpoints: 225 MB for a million records. An entry takes 174 at most, and some
+  221 for the moment in which a cell's table doubles. To estimate how many moved,
+  take the growth of `tiering_compaction_bytes` and `tiering_promoted_bytes` in
+  `INFO tiering` since the last checkpoint, added together. Both are one cell's:
+  multiply by the number of cells, and divide by the size of a record.
+- **`INF.CKPT WAIT` clears the entries** of all records moved before it began. In
+  the same test it cleared all 378,000, and about as many moves again then took no
+  further memory. The node may give none of it back to the system. A part is a
+  table that keeps its largest size, for later entries, until a restart.
+- **A node that mostly reads begins no checkpoint by itself,** unless a
+  `DISK-BUDGET` is nearly full: checkpoints follow the growth of the log. There the
+  entries stay until you send `INF.CKPT WAIT`, so send it at regular times.
+- **Send it often, and not once late.** Each cell clears its entries in one go and
+  serves nobody meanwhile. On 2026-12-29 that took 14 ms for 95,000 entries in one
+  cell, and 69 to 91 ms for 350,000 to 430,000. We read it on our development
+  machine beside other work, on a node with one cell, so one core at a time. An
+  automatic checkpoint does the same at its end.
+- On a full device no checkpoint completes, and the command does not return until
+  there is room.
+
+### Durable writes that outrun the disk
+
+Every write to a durable namespace, tiered ones among them, goes to its cell's
+log through a buffer of 4 MiB (`--log-staging-mib`), which is written out while
+the next one fills. When clients write to one cell faster than the disk takes it,
+a write that finds no room waits, and its reply with it.
+
+**That wait has no bound: a known fault.** Each time there is room again, new
+writes can take it first, small ones above all, and a write that finds none goes
+behind the others that wait. So one write can wait for as long as the load lasts.
+What waits is late; it is not lost, and an answered write is not touched.
+
+More than that write can wait. What one cell sends another for its durable
+namespaces is run in order, so where the write came from a connection on another
+cell, all that this other cell sends behind it waits too, reads among it, whichever
+connection asked. Memory namespaces go on.
+
+`INFO persistence` shows it, for the cell of the connection that asks:
+`log_admission_parked` is how many wait there now, the whole queue of another cell
+counted as one, and `log_admission_parked_total` how often one had to wait. What
+helps:
+
+- **Slow the load**, or give it fewer connections or shorter pipelines, until the
+  disk keeps up.
+- **Spread it** over more keys. Each key lies on one cell, and keys that share a
+  `{hash tag}` lie on the same one.
+- **A second node** with a disk of its own, for the load or for the clients that
+  cannot wait.
+
+`FSYNC no` does not help: its writes go through the same buffer.
 
 ## Connecting
 
